@@ -19,6 +19,7 @@ jobs:
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
+          fetch-depth: 0
           persist-credentials: false
       - name: Build and test once
         id: build
@@ -27,7 +28,8 @@ jobs:
           ROOST_SMOKE_NETWORK: host
         run: |
           set -euo pipefail
-          version="$(node -p "require('./package.json').version")-${GITHUB_SHA:0:12}"
+          node --test scripts/release-version.test.mjs
+          version="$(node scripts/release-version.mjs "$GITHUB_SHA")"
           ref="$IMAGE:$version"
           docker build --label "org.opencontainers.image.revision=$GITHUB_SHA" --label "org.opencontainers.image.version=$version" -t "$ref" .
           node scripts/smoke-image.mjs "$ref"

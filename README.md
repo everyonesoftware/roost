@@ -26,6 +26,8 @@ docker compose pull
 docker compose up -d
 ```
 
+Each successful publishing run on `main` tags the image `0.1.N`, where `N` is the number of Git commits reachable from the build commit, including merged history. The `latest` tag points to the same image. Previously published tags remain available.
+
 Open `http://127.0.0.1:8080` **on the Docker host** to set up the owner. The Compose example uses native Linux host networking so Roost can keep its existing loopback-only listener; do not add a port mapping or put it behind a proxy. Port 8080 must be free on the host. Other trusted processes on that host can reach first-run setup, so create the owner before sharing access to the host. Docker Desktop host networking is not covered by this deployment example.
 
 The `roost-data` named volume holds the private SQLite database, including accounts and sessions. Keep the volume when updating (`docker compose pull && docker compose up -d`); do not use `down -v` unless you intend to delete the data. Set `ROOST_TAG` to a published version tag to pin an update. For a local build, use `docker build -t ghcr.io/everyonesoftware/roost:local .` followed by `ROOST_TAG=local docker compose up -d --pull never`.
