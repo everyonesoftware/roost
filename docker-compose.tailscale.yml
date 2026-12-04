@@ -1,0 +1,13 @@
+services:
+  roost:
+    environment:
+      ROOST_TAILSCALE_HOST: ${ROOST_TAILSCALE_HOST:?Set the full MagicDNS hostname}
+      ROOST_TAILSCALE_IP: ${ROOST_TAILSCALE_IP:?Set the host Tailscale IPv4 address}
+      ROOST_TLS_DIR: /run/roost-tls
+    volumes:
+      - type: bind
+        source: ${ROOST_TLS_DIR:?Set the host certificate directory}
+        target: /run/roost-tls
+        read_only: true
+        bind:
+          create_host_path: false

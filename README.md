@@ -13,7 +13,7 @@ npm start -- --port 8080
 curl http://127.0.0.1:8080/healthz
 ```
 
-`--port 0` lets the OS choose a free port; Roost prints the URL at startup. Open that URL on the server machine to create the owner account. Only the owner can create additional accounts. Members and the owner can control the same shared home. The server binds only to `127.0.0.1`; do not expose it via a reverse proxy or tunnel. First-run setup trusts the local machine: create the owner before giving other local users access. The visual prototype is not connected to this API yet.
+`--port 0` lets the OS choose a free port; Roost prints the URL at startup. Open that URL on the server machine to create the owner account. Only the owner can create additional accounts. Members and the owner can control the same shared home. By default Roost binds only to `127.0.0.1`. First-run setup trusts the local machine: create the owner before giving other local users access. The visual prototype is not connected to this API yet.
 
 ## Local accounts
 
@@ -28,9 +28,42 @@ docker compose up -d
 
 Each successful publishing run on `main` tags the image `0.1.N`, where `N` is the number of Git commits reachable from the build commit, including merged history. The `latest` tag points to the same image. Previously published tags remain available.
 
-Open `http://127.0.0.1:8080` **on the Docker host** to set up the owner. The Compose example uses native Linux host networking so Roost can keep its existing loopback-only listener; do not add a port mapping or put it behind a proxy. Port 8080 must be free on the host. Other trusted processes on that host can reach first-run setup, so create the owner before sharing access to the host. Docker Desktop host networking is not covered by this deployment example.
+Open `http://127.0.0.1:8080` **on the Docker host** to set up the owner. The Compose example uses native Linux host networking; do not add a port mapping or put Roost behind a proxy. Port 8080 must be free on the host. Other trusted processes on that host can reach first-run setup, so create the owner before sharing access to the host. Docker Desktop host networking is not covered by this deployment example.
 
 The `roost-data` named volume holds the private SQLite database, including accounts and sessions. Keep the volume when updating (`docker compose pull && docker compose up -d`); do not use `down -v` unless you intend to delete the data. Set `ROOST_TAG` to a published version tag to pin an update. For a local build, use `docker build -t ghcr.io/everyonesoftware/roost:local .` followed by `ROOST_TAG=local docker compose up -d --pull never`.
+
+### Access Roost over Tailscale
+
+Create the owner locally first. Enable MagicDNS and HTTPS certificates in the Tailscale admin console. Certificate issuance publishes the hostname in public Certificate Transparency logs. On the machine running Roost, use its full MagicDNS hostname and the address returned by `tailscale ip -4`:
+
+```sh
+export ROOST_TAILSCALE_HOST=roost.example.ts.net
+export ROOST_TAILSCALE_IP=100.90.80.70
+export ROOST_TLS_DIR=/absolute/path/to/roost-tls
+```
+
+Keep the TLS directory under a root-controlled parent. The Roost service group needs read and traverse access, not write access. For the stock Docker image without ID remapping, the group is GID 1000; use your service's group for a native Linux install. Issue the certificate in a root-only staging directory and publish the files only after issuance succeeds:
+
+```sh
+sudo install -d -o root -g 1000 -m 0750 "$ROOST_TLS_DIR" &&
+stage=$(sudo mktemp -d "$ROOST_TLS_DIR/.renew.XXXXXXXX") &&
+sudo tailscale cert --cert-file="$stage/cert.pem" --key-file="$stage/key.pem" "$ROOST_TAILSCALE_HOST" &&
+sudo chown root:1000 "$stage/cert.pem" "$stage/key.pem" &&
+sudo chmod 0640 "$stage/cert.pem" "$stage/key.pem" &&
+sudo mv -fT "$stage/cert.pem" "$ROOST_TLS_DIR/cert.pem" &&
+sudo mv -fT "$stage/key.pem" "$ROOST_TLS_DIR/key.pem" &&
+sudo rmdir "$stage"
+```
+
+Before starting HTTPS, restrict inbound traffic to the configured address and TCP port 8080 to the Tailscale interface in the host firewall. In your tailnet policy, allow TCP 8080 only for the users or devices that need it. Then start the Docker service:
+
+```sh
+docker compose -f docker-compose.yml -f docker-compose.tailscale.yml up -d
+```
+
+For a native install, run `npm start -- --port 8080` with the same three settings in the service environment and the same database as local setup. Roost replaces the loopback HTTP listener with HTTPS on only the specified Tailscale IPv4 address. Open `https://roost.example.ts.net:8080` from an allowed tailnet device. Roost sign-in is still required. Do not use Funnel, a reverse proxy, or public port forwarding.
+
+Before expiration, repeat the staging and certificate commands above. Verify the service user can read both published files before restarting Roost to load them. To return to local mode, remove the three variables (native) or run `docker compose -f docker-compose.yml up -d` without the override. This keeps the same database.
 
 ### Account storage
 
@@ -42,9 +75,9 @@ Usernames are case-insensitive ASCII (3–32 characters; letters, digits, `.`, `
 
 | Method | Path | Access and behavior |
 | --- | --- | --- |
-| `GET` | `/api/v1/auth/setup` | Local public; reports `needs_setup` |
+| `GET` | `/api/v1/auth/setup` | Reports `needs_setup` |
 | `POST` | `/api/v1/auth/setup` | Local public, once; creates the owner and signs in |
-| `POST` | `/api/v1/auth/sign-in` | Local public; signs in and issues a session token |
+| `POST` | `/api/v1/auth/sign-in` | Signs in and issues a session token |
 | `GET` | `/api/v1/auth/session` | Returns the signed-in profile, or `401` |
 | `POST` | `/api/v1/auth/sign-out` | Revokes the current session |
 | `GET`, `POST` | `/api/v1/accounts` | Owner only; list profiles or create a household member |
@@ -89,6 +122,8 @@ Example scene (`PUT /api/v1/scenes/night`), run with a bodyless `POST /api/v1/sc
 A scene accepts one action per device. Each action can set multiple compatible fields. Simulated scene changes commit in one SQLite transaction. Future physical commands cannot promise atomicity across hardware and need per-device results. The dashboard order, device state, and scene definitions survive restart.
 
 ## Verify
+
+The HTTPS listener test requires the `openssl` CLI to generate a disposable certificate.
 
 ```sh
 npm test

@@ -4,6 +4,7 @@
 !tsconfig.json
 !scripts/
 !scripts/copy-web.mjs
+!scripts/healthcheck.mjs
 !services/
 !services/server/
 !services/server/*.ts

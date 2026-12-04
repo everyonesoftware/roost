@@ -1,6 +1,8 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { mkdirSync, mkdtempSync, rmSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { execFileSync, spawnSync } from 'node:child_process';
+import { request as httpsRequest } from 'node:https';
 import { resolve, join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { createHash, argon2Sync } from 'node:crypto';
@@ -20,6 +22,71 @@ function client(base:string) {
  };
 }
 const setup='/api/v1/auth/setup', signIn='/api/v1/auth/sign-in', signOut='/api/v1/auth/sign-out', accounts='/api/v1/accounts', devices='/api/v1/devices', dashboard='/api/v1/dashboard', scenes='/api/v1/scenes';
+
+test('incomplete or invalid Tailscale environment fails before opening the database', ()=>{
+ const f=fixture();
+ try {
+  const env={...process.env,ROOST_TAILSCALE_HOST:'roost.example.ts.net',ROOST_TAILSCALE_IP:'100.90.80.70',ROOST_TLS_DIR:f.dir};
+  for(const [overrides,message] of [[{ROOST_TAILSCALE_HOST:'https://roost.example.ts.net'},/ROOST_TAILSCALE_HOST/],
+   [{ROOST_TAILSCALE_IP:'0.0.0.0'},/ROOST_TAILSCALE_IP/],[{ROOST_TLS_DIR:''},/ROOST_TLS_DIR/],[{},/cert\.pem/]] as const) {
+   const run=spawnSync(process.execPath,['dist/main.js','--db',f.dbPath],{env:{...env,...overrides},encoding:'utf8',timeout:30000});
+   assert.ifError(run.error); assert.equal(run.status,1); assert.match(run.stderr,message);
+  }
+  assert.equal(existsSync(f.dbPath),false);
+ }finally{rmSync(f.dir,{recursive:true,force:true});}
+});
+
+test('the direct HTTPS listener preserves the account boundary', async()=>{
+ const f=fixture(); let server;
+ try {
+  const domain='roost.example.ts.net', origin=`https://${domain}:8443`;
+  execFileSync('openssl',['req','-x509','-newkey','ec','-pkeyopt','ec_paramgen_curve:prime256v1','-noenc','-days','1',
+   '-subj',`/CN=${domain}`,'-addext',`subjectAltName=DNS:${domain}`,'-out','cert.pem','-keyout','key.pem'],{cwd:f.dir,stdio:'ignore'});
+  const cert=readFileSync(join(f.dir,'cert.pem')), key=readFileSync(join(f.dir,'key.pem'));
+  const options={dbPath:f.dbPath,port:0,tls:{origin:new URL(origin),address:'127.0.0.1',cert,key}};
+  await assert.rejects(async()=>{
+   const unexpected=await startServer(options); await unexpected.close();
+  }, /create the owner locally/i);
+  server=await startServer({dbPath:f.dbPath,port:0});
+  await client(server.url)(setup,201,'POST',{username:'owner',password});
+  await server.close();
+  server=await startServer(options);
+  assert.equal(server.url,origin);
+  const call=(path:string,params:{method?:string;headers?:Record<string,string>;body?:unknown;localAddress?:string}={})=>new Promise<{status:number;headers:import('node:http').IncomingHttpHeaders;body:string}>((resolve,reject)=>{
+   const req=httpsRequest({hostname:'127.0.0.1',port:server!.port,servername:domain,ca:cert,path,method:params.method,localAddress:params.localAddress,
+    headers:{Host:`${domain}:8443`,...(params.body!==undefined?{'Content-Type':'application/json'}:{}),...params.headers}},res=>{
+    res.setEncoding('utf8'); let body=''; res.on('data',chunk=>body+=chunk);
+    res.on('end',()=>resolve({status:res.statusCode!,headers:res.headers,body}));
+   });
+   req.on('error',reject); req.setTimeout(5000,()=>req.destroy(new Error('HTTPS test timed out')));
+   req.end(params.body===undefined?undefined:JSON.stringify(params.body));
+  });
+  assert.equal((await call('/healthz')).status,200);
+  assert.equal((await call('/',{headers:{Host:'other.example.ts.net:8443','X-Forwarded-Host':`${domain}:8443`}})).status,403);
+  assert.equal((await call(devices)).status,401);
+  const credentials={username:'owner',password}, post={method:'POST',body:credentials};
+  assert.equal((await call(setup,{...post,headers:{Origin:origin}})).status,403);
+  const disallowed:Record<string,string>[]=[{Origin:`http://${domain}:8443`},{Origin:'https://other.example.ts.net:8443'},
+   {Origin:'null'},{Origin:origin,'Sec-Fetch-Site':'same-site'}];
+  for(const headers of disallowed) {
+   assert.equal((await call(signIn,{...post,headers})).status,403);
+  }
+  const login=await call(signIn,{...post,headers:{Origin:origin}});
+  assert.equal(login.status,200,login.body); assert.equal(login.headers['set-cookie'],undefined);
+  const token=login.headers['x-roost-session']; assert.equal(typeof token,'string');
+  assert.equal((await call(devices,{headers:{Cookie:`__Secure-better-auth.session_token=${token}`}})).status,401);
+  const headers={Authorization:`Bearer ${token}`,Origin:origin};
+  assert.equal((await call(accounts,{headers})).status,200);
+  assert.equal((await call(signOut,{method:'POST',headers})).status,204);
+  assert.equal((await call(devices,{headers})).status,401);
+  const failed={...post,body:{...credentials,password:'incorrect'},localAddress:'127.0.0.2'};
+  for(let i=0;i<5;i++) {
+   assert.equal((await call(signIn,{...failed,body:{...failed.body,username:`unknown-${i}`}})).status,401);
+  }
+  assert.equal((await call(signIn,{...post,localAddress:failed.localAddress,headers:{'X-Forwarded-For':'127.0.0.3'}})).status,429);
+  assert.equal((await call(signIn,{...post,localAddress:'127.0.0.1'})).status,200);
+ }finally{await server?.close();rmSync(f.dir,{recursive:true,force:true});}
+});
 
 test('Better Auth HTTP lifecycle, authorization, origin, and existing home contract', async()=>{
  const f=fixture(); let server;

@@ -116,7 +116,9 @@ export async function createLocalAuth(db: DatabaseSync, baseURL: string, reads: 
     if (typeof row?.id!=='number' || !Number.isSafeInteger(row.id)) throw new Error('Account is missing a valid Roost ID');
     return profile(row.id,user);
   };
-  let working = false, failed = 0, windowEnd = 0;
+  let working = false;
+  const failures = new Map<string, { count:number; until:number }>();
+  const maxPeers = 4096;
   async function passwordSlot(action:()=>Promise<Response>) {
     if (working) return json({error:'Password verification is busy; try again'},429);
     working = true;
@@ -137,7 +139,7 @@ export async function createLocalAuth(db: DatabaseSync, baseURL: string, reads: 
     response.headers.set('X-Roost-Session',token);
     return response;
   }
-  async function route(req:Request, path:string): Promise<Response|null> {
+  async function route(req:Request, path:string, peer:string): Promise<Response|null> {
     const method=req.method;
     if (path === '/api/v1/auth/setup' && method === 'GET') return json({needs_setup:!ownerExists()});
     if (path === '/api/v1/auth/setup' && method === 'POST') {
@@ -152,14 +154,26 @@ export async function createLocalAuth(db: DatabaseSync, baseURL: string, reads: 
     if (path === '/api/v1/auth/sign-in' && method === 'POST') {
       const {username,password}=await credentials(req,false);
       return passwordSlot(async()=>{
-        const now=Date.now(); if(now>=windowEnd){failed=0;windowEnd=now+60_000;}
-        if(failed>=5){const response=json({error:'Too many sign-in attempts; try again shortly'},429);response.headers.set('Retry-After',String(Math.max(1,Math.ceil((windowEnd-now)/1000))));return response;}
+        const now=Date.now();
+        const previous=failures.get(peer);
+        const window=previous && previous.until>now ? previous : {count:0,until:now+60_000};
+        // Count all usernames together for each direct socket peer; neither
+        // a rotating username nor a forwarded header earns a new allowance.
+        if(window.count>=5){const response=json({error:'Too many sign-in attempts; try again shortly'},429);response.headers.set('Retry-After',String(Math.max(1,Math.ceil((window.until-now)/1000))));return response;}
         try {
           if(!usernamePattern.test(username)||Buffer.byteLength(password)>512) throw new Problem(401,'Invalid username or password');
           return await signIn(username,password,200);
         } catch(e) {
           if (!(e instanceof Problem) && !(e instanceof APIError && e.statusCode === 401)) throw e;
-          failed++; throw new Problem(401,'Invalid username or password');
+          if(window.count===0) {
+            if(previous) failures.delete(peer);
+            // Insertion order tracks window age. Bound memory under a large
+            // tailnet without denying all previously unseen peers.
+            if(failures.size>=maxPeers) failures.delete(failures.keys().next().value!);
+            failures.set(peer,window);
+          }
+          window.count++;
+          throw new Problem(401,'Invalid username or password');
         }
       });
     }
@@ -194,5 +208,5 @@ export async function createLocalAuth(db: DatabaseSync, baseURL: string, reads: 
     }
     return null;
   }
-  return {route, session};
+  return {route, session, ownerExists};
 }

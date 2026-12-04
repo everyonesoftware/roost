@@ -1,5 +1,7 @@
 import { createServer } from 'node:http';
 import type { IncomingMessage, ServerResponse } from 'node:http';
+import { createServer as createHttpsServer } from 'node:https';
+import { isIPv4 } from 'node:net';
 import type { AddressInfo } from 'node:net';
 import { once } from 'node:events';
 import { mkdirSync, readFileSync } from 'node:fs';
@@ -15,17 +17,23 @@ import { Problem, json } from './http.js';
 
 const maxBody = 64 * 1024;
 const csp = "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; form-action 'none'; frame-ancestors 'none'; base-uri 'none'";
+type DirectTLS = {origin:URL;address:string;cert:Buffer;key:Buffer};
 function assets() {
   return new Map([['/','accounts.html','text/html'],['/accounts.js','accounts.js','text/javascript'],['/accounts.css','accounts.css','text/css']].map(([route,file,kind])=>[
     route,{body:readFileSync(new URL(`./web/${file}`,import.meta.url),'utf8'),kind},
   ]));
 }
 
-async function httpRequest(incoming: IncomingMessage, port: number) {
+async function httpRequest(incoming: IncomingMessage, port: number, tls: DirectTLS | undefined) {
   const method=incoming.method ?? 'GET';
-  const host=incoming.headers.host;
-  if (incoming.socket.remoteAddress!=='127.0.0.1' || (host!==`127.0.0.1:${port}` && host?.toLowerCase()!==`localhost:${port}`)) throw new Problem(403,'Roost is local-only');
-  if ((incoming.headersDistinct.origin?.length ?? 0)>1 || (incoming.headers.origin && incoming.headers.origin!==`http://${host}`) ||
+  const host=incoming.headersDistinct.host?.length===1?incoming.headers.host:undefined;
+  if (tls ? host?.toLowerCase()!==tls.origin.host :
+    incoming.socket.remoteAddress!=='127.0.0.1' || (host!==`127.0.0.1:${port}` && host?.toLowerCase()!==`localhost:${port}`)) {
+    throw new Problem(403,tls?'Unexpected Roost host':'Roost is local-only');
+  }
+  const origin=tls?.origin.origin ?? `http://${host}`;
+  const origins=incoming.headersDistinct.origin;
+  if ((origins && (origins.length!==1 || origins[0]!==origin)) ||
     (!['GET','HEAD'].includes(method) && ['cross-site','same-site'].includes(String(incoming.headers['sec-fetch-site'])))) {
     throw new Problem(403,'Cross-origin requests are not allowed');
   }
@@ -48,7 +56,7 @@ async function httpRequest(incoming: IncomingMessage, port: number) {
       catch { throw new Problem(400,'Request body must be UTF-8'); }
     }
   }
-  return new Request(`http://${host}${path}`, {method,headers,body});
+  return new Request(`${origin}${path}`, {method,headers,body});
 }
 
 async function send(out:ServerResponse, method:string|undefined, response:Response) {
@@ -64,21 +72,24 @@ async function send(out:ServerResponse, method:string|undefined, response:Respon
   out.end(method==='HEAD'?undefined:body);
 }
 
-export async function startServer({dbPath,port}: {dbPath:string;port:number}) {
+export async function startServer({dbPath,port,tls}: {dbPath:string;port:number;tls?:DirectTLS}) {
   const files=assets();
-  const path=prepareDatabase(dbPath);
-  const db=new DatabaseSync(path);
   // Better Auth can hold an asynchronous transaction on its connection. Never
   // run app queries on that connection, lest they join an unrelated transaction.
   let authDb:DatabaseSync|undefined;
   let actualPort=0;
-  let handle:((req:Request)=>Promise<Response>)|undefined;
-  const server=createServer({maxHeaderSize:16*1024,headersTimeout:3000,requestTimeout:10000,keepAliveTimeout:5000}, (incoming,out)=>{
+  let handle:((req:Request,peer:string)=>Promise<Response>)|undefined;
+  const options={maxHeaderSize:16*1024,headersTimeout:3000,requestTimeout:10000,keepAliveTimeout:5000};
+  const server=tls?createHttpsServer({...options,cert:tls.cert,key:tls.key,handshakeTimeout:5000}):createServer(options);
+  const path=prepareDatabase(dbPath);
+  const db=new DatabaseSync(path);
+  server.on('request',(incoming:IncomingMessage,out:ServerResponse)=>{
     void (async()=>{
       let response:Response;
       try {
-        const req=await httpRequest(incoming,actualPort);
-        response=handle?await handle(req):json({error:'Roost is starting'},503);
+        const peer=incoming.socket.remoteAddress ?? '';
+        const req=await httpRequest(incoming,actualPort,tls);
+        response=handle?await handle(req,peer):json({error:'Roost is starting'},503);
       } catch(error) {
         if (!(error instanceof Problem)) console.error('Roost request failed:',error instanceof Error?error.name:'unknown error');
         response=error instanceof Problem?json({error:error.message},error.status):json({error:'Internal server error'},500);
@@ -94,25 +105,33 @@ export async function startServer({dbPath,port}: {dbPath:string;port:number}) {
     if(db.isOpen)db.close();
   };
   try {
-    const listening=once(server,'listening'); server.listen(port,'127.0.0.1'); await listening;
-    actualPort=(server.address() as AddressInfo).port;
-    const url=`http://127.0.0.1:${actualPort}`;
+    if(!tls) {
+      const listening=once(server,'listening'); server.listen(port,'127.0.0.1'); await listening;
+      actualPort=(server.address() as AddressInfo).port;
+    }
+    const url=tls?.origin.origin ?? `http://127.0.0.1:${actualPort}`;
     db.exec(`PRAGMA busy_timeout=3000; PRAGMA secure_delete=ON; CREATE TABLE IF NOT EXISTS records(kind TEXT NOT NULL,id TEXT NOT NULL,body BLOB NOT NULL,PRIMARY KEY(kind,id)) WITHOUT ROWID;`);
     authDb=new DatabaseSync(path);
     authDb.exec('PRAGMA busy_timeout=3000; PRAGMA secure_delete=ON');
     const auth=await createLocalAuth(authDb,url,db);
-    handle=async(req)=>{
+    if(tls&&!auth.ownerExists()) throw new Error('Create the owner locally before enabling Tailscale HTTPS');
+    handle=async(req,peer)=>{
       const path=new URL(req.url).pathname, read=req.method==='GET'||req.method==='HEAD';
       if(path==='/healthz'&&read){db.prepare('SELECT 1').get();return json({status:'ok'});}
+      if(tls&&path==='/api/v1/auth/setup'&&req.method==='POST') throw new Problem(403,'Owner setup is local-only');
       const asset=files.get(path);
       if(asset&&read)return new Response(asset.body,{headers:{'Content-Type':`${asset.kind}; charset=utf-8`,'Content-Security-Policy':csp,'Referrer-Policy':'no-referrer'}});
-      const authResponse=await auth.route(req,path);
+      const authResponse=await auth.route(req,path,peer);
       if(authResponse)return authResponse;
       if(!path.startsWith('/api/v1/'))return json({error:'Not found'},404);
       await auth.session(req);
       return await routeHome(db,req)??json({error:'Not found'},404);
     };
-    return {url, close:shutdown};
+    if(tls) {
+      const listening=once(server,'listening'); server.listen(port,tls.address); await listening;
+      actualPort=(server.address() as AddressInfo).port;
+    }
+    return {url, port:actualPort, close:shutdown};
   } catch(error) {await shutdown();throw error;}
 }
 
@@ -121,13 +140,30 @@ function defaultDatabase() {
   if(!root)throw new Error('Could not locate the user configuration directory');
   return join(root,'Roost','roost.sqlite');
 }
+
+function tailscaleTLS(port:number): DirectTLS | undefined {
+  const {ROOST_TAILSCALE_HOST:host,ROOST_TAILSCALE_IP:address,ROOST_TLS_DIR:dir}=process.env;
+  if(!host && !address && !dir) return;
+  const label='[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?';
+  if(!host || host!==host.trim() || !new RegExp(`^${label}\\.${label}\\.ts\\.net$`,'i').test(host)) {
+    throw new Error('ROOST_TAILSCALE_HOST must be the full machine name (machine.tailnet.ts.net)');
+  }
+  if(!address || !isIPv4(address) || !address.startsWith('100.') ||
+    Number(address.split('.')[1])<64 || Number(address.split('.')[1])>127) {
+    throw new Error('ROOST_TAILSCALE_IP must be this machine’s Tailscale IPv4 address (tailscale ip -4)');
+  }
+  if(!dir || !port) throw new Error('Tailscale HTTPS requires ROOST_TLS_DIR and a fixed --port');
+  return {origin:new URL(`https://${host}:${port}`),address,cert:readFileSync(join(dir,'cert.pem')),key:readFileSync(join(dir,'key.pem'))};
+}
+
 async function main() {
   const {values}=parseArgs({options:{port:{type:'string',default:'8080'},db:{type:'string'},help:{type:'boolean',short:'h'}}});
   if(values.help){console.log('Usage: npm start -- [--port 8080] [--db path/to/private/roost.sqlite]');return;}
   if(!/^\d+$/.test(values.port) || Number(values.port)>65535)throw new Error('Port must be an integer from 0 to 65535');
+  const port=Number(values.port), tls=tailscaleTLS(port);
   const dbPath=values.db ?? defaultDatabase();
   if(!values.db) mkdirSync(dirname(dirname(dbPath)),{recursive:true,mode:0o700});
-  const server=await startServer({dbPath,port:Number(values.port)});
+  const server=await startServer({dbPath,port,tls});
   console.log(`Roost listening at ${server.url} (simulation only)`);
   for(const signal of ['SIGINT','SIGTERM'] as const)process.once(signal,()=>void server.close().catch(error=>{console.error(error);process.exitCode=1;}));
 }
