@@ -1,0 +1,11 @@
+**
+!package.json
+!package-lock.json
+!tsconfig.json
+!scripts/
+!scripts/copy-web.mjs
+!services/
+!services/server/
+!services/server/*.ts
+!services/server/web/
+!services/server/web/**

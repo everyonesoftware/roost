@@ -1,0 +1,12 @@
+services:
+  roost:
+    image: ghcr.io/everyonesoftware/roost:${ROOST_TAG:-latest}
+    network_mode: host
+    restart: unless-stopped
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    volumes:
+      - roost-data:/data
+volumes:
+  roost-data:

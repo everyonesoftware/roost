@@ -17,6 +17,21 @@ curl http://127.0.0.1:8080/healthz
 
 ## Local accounts
 
+### Deploy with Docker on Linux
+
+The GHCR image is `ghcr.io/everyonesoftware/roost` (Linux amd64). If the package is private, sign Docker into GHCR with an account that can read it, then run from this checkout:
+
+```sh
+docker compose pull
+docker compose up -d
+```
+
+Open `http://127.0.0.1:8080` **on the Docker host** to set up the owner. The Compose example uses native Linux host networking so Roost can keep its existing loopback-only listener; do not add a port mapping or put it behind a proxy. Port 8080 must be free on the host. Other trusted processes on that host can reach first-run setup, so create the owner before sharing access to the host. Docker Desktop host networking is not covered by this deployment example.
+
+The `roost-data` named volume holds the private SQLite database, including accounts and sessions. Keep the volume when updating (`docker compose pull && docker compose up -d`); do not use `down -v` unless you intend to delete the data. Set `ROOST_TAG` to a published version tag to pin an update. For a local build, use `docker build -t ghcr.io/everyonesoftware/roost:local .` followed by `ROOST_TAG=local docker compose up -d --pull never`.
+
+### Account storage
+
 Better Auth manages accounts, password verification, and sessions in the same SQLite file as the home. By default it lives in `Roost/roost.sqlite` under the OS user configuration directory. `--db` can point to a file in a new child directory under a trusted parent; Roost creates that directory privately and rejects unsafe existing files. No cloud identity, email delivery, or separate auth process is used. Roost uses reserved internal email-shaped identifiers solely to look up local usernames. The raw Better Auth endpoints are not exposed.
 
 **Upgrading from the Go server:** Stop the old process, back up the private SQLite database securely, and run the new server against the same file. Roost imports existing users and their Argon2id hashes, preserves the shared home records, and discards legacy sessions. Users sign in again with their existing passwords. Do not run the old binary against the migrated file; to roll back, restore the pre-upgrade backup.
