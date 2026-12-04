@@ -1,0 +1,130 @@
+import assert from 'node:assert/strict';
+import { test } from 'node:test';
+import { mkdirSync, mkdtempSync, rmSync } from 'node:fs';
+import { resolve, join } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
+import { createHash, argon2Sync } from 'node:crypto';
+import { startServer } from './main.js';
+
+const password = 'roost synthetic passphrase only';
+const scratch = process.env.ROOST_TEST_TMP ?? resolve('.test-data');
+
+function fixture() { mkdirSync(scratch,{recursive:true,mode:0o700}); const dir=mkdtempSync(join(scratch,'roost-')); return {dir,dbPath:join(dir,'private','roost.sqlite')}; }
+function client(base:string) {
+ return async (route:string,status:number,method='GET',body?:unknown,token?:string,headers:Record<string,string>={})=>{
+  const h={...(body!==undefined?{'Content-Type':'application/json'}:{}),...(token?{Authorization:`Bearer ${token}`} :{}),...headers};
+  const r=await fetch(base+route,{method,headers:h,body:body===undefined?undefined:JSON.stringify(body),redirect:'error'});
+  const text=await r.text(); assert.equal(r.status,status,`${method} ${route}: ${text}`);
+  const data: any = text && r.headers.get('content-type')?.includes('application/json') ? JSON.parse(text):text;
+  return {data,token:r.headers.get('x-roost-session') ?? undefined,headers:r.headers};
+ };
+}
+const setup='/api/v1/auth/setup', signIn='/api/v1/auth/sign-in', signOut='/api/v1/auth/sign-out', accounts='/api/v1/accounts', devices='/api/v1/devices', dashboard='/api/v1/dashboard', scenes='/api/v1/scenes';
+
+test('Better Auth HTTP lifecycle, authorization, origin, and existing home contract', async()=>{
+ const f=fixture(); let server;
+ try {
+  server=await startServer({dbPath:f.dbPath,port:0}); let api=client(server.url);
+  await api('/healthz',200); await api('/',200); await api('/accounts.js',200);
+  assert.equal((await api(setup,200)).data.needs_setup,true);
+  await api(devices,401); await api('/api/v1/integrations',401); await api('/api/auth/sign-up/email',404,'POST',{email:'x@localhost.invalid',name:'x',password});
+  await api(setup,403,'POST',{username:'owner',password},undefined,{Origin:'http://127.0.0.1:12345'});
+  await api(setup,413,'POST',{username:'owner',password:'a'.repeat(66_000)});
+  const created=await api(setup,201,'POST',{username:'Owner',password}); const owner=created.token!;
+  assert.ok(owner); assert.equal(created.headers.get('set-cookie'),null); assert.equal(created.data.role,'owner'); assert.equal(created.data.username,'owner');
+  await api(setup,409,'POST',{username:'duplicate',password});
+  await api(accounts,201,'POST',{username:'Guest',password},owner);
+  await api(accounts,409,'POST',{username:'GUEST',password},owner);
+  await api(signIn,401,'POST',{username:'guest',password:'incorrect'});
+  const guest=(await api(signIn,200,'POST',{username:'guest',password})).token!;
+  await api(accounts,403,'GET',undefined,guest); await api(accounts,403,'POST',{username:'nope',password},guest);
+  await api(devices,201,'POST',{id:'down',name:'Downstairs',provider:'daikin',kind:'thermostat'},guest);
+  await api(devices,201,'POST',{id:'up',name:'Upstairs',provider:'mysa',kind:'thermostat'},owner);
+  const layout={sections:[{id:'temp',name:'Temperature',device_ids:['down','up']}]};
+  await api(dashboard,200,'PUT',layout,owner);
+  await api(dashboard,422,'PUT',{sections:[{id:'x',name:'Invalid',device_ids:['unknown']}]},owner);
+  await api(scenes+'/night',200,'PUT',{name:'Night Cooling',actions:[{device_id:'down',mode:'cool',setpoint_f:73},{device_id:'up',mode:'cool',setpoint_f:70}]},owner);
+  assert.deepEqual((await api(scenes+'/night/run',200,'POST',undefined,guest)).data.devices.map((d:{setpoint_f:number})=>d.setpoint_f),[73,70]);
+  const fault=new DatabaseSync(f.dbPath);
+  try {
+   fault.exec(`CREATE TRIGGER block_test_logout BEFORE DELETE ON session BEGIN SELECT RAISE(ABORT, 'test revocation failure'); END;`);
+   await api(signOut,503,'POST',{},guest);
+   await api(devices,200,'GET',undefined,guest);
+   fault.exec('DROP TRIGGER block_test_logout');
+  } finally {fault.close()}
+  await api(signOut,204,'POST',{},guest); await api(devices,401,'GET',undefined,guest);
+  const db=new DatabaseSync(f.dbPath); try {
+   assert.equal((db.prepare('SELECT count(*) AS n FROM "user"').get() as {n:number}).n,2);
+   const row=db.prepare('SELECT password FROM account LIMIT 1').get() as {password:string}; assert.ok(row.password); assert.notEqual(row.password,password);
+   const sessions=db.prepare('SELECT token FROM session').all() as {token:string}[];
+   assert.equal(sessions.length,1);
+   await api(devices,401,'GET',undefined,sessions[0].token);
+   await api(devices,401,'GET',undefined,undefined,{Cookie:`better-auth.session_token=${owner}`});
+  } finally {db.close()}
+  await server.close();server=await startServer({dbPath:f.dbPath,port:0});api=client(server.url);
+  assert.deepEqual((await api(dashboard,200,'GET',undefined,owner)).data,layout);
+  assert.deepEqual((await api(devices,200,'GET',undefined,owner)).data.map((d:{setpoint_f:number})=>d.setpoint_f),[73,70]);
+  await api(signIn,200,'POST',{username:'guest',password});
+ } finally {await server?.close();rmSync(f.dir,{recursive:true,force:true});}
+});
+
+test('concurrent first-run setup admits only one owner and keeps sign-in throttled',async()=>{
+ const f=fixture(); let server; try {
+  server=await startServer({dbPath:f.dbPath,port:0}); const api=client(server.url);
+  const create=(username:string)=>fetch(server!.url+setup,{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({username,password})});
+  const attempts=await Promise.all([create('first'),create('second')]);
+  const statuses=attempts.map(r=>r.status).sort();
+  assert.equal(statuses[0],201);assert.ok([409,429].includes(statuses[1]));
+  const owner=attempts.find(r=>r.status===201)!.headers.get('x-roost-session')!;
+  assert.equal((await api(accounts,200,'GET',undefined,owner)).data.length,1);
+  for(let i=0;i<5;i++) await api(signIn,401,'POST',{username:'missing',password});
+  await api(signIn,429,'POST',{username:'missing',password});
+ }finally{await server?.close();rmSync(f.dir,{recursive:true,force:true});}
+});
+
+test('Go database imports owner, member, passwords and home rows, but not legacy sessions',async()=>{
+ const f=fixture(); let server; try {
+  // Provision private storage through the actual entry point, then install a synthetic legacy schema.
+  server=await startServer({dbPath:f.dbPath,port:0}); await server.close(); server=undefined;
+  const db=new DatabaseSync(f.dbPath); const legacyRaw=Buffer.alloc(32,8);
+  try {
+   db.exec(`CREATE TABLE users(id INTEGER PRIMARY KEY, username TEXT, role TEXT, password_hash BLOB, password_salt BLOB, created_at INTEGER);CREATE TABLE sessions(token_digest BLOB PRIMARY KEY,user_id INTEGER,expires_at INTEGER);`);
+   const salt=Buffer.alloc(16,9), hash=argon2Sync('argon2id',{message:password,nonce:salt,memory:19*1024,passes:2,parallelism:1,tagLength:32});
+   for(const [id,name,role] of [[3,'owner','owner'],[9,'member','member']]) db.prepare('INSERT INTO users VALUES(?,?,?,?,?,?)').run(id,name,role,hash,salt,1700000000);
+   db.prepare('INSERT INTO sessions VALUES(?,?,?)').run(createHash('sha256').update(legacyRaw).digest(),3,9999999999);
+   db.prepare('INSERT INTO records VALUES(?,?,?)').run('device','old',Buffer.from('{"id":"old","name":"Legacy Plug","provider":"kasa","kind":"switch","on":true,"simulated":true}'));
+  }finally{db.close()}
+  server=await startServer({dbPath:f.dbPath,port:0}); const api=client(server.url);
+  assert.equal((await api(setup,200)).data.needs_setup,false);
+  await api(devices,401,'GET',undefined,legacyRaw.toString('base64url'));
+  const owner=(await api(signIn,200,'POST',{username:'owner',password})).token!;
+  const member=(await api(signIn,200,'POST',{username:'member',password})).token!;
+  assert.equal((await api(devices,200,'GET',undefined,member)).data[0].name,'Legacy Plug');
+  await api(accounts,403,'GET',undefined,member);
+  assert.deepEqual((await api(accounts,200,'GET',undefined,owner)).data.map((u:{id:number})=>u.id),[3,9]);
+  assert.equal((await api('/api/v1/auth/session',200,'GET',undefined,member)).data.id,9);
+  assert.equal((await api(accounts,201,'POST',{username:'new-member',password},owner)).data.id,10);
+ } finally {await server?.close();rmSync(f.dir,{recursive:true,force:true});}
+});
+
+test('sessions expire in twelve hours and issuance keeps only 32 live sessions',async()=>{
+ const f=fixture(); let server; try {
+  server=await startServer({dbPath:f.dbPath,port:0});const api=client(server.url);
+  const first=(await api(setup,201,'POST',{username:'owner',password})).token!;
+  const db=new DatabaseSync(f.dbPath);
+  try {
+   const life=db.prepare('SELECT expiresAt,createdAt FROM session').get() as {expiresAt:string;createdAt:string};
+   const ms=new Date(life.expiresAt).getTime()-new Date(life.createdAt).getTime();
+   assert.ok(Math.abs(ms-12*60*60*1000)<2000,`expected a 12-hour lifetime, got ${ms} ms`);
+   db.prepare('UPDATE session SET expiresAt=?').run(new Date(Date.now()-1000).toISOString());
+   await api(devices,401,'GET',undefined,first);
+   const oldest=(await api(signIn,200,'POST',{username:'owner',password})).token!;
+   assert.equal((db.prepare('SELECT count(*) n FROM session').get() as {n:number}).n,1);
+   let newest=oldest;
+   for(let i=0;i<32;i++)newest=(await api(signIn,200,'POST',{username:'owner',password})).token!;
+   assert.equal((db.prepare('SELECT count(*) n FROM session').get() as {n:number}).n,32);
+   await api(devices,401,'GET',undefined,oldest);
+   await api(devices,200,'GET',undefined,newest);
+  } finally { db.close(); }
+ }finally{await server?.close();rmSync(f.dir,{recursive:true,force:true});}
+});

@@ -4,20 +4,24 @@ Roost is a local-first smart-home server for future Android and Windows clients.
 
 ## Run locally
 
-Use Go 1.26 or newer on Windows or Linux. No Python, C compiler, or external database is required. Other operating systems are not enabled until their database permission checks are implemented.
+Use Node.js 24.15 or newer on Windows or Linux. Roost uses TypeScript, Node's HTTP and SQLite modules, and Better Auth in a single process. No Python, compiler toolchain, cloud identity, or database service is needed. Other operating systems are not enabled until their database permission checks are implemented.
 
 ```sh
-go run ./services/server -port 8080
+npm ci
+npm run build
+npm start -- --port 8080
 curl http://127.0.0.1:8080/healthz
 ```
 
-`-port 0` lets the OS choose a free port; Roost prints the URL at startup. Open that URL on the server machine to create the owner account. Only the owner can create additional accounts. Members and the owner can control the same shared home. The server binds only to `127.0.0.1`; do not expose it via a reverse proxy or tunnel. First-run setup trusts the local machine: create the owner before giving other local users access. The visual prototype is not connected to this API yet.
+`--port 0` lets the OS choose a free port; Roost prints the URL at startup. Open that URL on the server machine to create the owner account. Only the owner can create additional accounts. Members and the owner can control the same shared home. The server binds only to `127.0.0.1`; do not expose it via a reverse proxy or tunnel. First-run setup trusts the local machine: create the owner before giving other local users access. The visual prototype is not connected to this API yet.
 
 ## Local accounts
 
-Accounts and sessions are stored in the same SQLite file as the home. By default it lives in `Roost/roost.sqlite` under the OS user configuration directory. `-db` can point to a file in a new child directory under a trusted parent; Roost creates that directory privately and rejects unsafe existing files. To migrate the earlier local database, stop the server and copy it into the Roost-created private directory without preserving old permissions. No cloud identity, email, or separate auth process is used.
+Better Auth manages accounts, password verification, and sessions in the same SQLite file as the home. By default it lives in `Roost/roost.sqlite` under the OS user configuration directory. `--db` can point to a file in a new child directory under a trusted parent; Roost creates that directory privately and rejects unsafe existing files. No cloud identity, email delivery, or separate auth process is used. Roost uses reserved internal email-shaped identifiers solely to look up local usernames. The raw Better Auth endpoints are not exposed.
 
-Usernames are case-insensitive ASCII (3–32 characters; letters, digits, `.`, `_`, and `-`, starting with a letter or digit). New passwords require at least 15 characters and at most 512 bytes. Only Argon2id hashes and per-account salts are stored. The browser keeps its bearer token only in page memory, never in a cookie or browser storage, so refreshing asks you to sign in again. The server stores only token digests and expires them after 12 hours. Signing out revokes that session without affecting other logins. There is no password-reset or account-removal flow yet.
+**Upgrading from the Go server:** Stop the old process, back up the private SQLite database securely, and run the new server against the same file. Roost imports existing users and their Argon2id hashes, preserves the shared home records, and discards legacy sessions. Users sign in again with their existing passwords. Do not run the old binary against the migrated file; to roll back, restore the pre-upgrade backup.
+
+Usernames are case-insensitive ASCII (3–32 characters; letters, digits, `.`, `_`, and `-`, starting with a letter or digit). New passwords require at least 15 characters and at most 512 bytes. Passwords are stored only as salted Argon2id hashes. Public account IDs remain integers, including after upgrading from Go. The browser keeps its signed bearer token only in page memory, never in a cookie or browser storage, so refreshing asks you to sign in again. Better Auth stores sessions in SQLite and expires them after 12 hours; Roost retains up to 32 active sessions per account. Signing out revokes that session without affecting other logins. There is no password-reset or account-removal flow yet.
 
 | Method | Path | Access and behavior |
 | --- | --- | --- |
@@ -70,7 +74,6 @@ A scene accepts one action per device. Each action can set multiple compatible f
 ## Verify
 
 ```sh
-go test ./...
-go vet ./...
-go build -trimpath ./services/server
+npm test
+npm audit --omit=dev
 ```

@@ -1,0 +1,14 @@
+{
+  "name": "roost",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "engines": { "node": ">=24.15.0" },
+  "scripts": {
+    "build": "tsc -p tsconfig.json && node scripts/copy-web.mjs",
+    "start": "node dist/main.js",
+    "test": "npm run build && node --test \"dist/*.test.js\""
+  },
+  "dependencies": { "better-auth": "1.7.29" },
+  "devDependencies": { "@types/node": "^24.0.0", "typescript": "^5.9.3" }
+}

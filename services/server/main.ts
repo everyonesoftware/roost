@@ -1,0 +1,136 @@
+import { createServer } from 'node:http';
+import type { IncomingMessage, ServerResponse } from 'node:http';
+import type { AddressInfo } from 'node:net';
+import { once } from 'node:events';
+import { mkdirSync, readFileSync } from 'node:fs';
+import { homedir } from 'node:os';
+import { join, resolve, dirname } from 'node:path';
+import { pathToFileURL } from 'node:url';
+import { parseArgs } from 'node:util';
+import { DatabaseSync } from 'node:sqlite';
+import { prepareDatabase } from './storage.js';
+import { createLocalAuth } from './local-auth.js';
+import { routeHome } from './home.js';
+import { Problem, json } from './http.js';
+
+const maxBody = 64 * 1024;
+const csp = "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; form-action 'none'; frame-ancestors 'none'; base-uri 'none'";
+function assets() {
+  return new Map([['/','accounts.html','text/html'],['/accounts.js','accounts.js','text/javascript'],['/accounts.css','accounts.css','text/css']].map(([route,file,kind])=>[
+    route,{body:readFileSync(new URL(`./web/${file}`,import.meta.url),'utf8'),kind},
+  ]));
+}
+
+async function httpRequest(incoming: IncomingMessage, port: number) {
+  const method=incoming.method ?? 'GET';
+  const host=incoming.headers.host;
+  if (incoming.socket.remoteAddress!=='127.0.0.1' || (host!==`127.0.0.1:${port}` && host?.toLowerCase()!==`localhost:${port}`)) throw new Problem(403,'Roost is local-only');
+  if ((incoming.headersDistinct.origin?.length ?? 0)>1 || (incoming.headers.origin && incoming.headers.origin!==`http://${host}`) ||
+    (!['GET','HEAD'].includes(method) && ['cross-site','same-site'].includes(String(incoming.headers['sec-fetch-site'])))) {
+    throw new Problem(403,'Cross-origin requests are not allowed');
+  }
+  const path=incoming.url ?? '/';
+  if (!path.startsWith('/') || path.startsWith('//') || path.includes('\\')) throw new Problem(400,'Invalid request path');
+  if (['CONNECT','TRACE','TRACK'].includes(method)) throw new Problem(405,'Method not allowed');
+  if (Number(incoming.headers['content-length'] ?? 0)>maxBody) throw new Problem(413,'Request body exceeds 64 KiB');
+  const headers=new Headers();
+  for(const [key,values] of Object.entries(incoming.headersDistinct)) for(const value of values ?? []) headers.append(key,value);
+  let body:string|undefined;
+  if (!['GET','HEAD'].includes(method)) {
+    const chunks:Buffer[]=[];let size=0;
+    for await(const chunk of incoming.iterator({destroyOnReturn:false})) {
+      const bytes=Buffer.isBuffer(chunk)?chunk:Buffer.from(chunk);
+      size+=bytes.length;if (size>maxBody) throw new Problem(413,'Request body exceeds 64 KiB');
+      chunks.push(bytes);
+    }
+    if(size>0) {
+      try { body = new TextDecoder('utf-8',{fatal:true}).decode(Buffer.concat(chunks,size)); }
+      catch { throw new Problem(400,'Request body must be UTF-8'); }
+    }
+  }
+  return new Request(`http://${host}${path}`, {method,headers,body});
+}
+
+async function send(out:ServerResponse, method:string|undefined, response:Response) {
+  const body=Buffer.from(await response.arrayBuffer());
+  for(const [name,value] of response.headers) {
+    // Better Auth credentials are opt-in bearer headers, never ambient cookies.
+    if(name.toLowerCase()!=='set-cookie') out.setHeader(name,value);
+  }
+  out.setHeader('Cache-Control','no-store');out.setHeader('X-Content-Type-Options','nosniff');
+  if(response.status===413) out.setHeader('Connection','close');
+  if(response.status!==204) out.setHeader('Content-Length',body.length);
+  out.writeHead(response.status);
+  out.end(method==='HEAD'?undefined:body);
+}
+
+export async function startServer({dbPath,port}: {dbPath:string;port:number}) {
+  const files=assets();
+  const path=prepareDatabase(dbPath);
+  const db=new DatabaseSync(path);
+  // Better Auth can hold an asynchronous transaction on its connection. Never
+  // run app queries on that connection, lest they join an unrelated transaction.
+  let authDb:DatabaseSync|undefined;
+  let actualPort=0;
+  let handle:((req:Request)=>Promise<Response>)|undefined;
+  const server=createServer({maxHeaderSize:16*1024,headersTimeout:3000,requestTimeout:10000,keepAliveTimeout:5000}, (incoming,out)=>{
+    void (async()=>{
+      let response:Response;
+      try {
+        const req=await httpRequest(incoming,actualPort);
+        response=handle?await handle(req):json({error:'Roost is starting'},503);
+      } catch(error) {
+        if (!(error instanceof Problem)) console.error('Roost request failed:',error instanceof Error?error.name:'unknown error');
+        response=error instanceof Problem?json({error:error.message},error.status):json({error:'Internal server error'},500);
+      }
+      try { await send(out,incoming.method,response); }
+      catch { out.destroy(); }
+    })();
+  });
+  server.setTimeout(10_000, socket=>socket.destroy());
+  const shutdown=async()=>{
+    if(server.listening) await new Promise<void>((done,reject)=>server.close(e=>e?reject(e):done()));
+    if(authDb?.isOpen)authDb.close();
+    if(db.isOpen)db.close();
+  };
+  try {
+    const listening=once(server,'listening'); server.listen(port,'127.0.0.1'); await listening;
+    actualPort=(server.address() as AddressInfo).port;
+    const url=`http://127.0.0.1:${actualPort}`;
+    db.exec(`PRAGMA busy_timeout=3000; PRAGMA secure_delete=ON; CREATE TABLE IF NOT EXISTS records(kind TEXT NOT NULL,id TEXT NOT NULL,body BLOB NOT NULL,PRIMARY KEY(kind,id)) WITHOUT ROWID;`);
+    authDb=new DatabaseSync(path);
+    authDb.exec('PRAGMA busy_timeout=3000; PRAGMA secure_delete=ON');
+    const auth=await createLocalAuth(authDb,url,db);
+    handle=async(req)=>{
+      const path=new URL(req.url).pathname, read=req.method==='GET'||req.method==='HEAD';
+      if(path==='/healthz'&&read){db.prepare('SELECT 1').get();return json({status:'ok'});}
+      const asset=files.get(path);
+      if(asset&&read)return new Response(asset.body,{headers:{'Content-Type':`${asset.kind}; charset=utf-8`,'Content-Security-Policy':csp,'Referrer-Policy':'no-referrer'}});
+      const authResponse=await auth.route(req,path);
+      if(authResponse)return authResponse;
+      if(!path.startsWith('/api/v1/'))return json({error:'Not found'},404);
+      await auth.session(req);
+      return await routeHome(db,req)??json({error:'Not found'},404);
+    };
+    return {url, close:shutdown};
+  } catch(error) {await shutdown();throw error;}
+}
+
+function defaultDatabase() {
+  const root=process.platform==='win32'?process.env.APPDATA:process.env.XDG_CONFIG_HOME||join(homedir(),'.config');
+  if(!root)throw new Error('Could not locate the user configuration directory');
+  return join(root,'Roost','roost.sqlite');
+}
+async function main() {
+  const {values}=parseArgs({options:{port:{type:'string',default:'8080'},db:{type:'string'},help:{type:'boolean',short:'h'}}});
+  if(values.help){console.log('Usage: npm start -- [--port 8080] [--db path/to/private/roost.sqlite]');return;}
+  if(!/^\d+$/.test(values.port) || Number(values.port)>65535)throw new Error('Port must be an integer from 0 to 65535');
+  const dbPath=values.db ?? defaultDatabase();
+  if(!values.db) mkdirSync(dirname(dirname(dbPath)),{recursive:true,mode:0o700});
+  const server=await startServer({dbPath,port:Number(values.port)});
+  console.log(`Roost listening at ${server.url} (simulation only)`);
+  for(const signal of ['SIGINT','SIGTERM'] as const)process.once(signal,()=>void server.close().catch(error=>{console.error(error);process.exitCode=1;}));
+}
+if(process.argv[1]&&import.meta.url===pathToFileURL(resolve(process.argv[1])).href) {
+  void main().catch((error:unknown)=>{console.error(error instanceof Error?error.message:'Roost could not start');process.exitCode=1;});
+}

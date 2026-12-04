@@ -3,3 +3,6 @@
 /roost-server.exe
 /server
 /server.exe
+/node_modules/
+/dist/
+/.test-data/
