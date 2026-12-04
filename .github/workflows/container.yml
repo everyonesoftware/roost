@@ -16,6 +16,8 @@ jobs:
     permissions:
       contents: read
       packages: write
+    outputs:
+      services_artifact: ${{ steps.services_capture.outputs.artifact }}
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
@@ -35,6 +37,7 @@ jobs:
           node scripts/smoke-image.mjs "$ref"
           echo "version=$version" >> "$GITHUB_OUTPUT"
       - name: Publish and verify GHCR readback
+        id: publish
         if: github.event_name == 'push' && github.ref == 'refs/heads/main' && github.repository == 'everyonesoftware/roost'
         env:
           GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -48,15 +51,41 @@ jobs:
           digest="$(awk '/digest: sha256:/ {print $3}' /tmp/roost-push.log)"
           [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]
           test "$(docker buildx imagetools inspect "$ref" --format '{{.Manifest.Digest}}')" = "$digest"
-          docker tag "$ref" "$IMAGE:latest"
-          docker push "$IMAGE:latest"
-          test "$(docker buildx imagetools inspect "$IMAGE:latest" --format '{{.Manifest.Digest}}')" = "$digest"
+          latest="$IMAGE:latest"
+          docker tag "$ref" "$latest"
+          docker push "$latest"
+          test "$(docker buildx imagetools inspect "$latest" --format '{{.Manifest.Digest}}')" = "$digest"
           printf 'Image: `%s`\n\nDigest: `%s`\n\nSource: `%s`\n' "$ref" "$digest" "$GITHUB_SHA" | tee "$GITHUB_STEP_SUMMARY"
           jq -n --arg image "$ref" --arg version "$VERSION" --arg digest "$digest" --arg source "$GITHUB_SHA" \
             '{image:$image,version:$version,digest:$digest,source:$source}' > "$RUNNER_TEMP/published-roost.json"
+          printf 'digest=%s\nbuild_number=%s\ntags<<ROOST_TAGS\n%s\n%s\nROOST_TAGS\n' \
+            "$digest" "${VERSION#0.1.}" "$ref" "$latest" >> "$GITHUB_OUTPUT"
+      - name: Capture the verified Roost image for Services
+        id: services_capture
+        if: steps.publish.outcome == 'success'
+        uses: everyonesoftware/workflows-common/actions/capture-image-v1@21a071fdb747a8a652c88475ad71158af411c7eb
+        with:
+          digest: ${{ steps.publish.outputs.digest }}
+          tags: ${{ steps.publish.outputs.tags }}
+          version: ${{ steps.publish.outputs.build_number }}
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
-        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && github.repository == 'everyonesoftware/roost'
+        if: steps.publish.outcome == 'success'
         with:
           name: published-roost
           path: ${{ runner.temp }}/published-roost.json
           if-no-files-found: error
+  notify_services:
+    needs: container
+    if: ${{ !cancelled() && (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && github.ref == 'refs/heads/main' && needs.container.result == 'success' && needs.container.outputs.services_artifact != '' && vars.SERVICES_PUBLISH_NOTIFICATIONS == 'true' }}
+    uses: everyonesoftware/workflows-common/.github/workflows/notify-image-v1.yml@21a071fdb747a8a652c88475ad71158af411c7eb
+    permissions:
+      contents: read
+      id-token: write
+    with:
+      artifact: ${{ needs.container.outputs.services_artifact }}
+      services-url: ${{ vars.SERVICES_PUBLISH_URL }}
+      tailscale-client-id: ${{ vars.TAILSCALE_CLIENT_ID }}
+      tailscale-audience: ${{ vars.TAILSCALE_AUDIENCE }}
+      tailscale-tags: ${{ vars.TAILSCALE_TAGS }}
+    secrets:
+      services-token: ${{ secrets.SERVICES_PUBLISH_TOKEN }}
