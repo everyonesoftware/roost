@@ -142,18 +142,24 @@ function defaultDatabase() {
 }
 
 function tailscaleTLS(port:number): DirectTLS | undefined {
-  const {ROOST_TAILSCALE_HOST:host,ROOST_TAILSCALE_IP:address,ROOST_TLS_DIR:dir}=process.env;
-  if(!host && !address && !dir) return;
+  const {ROOST_URL:url,ROOST_TAILSCALE_HOST:host,ROOST_TAILSCALE_IP:address,ROOST_TLS_DIR:dir}=process.env;
+  if(!url && !host && !address && !dir) return;
   const label='[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?';
-  if(!host || host!==host.trim() || !new RegExp(`^${label}\\.${label}\\.ts\\.net$`,'i').test(host)) {
+  const domain=`${label}\\.${label}\\.ts\\.net`;
+  if(url && (url!==url.trim() || !new RegExp(`^https://${domain}(?::[0-9]{1,5})?/?$`,'i').test(url) || !URL.canParse(url))) {
+    throw new Error('ROOST_URL must be an HTTPS MagicDNS origin, for example https://machine.tailnet.ts.net:8080');
+  }
+  if(!url && (!host || host!==host.trim() || !new RegExp(`^${domain}$`,'i').test(host))) {
     throw new Error('ROOST_TAILSCALE_HOST must be the full machine name (machine.tailnet.ts.net)');
   }
+  const origin=new URL(url || `https://${host}:${port}`);
+  if(url && Number(origin.port || 443)!==port) throw new Error('ROOST_URL port must match --port');
   if(!address || !isIPv4(address) || !address.startsWith('100.') ||
     Number(address.split('.')[1])<64 || Number(address.split('.')[1])>127) {
     throw new Error('ROOST_TAILSCALE_IP must be this machine’s Tailscale IPv4 address (tailscale ip -4)');
   }
   if(!dir || !port) throw new Error('Tailscale HTTPS requires ROOST_TLS_DIR and a fixed --port');
-  return {origin:new URL(`https://${host}:${port}`),address,cert:readFileSync(join(dir,'cert.pem')),key:readFileSync(join(dir,'key.pem'))};
+  return {origin,address,cert:readFileSync(join(dir,'cert.pem')),key:readFileSync(join(dir,'key.pem'))};
 }
 
 async function main() {

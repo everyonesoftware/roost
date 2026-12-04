@@ -37,7 +37,7 @@ The `roost-data` named volume holds the private SQLite database, including accou
 Create the owner locally first. Enable MagicDNS and HTTPS certificates in the Tailscale admin console. Certificate issuance publishes the hostname in public Certificate Transparency logs. On the machine running Roost, use its full MagicDNS hostname and the address returned by `tailscale ip -4`:
 
 ```sh
-export ROOST_TAILSCALE_HOST=roost.example.ts.net
+export ROOST_URL=https://roost.example.ts.net:8080
 export ROOST_TAILSCALE_IP=100.90.80.70
 export ROOST_TLS_DIR=/absolute/path/to/roost-tls
 ```
@@ -47,7 +47,7 @@ Keep the TLS directory under a root-controlled parent. The Roost service group n
 ```sh
 sudo install -d -o root -g 1000 -m 0750 "$ROOST_TLS_DIR" &&
 stage=$(sudo mktemp -d "$ROOST_TLS_DIR/.renew.XXXXXXXX") &&
-sudo tailscale cert --cert-file="$stage/cert.pem" --key-file="$stage/key.pem" "$ROOST_TAILSCALE_HOST" &&
+sudo tailscale cert --cert-file="$stage/cert.pem" --key-file="$stage/key.pem" roost.example.ts.net &&
 sudo chown root:1000 "$stage/cert.pem" "$stage/key.pem" &&
 sudo chmod 0640 "$stage/cert.pem" "$stage/key.pem" &&
 sudo mv -fT "$stage/cert.pem" "$ROOST_TLS_DIR/cert.pem" &&
@@ -63,7 +63,9 @@ docker compose -f docker-compose.yml -f docker-compose.tailscale.yml up -d
 
 For a native install, run `npm start -- --port 8080` with the same three settings in the service environment and the same database as local setup. Roost replaces the loopback HTTP listener with HTTPS on only the specified Tailscale IPv4 address. Open `https://roost.example.ts.net:8080` from an allowed tailnet device. Roost sign-in is still required. Do not use Funnel, a reverse proxy, or public port forwarding.
 
-Before expiration, repeat the staging and certificate commands above. Verify the service user can read both published files before restarting Roost to load them. To return to local mode, remove the three variables (native) or run `docker compose -f docker-compose.yml up -d` without the override. This keeps the same database.
+Set `ROOST_URL` to the full HTTPS URL, with no path, query, or fragment. Its port must match `--port` (8080 in Docker). The old `ROOST_TAILSCALE_HOST` setting still works when `ROOST_URL` is unset.
+
+Before expiration, repeat the staging and certificate commands above. Verify the service user can read both published files before restarting Roost to load them. To return to local mode, remove the three settings and any legacy `ROOST_TAILSCALE_HOST` variable (native) or run `docker compose -f docker-compose.yml up -d` without the override. This keeps the same database.
 
 ### Account storage
 

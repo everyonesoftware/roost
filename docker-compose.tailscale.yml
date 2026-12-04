@@ -1,7 +1,8 @@
 services:
   roost:
     environment:
-      ROOST_TAILSCALE_HOST: ${ROOST_TAILSCALE_HOST:?Set the full MagicDNS hostname}
+      ROOST_URL: ${ROOST_URL:-}
+      ROOST_TAILSCALE_HOST: ${ROOST_TAILSCALE_HOST:-}
       ROOST_TAILSCALE_IP: ${ROOST_TAILSCALE_IP:?Set the host Tailscale IPv4 address}
       ROOST_TLS_DIR: /run/roost-tls
     volumes:
