@@ -15,9 +15,11 @@ func TestSceneChangesBothDevicesAndSurvivesRestart(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { closeDB() })
+	owner := setupOwner(t, handler)
 	req := func(method, route, body string, want int, fragments ...string) {
 		t.Helper()
 		r := httptest.NewRequest(method, route, strings.NewReader(body))
+		r.Header.Set("Authorization", "Bearer "+*owner)
 		if body != "" {
 			r.Header.Set("Content-Type", "application/json")
 		}
@@ -59,6 +61,7 @@ func TestRequestBoundaries(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer closeDB()
+	owner := setupOwner(t, h)
 	for _, tc := range []struct {
 		origin, contentType, body string
 		want                      int
@@ -70,6 +73,7 @@ func TestRequestBoundaries(t *testing.T) {
 		{"", "application/json", `{"padding":"` + strings.Repeat("x", 66000) + `"}`, 413},
 	} {
 		r := httptest.NewRequest(http.MethodPost, "/api/v1/devices", strings.NewReader(tc.body))
+		r.Header.Set("Authorization", "Bearer "+*owner)
 		r.Header.Set("Origin", tc.origin)
 		r.Header.Set("Content-Type", tc.contentType)
 		w := httptest.NewRecorder()

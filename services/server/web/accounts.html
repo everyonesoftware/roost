@@ -1,0 +1,12 @@
+<!doctype html>
+<html lang="en">
+<head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Roost accounts</title><link rel="stylesheet" href="/accounts.css"><script defer src="/accounts.js"></script></head>
+<body><main><header><span class="eyebrow">ROOST · LOCAL SERVER</span><h1>Roost accounts</h1></header>
+<p id="error" role="alert"></p>
+<button id="retry" type="button" hidden>Retry</button>
+<noscript>Enable JavaScript to manage accounts in this browser.</noscript>
+<section id="access" hidden><h2 id="access-title" tabindex="-1">Sign in</h2><p id="access-copy"></p>
+<form id="auth-form" method="post"><label>Username<input name="username" required maxlength="32" autocomplete="username" autocapitalize="none" spellcheck="false"></label><label>Password<input name="password" type="password" required maxlength="512" autocomplete="current-password"></label><button id="access-submit">Sign in</button></form></section>
+<section id="profile" hidden><h2 id="profile-title" tabindex="-1">Signed in</h2><p id="identity"></p><button id="sign-out" type="button">Sign out</button></section>
+<section id="manage" hidden><h2>Household accounts</h2><ul id="account-list"></ul><form id="member-form" method="post"><label>New username<input id="member-user" name="username" required minlength="3" maxlength="32" autocomplete="off" autocapitalize="none" spellcheck="false"></label><label>New password<input name="password" type="password" required minlength="15" maxlength="512" autocomplete="new-password"></label><p>Use at least 15 characters.</p><button>Add household member</button></form></section>
+</main></body></html>

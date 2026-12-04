@@ -224,17 +224,24 @@ func referenced(ctx context.Context, q queryer, id string) (device, error) {
 }
 
 func openAPI(path string) (http.Handler, func() error, error) {
+	if err := validateDatabasePath(path); err != nil {
+		return nil, nil, err
+	}
 	db, err := sql.Open("sqlite", path)
 	if err != nil {
 		return nil, nil, err
 	}
 	db.SetMaxOpenConns(1)
-	if _, err = db.Exec(`CREATE TABLE IF NOT EXISTS records(kind TEXT NOT NULL,id TEXT NOT NULL,body BLOB NOT NULL,PRIMARY KEY(kind,id)) WITHOUT ROWID`); err != nil {
+	if _, err = db.Exec(`CREATE TABLE IF NOT EXISTS records(kind TEXT NOT NULL,id TEXT NOT NULL,body BLOB NOT NULL,PRIMARY KEY(kind,id)) WITHOUT ROWID;` + accountSchema); err != nil {
 		db.Close()
 		return nil, nil, err
 	}
-	mux := http.NewServeMux()
-	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) {
+	public, mux := http.NewServeMux(), http.NewServeMux()
+	auth := authService{db: db, hashing: make(chan struct{}, 1)}
+	auth.routes(public, mux)
+	serveAccounts(public)
+	public.Handle("/api/v1/", auth.requireSession(mux))
+	public.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) {
 		err := db.PingContext(r.Context())
 		if err != nil {
 			reply(w, 0, nil, problem{503, "Database unavailable"})
@@ -424,10 +431,15 @@ func openAPI(path string) (http.Handler, func() error, error) {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("X-Content-Type-Options", "nosniff")
 		w.Header().Set("Cache-Control", "no-store")
-		if o := r.Header.Get("Origin"); o != "" && o != "http://"+r.Host && o != "https://"+r.Host {
+		origin := "http://" + r.Host
+		if r.TLS != nil {
+			origin = "https://" + r.Host
+		}
+		site := r.Header.Get("Sec-Fetch-Site")
+		if o := r.Header.Get("Origin"); (o != "" && o != origin) || (r.Method != "GET" && r.Method != "HEAD" && (site == "cross-site" || site == "same-site")) {
 			reply(w, 0, nil, problem{403, "Cross-origin requests are not allowed"})
 			return
 		}
-		mux.ServeHTTP(w, r)
+		public.ServeHTTP(w, r)
 	}), db.Close, nil
 }

@@ -32,7 +32,17 @@ func localOnly(next http.Handler) http.Handler {
 }
 
 func run(ctx context.Context, port int, path string) error {
-	if path == "" || path == ":memory:" {
+	if path == "" {
+		config, err := os.UserConfigDir()
+		if err != nil {
+			return err
+		}
+		if err := os.MkdirAll(config, 0700); err != nil {
+			return err
+		}
+		path = filepath.Join(config, "Roost", "roost.sqlite")
+	}
+	if path == ":memory:" {
 		return errors.New("provide a database file path")
 	}
 	abs, err := filepath.Abs(path)
@@ -44,6 +54,9 @@ func run(ctx context.Context, port int, path string) error {
 		return err
 	}
 	defer listener.Close()
+	if err := prepareDatabase(abs); err != nil {
+		return err
+	}
 	api, closeDB, err := openAPI(abs)
 	if err != nil {
 		return err
@@ -73,7 +86,7 @@ func run(ctx context.Context, port int, path string) error {
 
 func main() {
 	port := flag.Int("port", 8080, "loopback HTTP port (0 chooses a free port)")
-	db := flag.String("db", "roost.sqlite", "SQLite database file path")
+	db := flag.String("db", "", "SQLite database path in a private directory (default: Roost in user configuration folder)")
 	flag.Parse()
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
