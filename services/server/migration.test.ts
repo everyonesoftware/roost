@@ -23,10 +23,10 @@ function client(base:string) {
 }
 const setup='/api/v1/auth/setup', signIn='/api/v1/auth/sign-in', signOut='/api/v1/auth/sign-out', accounts='/api/v1/accounts', devices='/api/v1/devices', dashboard='/api/v1/dashboard', scenes='/api/v1/scenes';
 
-test('invalid external origins fail and HTTPS origin ports do not set the HTTP listener', ()=>{
+test('invalid external origins fail before opening the database', ()=>{
  const f=fixture();
  try {
-  const env={...process.env,ROOST_URL:'https://roost.example.com',ROOST_SETUP_CODE:''};
+  const env={...process.env,ROOST_URL:'https://roost.example.com'};
   for(const [overrides,message] of [[{ROOST_URL:'http://roost.example.com:8080'},/ROOST_URL/],
    [{ROOST_URL:'https://roost.example.com:0'},/ROOST_URL/],
    [{ROOST_URL:'https://roost.example.com:8080/path'},/ROOST_URL/],
@@ -35,11 +35,6 @@ test('invalid external origins fail and HTTPS origin ports do not set the HTTP l
    assert.ifError(run.error); assert.equal(run.status,1); assert.match(run.stderr,message);
   }
   assert.equal(existsSync(f.dbPath),false);
-  for(const ROOST_URL of [env.ROOST_URL,'https://roost.example.com:8443']) {
-   const run=spawnSync(process.execPath,['dist/main.js','--db',f.dbPath,'--port','0'],
-    {env:{...env,ROOST_URL},encoding:'utf8',timeout:30000});
-   assert.ifError(run.error); assert.equal(run.status,1); assert.match(run.stderr,/ROOST_SETUP_CODE/);
-  }
  }finally{rmSync(f.dir,{recursive:true,force:true});}
 });
 
@@ -48,13 +43,17 @@ test('first-run setup behind a private HTTPS proxy preserves the account boundar
  try {
   const domain='roost.example.com', origin=`https://${domain}`;
   const options={dbPath:f.dbPath,port:0,external:{origin:new URL(origin)}};
-  const setupCode='af'.repeat(32);
-  for(const code of [undefined,'invalid']) await assert.rejects(async()=>{
-   const unexpected=await startServer({...options,external:{...options.external,setupCode:code}});
-   await unexpected.close();
-  }, /ROOST_SETUP_CODE/);
-  const firstRun={...options,external:{...options.external,setupCode}};
-  server=await startServer(firstRun);
+  const readCode=()=>spawnSync(process.execPath,['dist/main.js','--db',f.dbPath,'--setup-code'],
+   {env:{...process.env,ROOST_URL:origin},encoding:'utf8',timeout:30000});
+  const missing=readCode(); assert.equal(missing.status,1); assert.equal(missing.stdout,'');
+  assert.equal(existsSync(f.dbPath),false);
+  server=await startServer(options);
+  const code=readCode();
+  assert.ifError(code.error); assert.equal(code.status,0);
+  const setupCode=code.stdout.trim(); assert.ok(/^[0-9a-f]{64}$/.test(setupCode));
+  await server.close();
+  server=await startServer(options);
+  assert.ok(readCode().stdout.trim()===setupCode,'setup code changed after restart');
   assert.equal(server.url,origin);
   const call=(path:string,params:{method?:string;headers?:Record<string,string>;body?:unknown;localAddress?:string}={})=>new Promise<{status:number;headers:import('node:http').IncomingHttpHeaders;body:string}>((resolve,reject)=>{
    const req=request({hostname:'127.0.0.1',port:server!.port,path,method:params.method,localAddress:params.localAddress,
@@ -83,6 +82,11 @@ test('first-run setup behind a private HTTPS proxy preserves the account boundar
   assert.equal(typeof created.headers['x-roost-session'],'string');
   assert.equal(created.headers['set-cookie'],undefined);
   assert.equal((await call(setup,remotePost)).status,409);
+  const claimed=readCode(); assert.equal(claimed.status,1); assert.equal(claimed.stdout,'');
+  {
+   using db=new DatabaseSync(f.dbPath,{readOnly:true});
+   assert.equal(db.prepare("SELECT 1 FROM roost_config WHERE key='owner_setup_code'").get(),undefined);
+  }
   assert.deepEqual(JSON.parse((await call(setup)).body),{needs_setup:false});
   await server.close();
   server=await startServer(options);

@@ -2,21 +2,21 @@ import { createServer } from 'node:http';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { once } from 'node:events';
-import { mkdirSync, readFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join, resolve, dirname } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { parseArgs } from 'node:util';
 import { DatabaseSync } from 'node:sqlite';
 import { prepareDatabase } from './storage.js';
-import { createLocalAuth } from './local-auth.js';
+import { createLocalAuth, pendingSetupCode } from './local-auth.js';
 import { routeHome } from './home.js';
 import { Problem, json } from './http.js';
 
 const maxBody = 64 * 1024;
 const csp = "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; form-action 'none'; frame-ancestors 'none'; base-uri 'none'";
 const loopback='127.0.0.1';
-type ExternalOrigin = {origin:URL;setupCode?:string};
+type ExternalOrigin = {origin:URL};
 function assets() {
   return new Map([['/','accounts.html','text/html'],['/accounts.js','accounts.js','text/javascript'],['/accounts.css','accounts.css','text/css']].map(([route,file,kind])=>[
     route,{body:readFileSync(new URL(`./web/${file}`,import.meta.url),'utf8'),kind},
@@ -110,7 +110,7 @@ export async function startServer({dbPath,port,external}: {dbPath:string;port:nu
     db.exec(`PRAGMA busy_timeout=3000; PRAGMA secure_delete=ON; CREATE TABLE IF NOT EXISTS records(kind TEXT NOT NULL,id TEXT NOT NULL,body BLOB NOT NULL,PRIMARY KEY(kind,id)) WITHOUT ROWID;`);
     authDb=new DatabaseSync(path);
     authDb.exec('PRAGMA busy_timeout=3000; PRAGMA secure_delete=ON');
-    const auth=await createLocalAuth(authDb,url,db,external&&{code:external.setupCode});
+    const auth=await createLocalAuth(authDb,url,db,!!external);
     handle=async(req,peer)=>{
       const path=new URL(req.url).pathname, read=req.method==='GET'||req.method==='HEAD';
       if(path==='/healthz'&&read){db.prepare('SELECT 1').get();return json({status:'ok'});}
@@ -133,24 +133,32 @@ function defaultDatabase() {
 }
 
 function externalOrigin(): ExternalOrigin | undefined {
-  const {ROOST_URL:url,ROOST_SETUP_CODE:setupCode}=process.env;
-  if(!url && !setupCode) return;
+  const url=process.env.ROOST_URL;
+  if(!url) return;
   const label='[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?';
   const domain=`${label}(?:\\.${label})*`;
-  if(!url || url!==url.trim() || !new RegExp(`^https://${domain}(?::[0-9]{1,5})?/?$`,'i').test(url) || !URL.canParse(url)) {
+  if(url!==url.trim() || !new RegExp(`^https://${domain}(?::[0-9]{1,5})?/?$`,'i').test(url) || !URL.canParse(url)) {
     throw new Error('ROOST_URL must be an HTTPS origin, for example https://roost.example.com');
   }
   const origin=new URL(url);
   if(origin.port==='0') throw new Error('ROOST_URL must not use port zero');
-  return {origin,setupCode};
+  return {origin};
 }
 
 async function main() {
-  const {values}=parseArgs({options:{port:{type:'string'},db:{type:'string'},help:{type:'boolean',short:'h'}}});
-  if(values.help){console.log('Usage: npm start -- [--port PORT] [--db path/to/private/roost.sqlite]');return;}
+  const {values}=parseArgs({options:{port:{type:'string'},db:{type:'string'},'setup-code':{type:'boolean'},help:{type:'boolean',short:'h'}}});
+  if(values.help){console.log('Usage: npm start -- [--port PORT] [--db path/to/private/roost.sqlite] [--setup-code]');return;}
   if(values.port!==undefined && (!/^\d+$/.test(values.port) || Number(values.port)>65535))throw new Error('Port must be an integer from 0 to 65535');
   const port=Number(values.port ?? '8080'), external=externalOrigin();
   const dbPath=values.db ?? defaultDatabase();
+  if(values['setup-code']) {
+    if(!external || !existsSync(dbPath)) throw new Error('No pending owner setup. Start Roost with ROOST_URL first.');
+    using db=new DatabaseSync(prepareDatabase(dbPath),{readOnly:true});
+    const code=pendingSetupCode(db);
+    if(!code) throw new Error('No pending owner setup. If an owner exists, sign in normally.');
+    console.log(code);
+    return;
+  }
   if(!values.db) mkdirSync(dirname(dirname(dbPath)),{recursive:true,mode:0o700});
   const server=await startServer({dbPath,port,external});
   console.log(`Roost listening at http://${loopback}:${server.port}${external?` for ${server.url}`:''} (simulation only)`);

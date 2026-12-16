@@ -71,6 +71,13 @@ function bearerHeaders(req:Request) {
 function isSetupCode(value:unknown): value is string {
   return typeof value==='string' && value.length===64 && !/[^0-9a-f]/.test(value);
 }
+export function pendingSetupCode(db: DatabaseSync) {
+  const schema = db.prepare(`SELECT count(*) AS n FROM sqlite_master WHERE type='table' AND name IN ('roost_config','user')`).get();
+  if (schema?.n!==2) return undefined;
+  const row = db.prepare(`SELECT value FROM roost_config WHERE key='owner_setup_code'
+    AND NOT EXISTS (SELECT 1 FROM "user" WHERE role='admin')`).get();
+  return isSetupCode(row?.value) ? row.value : undefined;
+}
 async function credentials(req:Request, create: boolean, remoteSetup?:{code?:string}) {
   const data = await jsonBody(req, remoteSetup ? ['username', 'password', 'setup_code'] : ['username', 'password']);
   if (remoteSetup && (!isSetupCode(remoteSetup.code) || !isSetupCode(data.setup_code) ||
@@ -85,7 +92,7 @@ async function credentials(req:Request, create: boolean, remoteSetup?:{code?:str
   return { username, password };
 }
 
-export async function createLocalAuth(db: DatabaseSync, baseURL: string, reads: DatabaseSync = db, remoteSetup?:{code?:string}) {
+export async function createLocalAuth(db: DatabaseSync, baseURL: string, reads: DatabaseSync = db, remote = false) {
   const auth = betterAuth({
     database: db, secret: authSecret(db), baseURL, appName: 'Roost', telemetry: {enabled:false},
     trustedOrigins: [baseURL],
@@ -117,9 +124,15 @@ export async function createLocalAuth(db: DatabaseSync, baseURL: string, reads: 
       );
     END;`);
   const ownerExists = () => !!reads.prepare(`SELECT 1 FROM "user" WHERE role='admin'`).get();
-  if (remoteSetup && !ownerExists() && !isSetupCode(remoteSetup.code)) {
-    throw new Error('Set ROOST_SETUP_CODE to a secret generated with openssl rand -hex 32 before starting remote owner setup');
+  db.exec(`CREATE TRIGGER IF NOT EXISTS roost_clear_setup_code AFTER INSERT ON "user" WHEN NEW.role='admin' BEGIN
+    DELETE FROM roost_config WHERE key='owner_setup_code';
+  END;`);
+  if (remote && !ownerExists()) {
+    db.prepare(`INSERT OR IGNORE INTO roost_config (key,value) SELECT 'owner_setup_code', ?
+      WHERE NOT EXISTS (SELECT 1 FROM "user" WHERE role='admin')`).run(randomBytes(32).toString('hex'));
+    if (!pendingSetupCode(reads) && !ownerExists()) throw new Error('Invalid owner setup code in database');
   }
+  const remoteSetup = remote ? {code:pendingSetupCode(reads)} : undefined;
   const nameExists = (username:string) => !!reads.prepare(`SELECT 1 FROM "user" WHERE email=?`).get(emailFor(username));
   const publicProfile = (user:User) => {
     const row=reads.prepare('SELECT id FROM roost_public_ids WHERE user_id=?').get(user.id);
