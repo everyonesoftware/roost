@@ -118,7 +118,7 @@ export async function createLocalAuth(db: DatabaseSync, baseURL: string, reads: 
     END;`);
   const ownerExists = () => !!reads.prepare(`SELECT 1 FROM "user" WHERE role='admin'`).get();
   if (remoteSetup && !ownerExists() && !isSetupCode(remoteSetup.code)) {
-    throw new Error('Set ROOST_SETUP_CODE to a secret generated with openssl rand -hex 32 before starting Tailscale owner setup');
+    throw new Error('Set ROOST_SETUP_CODE to a secret generated with openssl rand -hex 32 before starting remote owner setup');
   }
   const nameExists = (username:string) => !!reads.prepare(`SELECT 1 FROM "user" WHERE email=?`).get(emailFor(username));
   const publicProfile = (user:User) => {

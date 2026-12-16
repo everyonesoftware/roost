@@ -139,25 +139,21 @@ function defaultDatabase() {
   return join(root,'Roost','roost.sqlite');
 }
 
-function tailscaleTLS(explicitPort:number|undefined): (DirectTLS & {port:number}) | undefined {
-  const {ROOST_URL:url,ROOST_TAILSCALE_HOST:host,ROOST_TAILSCALE_IP:address,ROOST_TLS_DIR:dir,ROOST_SETUP_CODE:setupCode}=process.env;
-  if(!url && !host && !address && !dir) return;
+function directTLS(explicitPort:number|undefined): (DirectTLS & {port:number}) | undefined {
+  const {ROOST_URL:url,ROOST_BIND_IP:address,ROOST_TLS_DIR:dir,ROOST_SETUP_CODE:setupCode}=process.env;
+  if(!url && !address && !dir && !setupCode) return;
   const label='[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?';
-  const domain=`${label}\\.${label}\\.ts\\.net`;
-  if(url && (url!==url.trim() || !new RegExp(`^https://${domain}(?::[0-9]{1,5})?/?$`,'i').test(url) || !URL.canParse(url))) {
-    throw new Error('ROOST_URL must be an HTTPS MagicDNS origin, for example https://machine.tailnet.ts.net:8080');
+  const domain=`${label}(?:\\.${label})*`;
+  if(!url || url!==url.trim() || !new RegExp(`^https://${domain}(?::[0-9]{1,5})?/?$`,'i').test(url) || !URL.canParse(url)) {
+    throw new Error('ROOST_URL must be an HTTPS origin, for example https://roost.example.com');
   }
-  if(!url && (!host || host!==host.trim() || !new RegExp(`^${domain}$`,'i').test(host))) {
-    throw new Error('ROOST_TAILSCALE_HOST must be the full machine name (machine.tailnet.ts.net)');
-  }
-  const origin=new URL(url || `https://${host}:${explicitPort ?? 8080}`);
+  const origin=new URL(url);
   const port=Number(origin.port || 443);
-  if(url && explicitPort!==undefined && explicitPort!==port) throw new Error('ROOST_URL port must match --port');
-  if(!address || !isIPv4(address) || !address.startsWith('100.') ||
-    Number(address.split('.')[1])<64 || Number(address.split('.')[1])>127) {
-    throw new Error('ROOST_TAILSCALE_IP must be this machine’s Tailscale IPv4 address (tailscale ip -4)');
+  if(explicitPort!==undefined && explicitPort!==port) throw new Error('ROOST_URL port must match --port');
+  if(!address || !isIPv4(address) || Number(address.split('.')[0])===0 || Number(address.split('.')[0])>=224) {
+    throw new Error('ROOST_BIND_IP must be a specific local unicast IPv4 address');
   }
-  if(!dir || !port) throw new Error('Tailscale HTTPS requires ROOST_TLS_DIR and a nonzero port');
+  if(!dir || !port) throw new Error('Direct HTTPS requires ROOST_TLS_DIR and a nonzero port');
   return {origin,port,address,cert:readFileSync(join(dir,'cert.pem')),key:readFileSync(join(dir,'key.pem')),setupCode};
 }
 
@@ -166,7 +162,7 @@ async function main() {
   if(values.help){console.log('Usage: npm start -- [--port PORT] [--db path/to/private/roost.sqlite]');return;}
   if(values.port!==undefined && (!/^\d+$/.test(values.port) || Number(values.port)>65535))throw new Error('Port must be an integer from 0 to 65535');
   const explicitPort=values.port===undefined ? undefined : Number(values.port);
-  const tls=tailscaleTLS(explicitPort), port=tls?.port ?? explicitPort ?? 8080;
+  const tls=directTLS(explicitPort), port=tls?.port ?? explicitPort ?? 8080;
   const dbPath=values.db ?? defaultDatabase();
   if(!values.db) mkdirSync(dirname(dirname(dbPath)),{recursive:true,mode:0o700});
   const server=await startServer({dbPath,port,tls});
