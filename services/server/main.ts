@@ -139,7 +139,7 @@ function defaultDatabase() {
   return join(root,'Roost','roost.sqlite');
 }
 
-function tailscaleTLS(port:number): DirectTLS | undefined {
+function tailscaleTLS(explicitPort:number|undefined): (DirectTLS & {port:number}) | undefined {
   const {ROOST_URL:url,ROOST_TAILSCALE_HOST:host,ROOST_TAILSCALE_IP:address,ROOST_TLS_DIR:dir,ROOST_SETUP_CODE:setupCode}=process.env;
   if(!url && !host && !address && !dir) return;
   const label='[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?';
@@ -150,21 +150,23 @@ function tailscaleTLS(port:number): DirectTLS | undefined {
   if(!url && (!host || host!==host.trim() || !new RegExp(`^${domain}$`,'i').test(host))) {
     throw new Error('ROOST_TAILSCALE_HOST must be the full machine name (machine.tailnet.ts.net)');
   }
-  const origin=new URL(url || `https://${host}:${port}`);
-  if(url && Number(origin.port || 443)!==port) throw new Error('ROOST_URL port must match --port');
+  const origin=new URL(url || `https://${host}:${explicitPort ?? 8080}`);
+  const port=Number(origin.port || 443);
+  if(url && explicitPort!==undefined && explicitPort!==port) throw new Error('ROOST_URL port must match --port');
   if(!address || !isIPv4(address) || !address.startsWith('100.') ||
     Number(address.split('.')[1])<64 || Number(address.split('.')[1])>127) {
     throw new Error('ROOST_TAILSCALE_IP must be this machine’s Tailscale IPv4 address (tailscale ip -4)');
   }
-  if(!dir || !port) throw new Error('Tailscale HTTPS requires ROOST_TLS_DIR and a fixed --port');
-  return {origin,address,cert:readFileSync(join(dir,'cert.pem')),key:readFileSync(join(dir,'key.pem')),setupCode};
+  if(!dir || !port) throw new Error('Tailscale HTTPS requires ROOST_TLS_DIR and a nonzero port');
+  return {origin,port,address,cert:readFileSync(join(dir,'cert.pem')),key:readFileSync(join(dir,'key.pem')),setupCode};
 }
 
 async function main() {
-  const {values}=parseArgs({options:{port:{type:'string',default:'8080'},db:{type:'string'},help:{type:'boolean',short:'h'}}});
-  if(values.help){console.log('Usage: npm start -- [--port 8080] [--db path/to/private/roost.sqlite]');return;}
-  if(!/^\d+$/.test(values.port) || Number(values.port)>65535)throw new Error('Port must be an integer from 0 to 65535');
-  const port=Number(values.port), tls=tailscaleTLS(port);
+  const {values}=parseArgs({options:{port:{type:'string'},db:{type:'string'},help:{type:'boolean',short:'h'}}});
+  if(values.help){console.log('Usage: npm start -- [--port PORT] [--db path/to/private/roost.sqlite]');return;}
+  if(values.port!==undefined && (!/^\d+$/.test(values.port) || Number(values.port)>65535))throw new Error('Port must be an integer from 0 to 65535');
+  const explicitPort=values.port===undefined ? undefined : Number(values.port);
+  const tls=tailscaleTLS(explicitPort), port=tls?.port ?? explicitPort ?? 8080;
   const dbPath=values.db ?? defaultDatabase();
   if(!values.db) mkdirSync(dirname(dirname(dbPath)),{recursive:true,mode:0o700});
   const server=await startServer({dbPath,port,tls});

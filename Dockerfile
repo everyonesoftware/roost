@@ -24,4 +24,4 @@ RUN install -d -m 0700 -o node -g node /data
 USER node
 VOLUME ["/data"]
 HEALTHCHECK --interval=30s --timeout=5s --start-period=10s CMD ["node", "healthcheck.mjs"]
-ENTRYPOINT ["node", "dist/main.js", "--db", "/data/roost.sqlite", "--port", "8080"]
+ENTRYPOINT ["node", "dist/main.js", "--db", "/data/roost.sqlite"]

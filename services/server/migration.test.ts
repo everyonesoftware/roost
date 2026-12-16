@@ -28,7 +28,9 @@ test('incomplete or invalid Tailscale environment fails before opening the datab
  try {
   const env={...process.env,ROOST_URL:'https://roost.example.ts.net:8080',ROOST_TAILSCALE_HOST:'',ROOST_TAILSCALE_IP:'100.90.80.70',ROOST_TLS_DIR:f.dir};
   for(const [overrides,message] of [[{ROOST_URL:'http://roost.example.ts.net:8080'},/ROOST_URL/],
-   [{ROOST_URL:'https://roost.example.ts.net:8443'},/ROOST_URL/],
+   [{ROOST_URL:'https://roost.example.ts.net',ROOST_TAILSCALE_HOST:'bad legacy value'},/cert\.pem/],
+   [{ROOST_URL:'https://roost.example.ts.net:8443'},/cert\.pem/],
+   [{ROOST_URL:'https://roost.example.ts.net:0'},/nonzero port/],
    [{ROOST_URL:'https://roost.example.ts.net:8080/path',ROOST_TAILSCALE_HOST:'roost.example.ts.net'},/ROOST_URL/],
    [{ROOST_URL:'',ROOST_TAILSCALE_HOST:'roost.example.ts.net'},/cert\.pem/],
    [{ROOST_URL:'',ROOST_TAILSCALE_HOST:'https://roost.example.ts.net'},/ROOST_TAILSCALE_HOST/],
@@ -36,6 +38,9 @@ test('incomplete or invalid Tailscale environment fails before opening the datab
    const run=spawnSync(process.execPath,['dist/main.js','--db',f.dbPath],{env:{...env,...overrides},encoding:'utf8',timeout:30000});
    assert.ifError(run.error); assert.equal(run.status,1); assert.match(run.stderr,message);
   }
+  const mismatch=spawnSync(process.execPath,['dist/main.js','--db',f.dbPath,'--port','8080'],
+   {env:{...env,ROOST_URL:'https://roost.example.ts.net'},encoding:'utf8',timeout:30000});
+  assert.ifError(mismatch.error); assert.equal(mismatch.status,1); assert.match(mismatch.stderr,/ROOST_URL port must match --port/);
   assert.equal(existsSync(f.dbPath),false);
  }finally{rmSync(f.dir,{recursive:true,force:true});}
 });
