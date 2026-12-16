@@ -2,7 +2,6 @@ services:
   roost:
     environment:
       ROOST_URL: ${ROOST_URL:?Set the HTTPS origin}
-      ROOST_BIND_IP: ${ROOST_BIND_IP:?Set the local IPv4 bind address}
       ROOST_TLS_DIR: /run/roost-tls
       ROOST_SETUP_CODE: ${ROOST_SETUP_CODE:-}
     volumes:

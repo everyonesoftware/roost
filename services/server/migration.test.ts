@@ -26,14 +26,13 @@ const setup='/api/v1/auth/setup', signIn='/api/v1/auth/sign-in', signOut='/api/v
 test('incomplete or invalid direct HTTPS settings fail before opening the database', ()=>{
  const f=fixture();
  try {
-  const env={...process.env,ROOST_URL:'https://roost.example.com:8080',ROOST_BIND_IP:'192.168.50.20',ROOST_TLS_DIR:f.dir};
+  const env={...process.env,ROOST_URL:'https://localhost:8080',ROOST_TLS_DIR:f.dir};
   for(const [overrides,message] of [[{ROOST_URL:'http://roost.example.com:8080'},/ROOST_URL/],
    [{ROOST_URL:'https://roost.example.com'},/cert\.pem/],
    [{ROOST_URL:'https://roost.example.com:8443'},/cert\.pem/],
    [{ROOST_URL:'https://roost.example.com:0'},/nonzero port/],
    [{ROOST_URL:'https://roost.example.com:8080/path'},/ROOST_URL/],
-   [{ROOST_URL:''},/ROOST_URL/],[{ROOST_BIND_IP:''},/ROOST_BIND_IP/],
-   [{ROOST_BIND_IP:'0.0.0.0'},/ROOST_BIND_IP/],[{ROOST_BIND_IP:'224.0.0.1'},/ROOST_BIND_IP/],
+   [{ROOST_URL:''},/ROOST_URL/],
    [{ROOST_TLS_DIR:''},/ROOST_TLS_DIR/],[{},/cert\.pem/]] as const) {
    const run=spawnSync(process.execPath,['dist/main.js','--db',f.dbPath],{env:{...env,...overrides},encoding:'utf8',timeout:30000});
    assert.ifError(run.error); assert.equal(run.status,1); assert.match(run.stderr,message);

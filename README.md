@@ -34,11 +34,10 @@ The `roost-data` named volume holds the private SQLite database, including accou
 
 ### Access Roost over private HTTPS
 
-You can create the owner from a laptop on your private network; no server-local browser setup is needed. Configure the HTTPS origin clients use, the specific local IPv4 address in Roost's network namespace, and a directory containing `cert.pem` (certificate and chain) and `key.pem` (private key). The certificate must cover the configured URL and be trusted by clients and the image health check:
+You can create the owner from a laptop on your private network; no server-local browser setup is needed. Set the HTTPS origin clients use and a directory containing `cert.pem` (certificate and chain) and `key.pem` (private key). The certificate must cover the configured URL and be trusted by clients and the image health check:
 
 ```sh
 export ROOST_URL=https://roost.example.com
-export ROOST_BIND_IP=192.168.50.20
 export ROOST_TLS_DIR=/absolute/path/to/roost-tls
 ```
 
@@ -52,7 +51,7 @@ docker compose -f docker-compose.yml -f docker-compose.https.yml up -d
 
 Open `ROOST_URL` from an allowed device and enter the code on **Create owner account**. Once the owner exists, remove `ROOST_SETUP_CODE` and recreate the container (or restart the native service). Existing owners just sign in.
 
-For native installs, run `npm start` with the same settings. Roost replaces the loopback HTTP listener with HTTPS on the configured address only. Do not use a reverse proxy or public port forwarding. If switching an existing deployment, keep the same database volume and replace the previous network-specific bind setting with `ROOST_BIND_IP`.
+For native installs, run `npm start` with the same settings. For `localhost` or `127.0.0.1`, HTTPS stays on loopback. Otherwise, Roost resolves the hostname in `ROOST_URL` and binds to its one matching local IPv4 address. Ensure the name resolves inside Roost's network namespace to that address; Roost refuses to start if there is no unique local match. Do not use a reverse proxy or public port forwarding. If switching an existing deployment, keep the same database volume and remove any old bind-address setting.
 
 `ROOST_URL` has no path, query, or fragment. Omitting its port selects 443; an explicit `--port` must agree with the URL. Ensure nothing else is listening on that address and port. Run Roost without root and use a higher URL port if the service user cannot bind 443; do not lower the host-wide privileged-port threshold. To return to loopback HTTP on port 8080, remove the HTTPS settings or run Compose without the HTTPS override.
 

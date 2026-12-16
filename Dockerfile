@@ -19,9 +19,9 @@ WORKDIR /app
 COPY --from=build /app/package.json ./
 COPY --from=build /app/node_modules ./node_modules
 COPY --from=build /app/dist ./dist
-COPY scripts/healthcheck.mjs ./
+COPY scripts/healthcheck.mjs scripts/
 RUN install -d -m 0700 -o node -g node /data
 USER node
 VOLUME ["/data"]
-HEALTHCHECK --interval=30s --timeout=5s --start-period=10s CMD ["node", "healthcheck.mjs"]
+HEALTHCHECK --interval=30s --timeout=5s --start-period=10s CMD ["node", "scripts/healthcheck.mjs"]
 ENTRYPOINT ["node", "dist/main.js", "--db", "/data/roost.sqlite"]

@@ -1,7 +1,6 @@
 import { createServer } from 'node:http';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import { createServer as createHttpsServer } from 'node:https';
-import { isIPv4 } from 'node:net';
 import type { AddressInfo } from 'node:net';
 import { once } from 'node:events';
 import { mkdirSync, readFileSync } from 'node:fs';
@@ -14,6 +13,7 @@ import { prepareDatabase } from './storage.js';
 import { createLocalAuth } from './local-auth.js';
 import { routeHome } from './home.js';
 import { Problem, json } from './http.js';
+import { httpsAddress, loopback } from './listener.js';
 
 const maxBody = 64 * 1024;
 const csp = "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; form-action 'none'; frame-ancestors 'none'; base-uri 'none'";
@@ -106,7 +106,7 @@ export async function startServer({dbPath,port,tls}: {dbPath:string;port:number;
   };
   try {
     if(!tls) {
-      const listening=once(server,'listening'); server.listen(port,'127.0.0.1'); await listening;
+      const listening=once(server,'listening'); server.listen(port,loopback); await listening;
       actualPort=(server.address() as AddressInfo).port;
     }
     const url=tls?.origin.origin ?? `http://127.0.0.1:${actualPort}`;
@@ -139,9 +139,9 @@ function defaultDatabase() {
   return join(root,'Roost','roost.sqlite');
 }
 
-function directTLS(explicitPort:number|undefined): (DirectTLS & {port:number}) | undefined {
-  const {ROOST_URL:url,ROOST_BIND_IP:address,ROOST_TLS_DIR:dir,ROOST_SETUP_CODE:setupCode}=process.env;
-  if(!url && !address && !dir && !setupCode) return;
+async function directTLS(explicitPort:number|undefined): Promise<(DirectTLS & {port:number}) | undefined> {
+  const {ROOST_URL:url,ROOST_TLS_DIR:dir,ROOST_SETUP_CODE:setupCode}=process.env;
+  if(!url && !dir && !setupCode) return;
   const label='[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?';
   const domain=`${label}(?:\\.${label})*`;
   if(!url || url!==url.trim() || !new RegExp(`^https://${domain}(?::[0-9]{1,5})?/?$`,'i').test(url) || !URL.canParse(url)) {
@@ -150,11 +150,9 @@ function directTLS(explicitPort:number|undefined): (DirectTLS & {port:number}) |
   const origin=new URL(url);
   const port=Number(origin.port || 443);
   if(explicitPort!==undefined && explicitPort!==port) throw new Error('ROOST_URL port must match --port');
-  if(!address || !isIPv4(address) || Number(address.split('.')[0])===0 || Number(address.split('.')[0])>=224) {
-    throw new Error('ROOST_BIND_IP must be a specific local unicast IPv4 address');
-  }
   if(!dir || !port) throw new Error('Direct HTTPS requires ROOST_TLS_DIR and a nonzero port');
-  return {origin,port,address,cert:readFileSync(join(dir,'cert.pem')),key:readFileSync(join(dir,'key.pem')),setupCode};
+  const cert=readFileSync(join(dir,'cert.pem')), key=readFileSync(join(dir,'key.pem'));
+  return {origin,port,address:await httpsAddress(origin.hostname),cert,key,setupCode};
 }
 
 async function main() {
@@ -162,7 +160,7 @@ async function main() {
   if(values.help){console.log('Usage: npm start -- [--port PORT] [--db path/to/private/roost.sqlite]');return;}
   if(values.port!==undefined && (!/^\d+$/.test(values.port) || Number(values.port)>65535))throw new Error('Port must be an integer from 0 to 65535');
   const explicitPort=values.port===undefined ? undefined : Number(values.port);
-  const tls=directTLS(explicitPort), port=tls?.port ?? explicitPort ?? 8080;
+  const tls=await directTLS(explicitPort), port=tls?.port ?? explicitPort ?? 8080;
   const dbPath=values.db ?? defaultDatabase();
   if(!values.db) mkdirSync(dirname(dirname(dbPath)),{recursive:true,mode:0o700});
   const server=await startServer({dbPath,port,tls});
