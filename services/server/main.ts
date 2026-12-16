@@ -1,6 +1,5 @@
 import { createServer } from 'node:http';
 import type { IncomingMessage, ServerResponse } from 'node:http';
-import { createServer as createHttpsServer } from 'node:https';
 import type { AddressInfo } from 'node:net';
 import { once } from 'node:events';
 import { mkdirSync, readFileSync } from 'node:fs';
@@ -13,25 +12,25 @@ import { prepareDatabase } from './storage.js';
 import { createLocalAuth } from './local-auth.js';
 import { routeHome } from './home.js';
 import { Problem, json } from './http.js';
-import { httpsAddress, loopback } from './listener.js';
 
 const maxBody = 64 * 1024;
 const csp = "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; form-action 'none'; frame-ancestors 'none'; base-uri 'none'";
-type DirectTLS = {origin:URL;address:string;cert:Buffer;key:Buffer;setupCode?:string};
+const loopback='127.0.0.1';
+type ExternalOrigin = {origin:URL;setupCode?:string};
 function assets() {
   return new Map([['/','accounts.html','text/html'],['/accounts.js','accounts.js','text/javascript'],['/accounts.css','accounts.css','text/css']].map(([route,file,kind])=>[
     route,{body:readFileSync(new URL(`./web/${file}`,import.meta.url),'utf8'),kind},
   ]));
 }
 
-async function httpRequest(incoming: IncomingMessage, port: number, tls: DirectTLS | undefined) {
+async function httpRequest(incoming: IncomingMessage, port: number, external: ExternalOrigin | undefined) {
   const method=incoming.method ?? 'GET';
   const host=incoming.headersDistinct.host?.length===1?incoming.headers.host:undefined;
-  if (tls ? host?.toLowerCase()!==tls.origin.host :
-    incoming.socket.remoteAddress!=='127.0.0.1' || (host!==`127.0.0.1:${port}` && host?.toLowerCase()!==`localhost:${port}`)) {
-    throw new Problem(403,tls?'Unexpected Roost host':'Roost is local-only');
+  if (incoming.socket.remoteAddress!==loopback || (external ? host?.toLowerCase()!==external.origin.host :
+    host!==`${loopback}:${port}` && host?.toLowerCase()!==`localhost:${port}`)) {
+    throw new Problem(403,external?'Unexpected Roost host':'Roost is local-only');
   }
-  const origin=tls?.origin.origin ?? `http://${host}`;
+  const origin=external?.origin.origin ?? `http://${host}`;
   const origins=incoming.headersDistinct.origin;
   if ((origins && (origins.length!==1 || origins[0]!==origin)) ||
     (!['GET','HEAD'].includes(method) && ['cross-site','same-site'].includes(String(incoming.headers['sec-fetch-site'])))) {
@@ -72,7 +71,7 @@ async function send(out:ServerResponse, method:string|undefined, response:Respon
   out.end(method==='HEAD'?undefined:body);
 }
 
-export async function startServer({dbPath,port,tls}: {dbPath:string;port:number;tls?:DirectTLS}) {
+export async function startServer({dbPath,port,external}: {dbPath:string;port:number;external?:ExternalOrigin}) {
   const files=assets();
   // Better Auth can hold an asynchronous transaction on its connection. Never
   // run app queries on that connection, lest they join an unrelated transaction.
@@ -80,7 +79,7 @@ export async function startServer({dbPath,port,tls}: {dbPath:string;port:number;
   let actualPort=0;
   let handle:((req:Request,peer:string)=>Promise<Response>)|undefined;
   const options={maxHeaderSize:16*1024,headersTimeout:3000,requestTimeout:10000,keepAliveTimeout:5000};
-  const server=tls?createHttpsServer({...options,cert:tls.cert,key:tls.key,handshakeTimeout:5000}):createServer(options);
+  const server=createServer(options);
   const path=prepareDatabase(dbPath);
   const db=new DatabaseSync(path);
   server.on('request',(incoming:IncomingMessage,out:ServerResponse)=>{
@@ -88,7 +87,7 @@ export async function startServer({dbPath,port,tls}: {dbPath:string;port:number;
       let response:Response;
       try {
         const peer=incoming.socket.remoteAddress ?? '';
-        const req=await httpRequest(incoming,actualPort,tls);
+        const req=await httpRequest(incoming,actualPort,external);
         response=handle?await handle(req,peer):json({error:'Roost is starting'},503);
       } catch(error) {
         if (!(error instanceof Problem)) console.error('Roost request failed:',error instanceof Error?error.name:'unknown error');
@@ -105,15 +104,13 @@ export async function startServer({dbPath,port,tls}: {dbPath:string;port:number;
     if(db.isOpen)db.close();
   };
   try {
-    if(!tls) {
-      const listening=once(server,'listening'); server.listen(port,loopback); await listening;
-      actualPort=(server.address() as AddressInfo).port;
-    }
-    const url=tls?.origin.origin ?? `http://127.0.0.1:${actualPort}`;
+    const listening=once(server,'listening'); server.listen(port,loopback); await listening;
+    actualPort=(server.address() as AddressInfo).port;
+    const url=external?.origin.origin ?? `http://${loopback}:${actualPort}`;
     db.exec(`PRAGMA busy_timeout=3000; PRAGMA secure_delete=ON; CREATE TABLE IF NOT EXISTS records(kind TEXT NOT NULL,id TEXT NOT NULL,body BLOB NOT NULL,PRIMARY KEY(kind,id)) WITHOUT ROWID;`);
     authDb=new DatabaseSync(path);
     authDb.exec('PRAGMA busy_timeout=3000; PRAGMA secure_delete=ON');
-    const auth=await createLocalAuth(authDb,url,db,tls&&{code:tls.setupCode});
+    const auth=await createLocalAuth(authDb,url,db,external&&{code:external.setupCode});
     handle=async(req,peer)=>{
       const path=new URL(req.url).pathname, read=req.method==='GET'||req.method==='HEAD';
       if(path==='/healthz'&&read){db.prepare('SELECT 1').get();return json({status:'ok'});}
@@ -125,10 +122,6 @@ export async function startServer({dbPath,port,tls}: {dbPath:string;port:number;
       await auth.session(req);
       return await routeHome(db,req)??json({error:'Not found'},404);
     };
-    if(tls) {
-      const listening=once(server,'listening'); server.listen(port,tls.address); await listening;
-      actualPort=(server.address() as AddressInfo).port;
-    }
     return {url, port:actualPort, close:shutdown};
   } catch(error) {await shutdown();throw error;}
 }
@@ -139,32 +132,28 @@ function defaultDatabase() {
   return join(root,'Roost','roost.sqlite');
 }
 
-async function directTLS(explicitPort:number|undefined): Promise<(DirectTLS & {port:number}) | undefined> {
-  const {ROOST_URL:url,ROOST_TLS_DIR:dir,ROOST_SETUP_CODE:setupCode}=process.env;
-  if(!url && !dir && !setupCode) return;
+function externalOrigin(): ExternalOrigin | undefined {
+  const {ROOST_URL:url,ROOST_SETUP_CODE:setupCode}=process.env;
+  if(!url && !setupCode) return;
   const label='[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?';
   const domain=`${label}(?:\\.${label})*`;
   if(!url || url!==url.trim() || !new RegExp(`^https://${domain}(?::[0-9]{1,5})?/?$`,'i').test(url) || !URL.canParse(url)) {
     throw new Error('ROOST_URL must be an HTTPS origin, for example https://roost.example.com');
   }
   const origin=new URL(url);
-  const port=Number(origin.port || 443);
-  if(explicitPort!==undefined && explicitPort!==port) throw new Error('ROOST_URL port must match --port');
-  if(!dir || !port) throw new Error('Direct HTTPS requires ROOST_TLS_DIR and a nonzero port');
-  const cert=readFileSync(join(dir,'cert.pem')), key=readFileSync(join(dir,'key.pem'));
-  return {origin,port,address:await httpsAddress(origin.hostname),cert,key,setupCode};
+  if(origin.port==='0') throw new Error('ROOST_URL must not use port zero');
+  return {origin,setupCode};
 }
 
 async function main() {
   const {values}=parseArgs({options:{port:{type:'string'},db:{type:'string'},help:{type:'boolean',short:'h'}}});
   if(values.help){console.log('Usage: npm start -- [--port PORT] [--db path/to/private/roost.sqlite]');return;}
   if(values.port!==undefined && (!/^\d+$/.test(values.port) || Number(values.port)>65535))throw new Error('Port must be an integer from 0 to 65535');
-  const explicitPort=values.port===undefined ? undefined : Number(values.port);
-  const tls=await directTLS(explicitPort), port=tls?.port ?? explicitPort ?? 8080;
+  const port=Number(values.port ?? '8080'), external=externalOrigin();
   const dbPath=values.db ?? defaultDatabase();
   if(!values.db) mkdirSync(dirname(dirname(dbPath)),{recursive:true,mode:0o700});
-  const server=await startServer({dbPath,port,tls});
-  console.log(`Roost listening at ${server.url} (simulation only)`);
+  const server=await startServer({dbPath,port,external});
+  console.log(`Roost listening at http://${loopback}:${server.port}${external?` for ${server.url}`:''} (simulation only)`);
   for(const signal of ['SIGINT','SIGTERM'] as const)process.once(signal,()=>void server.close().catch(error=>{console.error(error);process.exitCode=1;}));
 }
 if(process.argv[1]&&import.meta.url===pathToFileURL(resolve(process.argv[1])).href) {

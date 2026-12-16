@@ -4,6 +4,9 @@ services:
     network_mode: host
     restart: unless-stopped
     read_only: true
+    environment:
+      ROOST_URL: ${ROOST_URL:-}
+      ROOST_SETUP_CODE: ${ROOST_SETUP_CODE:-}
     cap_drop: [ALL]
     security_opt: ["no-new-privileges:true"]
     volumes:

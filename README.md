@@ -28,32 +28,22 @@ docker compose up -d
 
 Each successful publishing run on `main` tags the image `0.1.N`, where `N` is the number of Git commits reachable from the build commit, including merged history. The `latest` tag points to the same image. Previously published tags remain available.
 
-Open `http://127.0.0.1:8080` **on the Docker host** to set up the owner. The Compose example uses native Linux host networking; do not add a port mapping or put Roost behind a proxy. Port 8080 must be free on the host. Other trusted processes on that host can reach first-run setup, so create the owner before sharing access to the host. Docker Desktop host networking is not covered by this deployment example.
+For local-only setup, open `http://127.0.0.1:8080` on the Docker host with `ROOST_URL` unset. The Compose example uses native Linux host networking. Do not publish the backend port. Other processes on the host can reach the local first-run setup, so use this mode only on a trusted host. Docker Desktop host networking is not covered by this example.
 
 The `roost-data` named volume holds the private SQLite database, including accounts and sessions. Keep the volume when updating (`docker compose pull && docker compose up -d`); do not use `down -v` unless you intend to delete the data. Set `ROOST_TAG` to a published version tag to pin an update. For a local build, use `docker build -t ghcr.io/everyonesoftware/roost:local .` followed by `ROOST_TAG=local docker compose up -d --pull never`.
 
 ### Access Roost over private HTTPS
 
-You can create the owner from a laptop on your private network; no server-local browser setup is needed. Set the HTTPS origin clients use and a directory containing `cert.pem` (certificate and chain) and `key.pem` (private key). The certificate must cover the configured URL and be trusted by clients and the image health check:
+Roost always serves plain HTTP on `127.0.0.1:8080` by default. Let your private HTTPS proxy terminate TLS and forward to `http://127.0.0.1:8080` from the same network namespace. If you run the proxy in a dedicated container, share that container's network namespace instead of using host networking. Keep the original browser `Host` and `Origin`; Roost does not use forwarded headers to decide what to trust. Do not publish the backend port or make the proxy publicly accessible.
 
 ```sh
 export ROOST_URL=https://roost.example.com
-export ROOST_TLS_DIR=/absolute/path/to/roost-tls
+docker compose up -d
 ```
 
-Keep the TLS directory under a root-controlled parent. Give the service group read and traverse access, not write access (GID 1000 in the stock image without ID remapping). Renew in a root-only staging directory, then replace the files and restart Roost to load them.
+`ROOST_URL` is the browser-facing HTTPS origin, without a path, query or fragment. It does not change the HTTP listener or its port. If the database has no owner, set a unique `ROOST_SETUP_CODE` (generate with `openssl rand -hex 32`) in the private deployment environment **before** starting Roost. Open `ROOST_URL` from your laptop and enter the code under **Create owner account**. Remove the code and recreate the container after setup. Existing owners just sign in.
 
-Before starting HTTPS, use your firewall and network policy to allow the configured port only via the intended private interface and from authorized devices. For a new database, generate a unique setup code with `openssl rand -hex 32` and set `ROOST_SETUP_CODE` in the deployment's private environment. Do not put it in Compose YAML, logs, or a URL. Then start the Docker service:
-
-```sh
-docker compose -f docker-compose.yml -f docker-compose.https.yml up -d
-```
-
-Open `ROOST_URL` from an allowed device and enter the code on **Create owner account**. Once the owner exists, remove `ROOST_SETUP_CODE` and recreate the container (or restart the native service). Existing owners just sign in.
-
-For native installs, run `npm start` with the same settings. For `localhost` or `127.0.0.1`, HTTPS stays on loopback. Otherwise, Roost resolves the hostname in `ROOST_URL` and binds to its one matching local IPv4 address. Ensure the name resolves inside Roost's network namespace to that address; Roost refuses to start if there is no unique local match. Do not use a reverse proxy or public port forwarding. If switching an existing deployment, keep the same database volume and remove any old bind-address setting.
-
-`ROOST_URL` has no path, query, or fragment. Omitting its port selects 443; an explicit `--port` must agree with the URL. Ensure nothing else is listening on that address and port. Run Roost without root and use a higher URL port if the service user cannot bind 443; do not lower the host-wide privileged-port threshold. To return to loopback HTTP on port 8080, remove the HTTPS settings or run Compose without the HTTPS override.
+If upgrading from Roost's direct HTTPS mode, keep the database volume, drop the old HTTPS Compose override and certificate mounts, and configure TLS on your private proxy instead.
 
 ### Account storage
 
@@ -66,7 +56,7 @@ Usernames are case-insensitive ASCII (3–32 characters; letters, digits, `.`, `
 | Method | Path | Access and behavior |
 | --- | --- | --- |
 | `GET` | `/api/v1/auth/setup` | Reports `needs_setup`; includes `setup_code_required: true` during first-run HTTPS setup |
-| `POST` | `/api/v1/auth/setup` | Creates the owner and signs in, once; direct HTTPS requires the `setup_code` JSON field |
+| `POST` | `/api/v1/auth/setup` | Creates the owner and signs in, once; with `ROOST_URL`, requires the `setup_code` JSON field |
 | `POST` | `/api/v1/auth/sign-in` | Signs in and issues a session token |
 | `GET` | `/api/v1/auth/session` | Returns the signed-in profile, or `401` |
 | `POST` | `/api/v1/auth/sign-out` | Revokes the current session |
@@ -112,8 +102,6 @@ Example scene (`PUT /api/v1/scenes/night`), run with a bodyless `POST /api/v1/sc
 A scene accepts one action per device. Each action can set multiple compatible fields. Simulated scene changes commit in one SQLite transaction. Future physical commands cannot promise atomicity across hardware and need per-device results. The dashboard order, device state, and scene definitions survive restart.
 
 ## Verify
-
-The HTTPS listener test requires the `openssl` CLI to generate a disposable certificate.
 
 ```sh
 npm test

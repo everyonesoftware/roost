@@ -1,8 +1,8 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
-import { execFileSync, spawnSync } from 'node:child_process';
-import { request as httpsRequest } from 'node:https';
+import { existsSync, mkdirSync, mkdtempSync, rmSync } from 'node:fs';
+import { spawnSync } from 'node:child_process';
+import { request } from 'node:http';
 import { resolve, join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { createHash, argon2Sync } from 'node:crypto';
@@ -23,54 +23,51 @@ function client(base:string) {
 }
 const setup='/api/v1/auth/setup', signIn='/api/v1/auth/sign-in', signOut='/api/v1/auth/sign-out', accounts='/api/v1/accounts', devices='/api/v1/devices', dashboard='/api/v1/dashboard', scenes='/api/v1/scenes';
 
-test('incomplete or invalid direct HTTPS settings fail before opening the database', ()=>{
+test('invalid external origins fail and HTTPS origin ports do not set the HTTP listener', ()=>{
  const f=fixture();
  try {
-  const env={...process.env,ROOST_URL:'https://localhost:8080',ROOST_TLS_DIR:f.dir};
+  const env={...process.env,ROOST_URL:'https://roost.example.com',ROOST_SETUP_CODE:''};
   for(const [overrides,message] of [[{ROOST_URL:'http://roost.example.com:8080'},/ROOST_URL/],
-   [{ROOST_URL:'https://roost.example.com'},/cert\.pem/],
-   [{ROOST_URL:'https://roost.example.com:8443'},/cert\.pem/],
-   [{ROOST_URL:'https://roost.example.com:0'},/nonzero port/],
+   [{ROOST_URL:'https://roost.example.com:0'},/ROOST_URL/],
    [{ROOST_URL:'https://roost.example.com:8080/path'},/ROOST_URL/],
-   [{ROOST_URL:''},/ROOST_URL/],
-   [{ROOST_TLS_DIR:''},/ROOST_TLS_DIR/],[{},/cert\.pem/]] as const) {
+   [{ROOST_URL:'https://roost.example.com?x'},/ROOST_URL/]] as const) {
    const run=spawnSync(process.execPath,['dist/main.js','--db',f.dbPath],{env:{...env,...overrides},encoding:'utf8',timeout:30000});
    assert.ifError(run.error); assert.equal(run.status,1); assert.match(run.stderr,message);
   }
-  const mismatch=spawnSync(process.execPath,['dist/main.js','--db',f.dbPath,'--port','8080'],
-   {env:{...env,ROOST_URL:'https://roost.example.com'},encoding:'utf8',timeout:30000});
-  assert.ifError(mismatch.error); assert.equal(mismatch.status,1); assert.match(mismatch.stderr,/ROOST_URL port must match --port/);
   assert.equal(existsSync(f.dbPath),false);
+  for(const ROOST_URL of [env.ROOST_URL,'https://roost.example.com:8443']) {
+   const run=spawnSync(process.execPath,['dist/main.js','--db',f.dbPath,'--port','0'],
+    {env:{...env,ROOST_URL},encoding:'utf8',timeout:30000});
+   assert.ifError(run.error); assert.equal(run.status,1); assert.match(run.stderr,/ROOST_SETUP_CODE/);
+  }
  }finally{rmSync(f.dir,{recursive:true,force:true});}
 });
 
-test('first-run setup on the direct HTTPS listener preserves the account boundary', async()=>{
+test('first-run setup behind a private HTTPS proxy preserves the account boundary', async()=>{
  const f=fixture(); let server;
  try {
-  const domain='roost.example.com', origin=`https://${domain}:8443`;
-  execFileSync('openssl',['req','-x509','-newkey','ec','-pkeyopt','ec_paramgen_curve:prime256v1','-noenc','-days','1',
-   '-subj',`/CN=${domain}`,'-addext',`subjectAltName=DNS:${domain}`,'-out','cert.pem','-keyout','key.pem'],{cwd:f.dir,stdio:'ignore'});
-  const cert=readFileSync(join(f.dir,'cert.pem')), key=readFileSync(join(f.dir,'key.pem'));
-  const options={dbPath:f.dbPath,port:0,tls:{origin:new URL(origin),address:'127.0.0.1',cert,key}};
+  const domain='roost.example.com', origin=`https://${domain}`;
+  const options={dbPath:f.dbPath,port:0,external:{origin:new URL(origin)}};
   const setupCode='af'.repeat(32);
   for(const code of [undefined,'invalid']) await assert.rejects(async()=>{
-   const unexpected=await startServer({...options,tls:{...options.tls,setupCode:code}});
+   const unexpected=await startServer({...options,external:{...options.external,setupCode:code}});
    await unexpected.close();
   }, /ROOST_SETUP_CODE/);
-  const firstRun={...options,tls:{...options.tls,setupCode}};
+  const firstRun={...options,external:{...options.external,setupCode}};
   server=await startServer(firstRun);
   assert.equal(server.url,origin);
   const call=(path:string,params:{method?:string;headers?:Record<string,string>;body?:unknown;localAddress?:string}={})=>new Promise<{status:number;headers:import('node:http').IncomingHttpHeaders;body:string}>((resolve,reject)=>{
-   const req=httpsRequest({hostname:'127.0.0.1',port:server!.port,servername:domain,ca:cert,path,method:params.method,localAddress:params.localAddress,
-    headers:{Host:`${domain}:8443`,...(params.body!==undefined?{'Content-Type':'application/json'}:{}),...params.headers}},res=>{
+   const req=request({hostname:'127.0.0.1',port:server!.port,path,method:params.method,localAddress:params.localAddress,
+    headers:{Host:domain,...(params.body!==undefined?{'Content-Type':'application/json'}:{}),...params.headers}},res=>{
     res.setEncoding('utf8'); let body=''; res.on('data',chunk=>body+=chunk);
     res.on('end',()=>resolve({status:res.statusCode!,headers:res.headers,body}));
    });
-   req.on('error',reject); req.setTimeout(5000,()=>req.destroy(new Error('HTTPS test timed out')));
+   req.on('error',reject); req.setTimeout(5000,()=>req.destroy(new Error('HTTP test timed out')));
    req.end(params.body===undefined?undefined:JSON.stringify(params.body));
   });
   assert.equal((await call('/healthz')).status,200);
-  assert.equal((await call('/',{headers:{Host:'other.example.com:8443','X-Forwarded-Host':`${domain}:8443`}})).status,403);
+  assert.equal((await call('/',{headers:{Host:'other.example.com','X-Forwarded-Host':domain}})).status,403);
+  assert.equal((await call('/',{localAddress:'127.0.0.2',headers:{'X-Forwarded-For':'127.0.0.1'}})).status,403);
   assert.equal((await call(devices)).status,401);
   const credentials={username:'owner',password}, post={method:'POST',body:credentials};
   const remotePost={...post,body:{...credentials,setup_code:setupCode},headers:{Origin:origin}};
@@ -103,12 +100,11 @@ test('first-run setup on the direct HTTPS listener preserves the account boundar
   assert.equal((await call(accounts,{headers})).status,200);
   assert.equal((await call(signOut,{method:'POST',headers})).status,204);
   assert.equal((await call(devices,{headers})).status,401);
-  const failed={...post,body:{...credentials,password:'incorrect'},localAddress:'127.0.0.2'};
+  const failed={...post,body:{...credentials,password:'incorrect'}};
   for(let i=0;i<5;i++) {
    assert.equal((await call(signIn,{...failed,body:{...failed.body,username:`unknown-${i}`}})).status,401);
   }
-  assert.equal((await call(signIn,{...post,localAddress:failed.localAddress,headers:{'X-Forwarded-For':'127.0.0.3'}})).status,429);
-  assert.equal((await call(signIn,{...post,localAddress:'127.0.0.1'})).status,200);
+  assert.equal((await call(signIn,{...post,headers:{'X-Forwarded-For':'127.0.0.3'}})).status,429);
  }finally{await server?.close();rmSync(f.dir,{recursive:true,force:true});}
 });
 
