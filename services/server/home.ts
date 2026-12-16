@@ -184,7 +184,9 @@ function updateScene(db: DatabaseSync, id: string, fields: Fields): Scene {
   for (const { device_id, ...settings } of actions) {
     if (seen.has(device_id)) throw invalid('Combine all settings for each device in a single action');
     seen.add(device_id);
-    apply(referencedDevice(db, device_id), settings);
+    const device = referencedDevice(db, device_id);
+    if (!device.simulated) throw invalid('Scenes do not control physical devices yet');
+    apply(device, settings);
   }
   const scene = { id, name, actions };
   save(db, 'scene', id, scene);
@@ -196,7 +198,9 @@ function runScene(db: DatabaseSync, id: string): { scene_id: string; devices: De
     const scene = read<Scene>(db, 'scene', id);
     if (!scene) throw notFound();
     const devices = scene.actions.map(({ device_id, ...settings }) => {
-      const device = apply(referencedDevice(db, device_id), settings);
+      const target = referencedDevice(db, device_id);
+      if (!target.simulated) throw invalid('Scenes do not control physical devices yet');
+      const device = apply(target, settings);
       save(db, 'device', device.id, device);
       return device;
     });
@@ -234,6 +238,7 @@ export async function routeHome(db: DatabaseSync, req: Request): Promise<Respons
     return respond(transaction(db, () => {
       const device = read<Device>(db, 'device', id);
       if (!device) throw notFound();
+      if (!device.simulated) throw new Problem(503, 'Device connection is unavailable');
       const updated = apply(device, settings);
       save(db, 'device', device.id, updated);
       return updated;

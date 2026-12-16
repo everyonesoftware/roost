@@ -1,0 +1,144 @@
+import { createHash, randomUUID } from 'node:crypto';
+import type { DatabaseSync } from 'node:sqlite';
+import { json, jsonBody, Problem } from './http.js';
+import { isKasaAddress, type KasaAdapter, type KasaCandidate } from './kasa.js';
+
+const lifetime = 120_000;
+const selectionLimit = 16;
+const inventoryLimit = 128;
+const discoverPath = '/api/v1/integrations/kasa/discover';
+const importPath = '/api/v1/integrations/kasa/import';
+// The dot is outside the public simulation ID grammar, including older stored rows.
+const idPattern = /^kasa\.[a-f0-9]{32}$/;
+const stale = () => new Problem(409, 'The selection is no longer available. Scan again and review your devices.');
+const offline = () => new Problem(503, 'Roost could not confirm the device state. Check that the device is reachable and refresh before trying again.');
+const deviceId = (key: string) => 'kasa.' + createHash('sha256').update(key).digest('hex').slice(0, 32);
+type Binding = { key: string; address: string };
+type Connection = { id: string; name: string; model: string; kind: 'switch'; provider: 'kasa'; room: string; simulated: false; on: boolean; last_seen_at: string };
+type Session = { id: number; role: string };
+
+export function kasaHome(db: DatabaseSync, adapter: KasaAdapter) {
+  const binding = db.prepare("SELECT body FROM records WHERE kind='kasa-binding' AND id=?");
+  const homeDevice = db.prepare("SELECT body FROM records WHERE kind='device' AND id=?");
+  const insert = db.prepare('INSERT INTO records(kind,id,body) VALUES(?,?,?)');
+  const update = db.prepare("UPDATE records SET body=? WHERE kind='device' AND id=?");
+  let snapshot: { id: string; owner: number; expires: number; candidates: Map<string, KasaCandidate> } | undefined;
+  let scanning = false;
+  let importing = false;
+  const pending = new Set<string>();
+  const parse = <T>(body: unknown): T => JSON.parse(Buffer.from(body as Uint8Array).toString('utf8')) as T;
+  const encode = (data: unknown) => Buffer.from(JSON.stringify(data));
+
+  function owner(session: Session) {
+    if (session.role !== 'owner') throw new Problem(403, 'Only the owner can add devices');
+  }
+
+  async function route(req: Request, path: string, session: Session, recheck: () => Promise<Session>) {
+    if (path === discoverPath || path === importPath) {
+      owner(session);
+      if (req.method !== 'POST') return new Response(null, { status: 405, headers: { Allow: 'POST' } });
+      if (path === discoverPath) {
+        const { address } = await jsonBody(req, ['address']);
+        if (address !== undefined && !isKasaAddress(address)) throw new Problem(422, 'Enter a private IPv4 device address');
+        if (scanning) throw new Problem(409, 'A Kasa discovery is already in progress');
+        scanning = true;
+        try {
+          let candidates: KasaCandidate[];
+          try { candidates = await adapter.discover(address as string | undefined); }
+          catch { throw new Problem(503, 'Kasa discovery could not run on the server network'); }
+          owner(await recheck());
+          const seen = new Map<string, KasaCandidate>();
+          const conflicts = new Set<string>();
+          for (const candidate of candidates.slice(0, inventoryLimit)) {
+            const id = deviceId(candidate.key);
+            if (seen.has(id) && seen.get(id)?.address !== candidate.address) conflicts.add(id);
+            seen.set(id, candidate);
+          }
+          for (const id of conflicts) seen.delete(id);
+          snapshot = { id: randomUUID(), owner: session.id, expires: Date.now() + lifetime, candidates: seen };
+          return json({ scan_id: snapshot.id, devices: [...seen].map(([id, c]) => ({ id, name: c.name, model: c.model, kind: c.kind, added: !!binding.get(id) })), expires_in_seconds: lifetime / 1000 });
+        } finally { scanning = false; }
+      }
+      const { scan_id, devices } = await jsonBody(req, ['scan_id', 'devices']);
+      if (!Array.isArray(devices) || devices.length < 1 || devices.length > selectionLimit) {
+        throw new Problem(422, 'Select between 1 and 16 devices');
+      }
+      const review = snapshot;
+      if (!review || review.id !== scan_id || review.expires <= Date.now() || review.owner !== session.id) throw stale();
+      if (importing) throw new Problem(409, 'A Kasa import is already in progress');
+      const selected = new Set<string>();
+      const items = devices.map((item: unknown) => {
+        if (!item || typeof item !== 'object' || Array.isArray(item) || Object.keys(item).some(key => key !== 'id' && key !== 'room')) {
+          throw new Problem(422, 'Each selection must have an ID and room');
+        }
+        const { id, room } = item as {id?: unknown; room?: unknown};
+        if (typeof id !== 'string' || typeof room !== 'string' || !room.trim() || Buffer.byteLength(room.trim()) > 80 || /[\u0000-\u001f\u007f]/u.test(room.trim()) || selected.has(id)) {
+          throw new Problem(422, 'Use unique devices and nonempty rooms up to 80 bytes');
+        }
+        selected.add(id);
+        const candidate = review.candidates.get(id);
+        if (!candidate || homeDevice.get(id)) throw stale();
+        return { id, room: room.trim(), candidate };
+      });
+      importing = true;
+      try {
+        // Reconfirm every selected device without operating it. Wait for the entire
+        // bounded batch even if one read fails before releasing the import gate.
+        const confirmed = await Promise.allSettled(items.map(({ candidate }) => adapter.read(candidate.address)));
+        owner(await recheck());
+        if (review !== snapshot || review.expires <= Date.now()) throw stale();
+        const saved = items.map(({ id, candidate, room }, index) => {
+          const result = confirmed[index];
+          if (result.status !== 'fulfilled') throw offline();
+          const live = result.value;
+          if (live.key !== candidate.key || live.address !== candidate.address || homeDevice.get(id)) throw stale();
+          const device: Connection = { id, name: live.name, model: live.model, kind: live.kind, room, provider: 'kasa', simulated: false, on: live.on, last_seen_at: new Date().toISOString() };
+          return { device, binding: { key: live.key, address: live.address } };
+        });
+        db.exec('BEGIN');
+        try {
+          for (const item of saved) {
+            insert.run('kasa-binding', item.device.id, encode(item.binding));
+            insert.run('device', item.device.id, encode(item.device));
+          }
+          db.exec('COMMIT');
+        } catch (error) {
+          if (db.isTransaction) db.exec('ROLLBACK');
+          throw error;
+        }
+        return json({ devices: saved.map(item => item.device) }, 201);
+      } finally { importing = false; }
+    }
+
+    const match = /^\/api\/v1\/devices\/([^/]+)(\/refresh)?$/.exec(path);
+    if (!match) return null;
+    let id: string;
+    try { id = decodeURIComponent(match[1]); }
+    catch { throw new Problem(400, 'Invalid path'); }
+    if (!idPattern.test(id)) return null;
+    const current = binding.get(id);
+    if (!current) return null;
+    const refresh = !!match[2];
+    const method = refresh ? 'POST' : 'PATCH';
+    if (req.method !== method) return new Response(null, { status: 405, headers: { Allow: method } });
+    const on = !refresh ? (await jsonBody(req, ['on'])).on : undefined;
+    if (!refresh && typeof on !== 'boolean') throw new Problem(422, 'Use a boolean power setting');
+    if (pending.has(id) || pending.size >= selectionLimit) throw new Problem(409, 'A device operation is already in progress');
+    const target = parse<Binding>(current.body);
+    const row = homeDevice.get(id);
+    if (!row) throw new Problem(404, 'Device not found');
+    const device = parse<Connection>(row.body);
+    pending.add(id);
+    try {
+      let live: KasaCandidate;
+      try { live = typeof on === 'boolean' ? await adapter.power(target.address, target.key, on) : await adapter.read(target.address); }
+      catch { throw offline(); }
+      if (target.key !== live.key || target.address !== live.address) throw offline();
+      const confirmed = { ...device, on: live.on, last_seen_at: new Date().toISOString() };
+      update.run(encode(confirmed), id);
+      if (typeof on === 'boolean' && live.on !== on) throw offline();
+      return json(confirmed);
+    } finally { pending.delete(id); }
+  }
+  return { route };
+}

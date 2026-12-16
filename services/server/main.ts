@@ -11,6 +11,8 @@ import { DatabaseSync } from 'node:sqlite';
 import { prepareDatabase } from './storage.js';
 import { createLocalAuth, pendingSetupCode } from './local-auth.js';
 import { routeHome } from './home.js';
+import { createKasaAdapter, type KasaAdapter } from './kasa.js';
+import { kasaHome } from './kasa-home.js';
 import { Problem, json } from './http.js';
 
 const maxBody = 64 * 1024;
@@ -71,7 +73,7 @@ async function send(out:ServerResponse, method:string|undefined, response:Respon
   out.end(method==='HEAD'?undefined:body);
 }
 
-export async function startServer({dbPath,port,external}: {dbPath:string;port:number;external?:ExternalOrigin}) {
+export async function startServer({dbPath,port,external,kasaAdapter=createKasaAdapter()}: {dbPath:string;port:number;external?:ExternalOrigin;kasaAdapter?:KasaAdapter}) {
   const files=assets();
   // Better Auth can hold an asynchronous transaction on its connection. Never
   // run app queries on that connection, lest they join an unrelated transaction.
@@ -111,6 +113,7 @@ export async function startServer({dbPath,port,external}: {dbPath:string;port:nu
     authDb=new DatabaseSync(path);
     authDb.exec('PRAGMA busy_timeout=3000; PRAGMA secure_delete=ON');
     const auth=await createLocalAuth(authDb,url,db,!!external);
+    const kasa=kasaHome(db,kasaAdapter);
     handle=async(req,peer)=>{
       const path=new URL(req.url).pathname, read=req.method==='GET'||req.method==='HEAD';
       if(path==='/healthz'&&read){db.prepare('SELECT 1').get();return json({status:'ok'});}
@@ -119,7 +122,9 @@ export async function startServer({dbPath,port,external}: {dbPath:string;port:nu
       const authResponse=await auth.route(req,path,peer);
       if(authResponse)return authResponse;
       if(!path.startsWith('/api/v1/'))return json({error:'Not found'},404);
-      await auth.session(req);
+      const session=await auth.session(req);
+      const kasaResponse=await kasa.route(req,path,session,()=>auth.session(req));
+      if(kasaResponse)return kasaResponse;
       return await routeHome(db,req)??json({error:'Not found'},404);
     };
     return {url, port:actualPort, close:shutdown, setupCode:external ? pendingSetupCode(db) : undefined};
@@ -162,7 +167,7 @@ async function main() {
   if(!values.db) mkdirSync(dirname(dirname(dbPath)),{recursive:true,mode:0o700});
   const server=await startServer({dbPath,port,external});
   if(server.setupCode) console.log(`Roost owner setup code: ${server.setupCode}`);
-  console.log(`Roost listening at http://${loopback}:${server.port}${external?` for ${server.url}`:''} (simulation only)`);
+  console.log(`Roost listening at http://${loopback}:${server.port}${external?` for ${server.url}`:''}`);
   for(const signal of ['SIGINT','SIGTERM'] as const)process.once(signal,()=>void server.close().catch(error=>{console.error(error);process.exitCode=1;}));
 }
 if(process.argv[1]&&import.meta.url===pathToFileURL(resolve(process.argv[1])).href) {

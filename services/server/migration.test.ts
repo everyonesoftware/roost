@@ -25,6 +25,71 @@ function client(base:string) {
 }
 const setup='/api/v1/auth/setup', signIn='/api/v1/auth/sign-in', signOut='/api/v1/auth/sign-out', accounts='/api/v1/accounts', devices='/api/v1/devices', dashboard='/api/v1/dashboard', scenes='/api/v1/scenes';
 
+test('Kasa discovery rejects a public address and checks the owner before probing',async()=>{
+ const f=fixture();let server;
+ try {
+  server=await startServer({dbPath:f.dbPath,port:0}); const call=client(server.url);
+  const owner=(await call(setup,201,'POST',{username:'owner',password})).token;
+  await call(accounts,201,'POST',{username:'member',password},owner);
+  const member=(await call(signIn,200,'POST',{username:'member',password})).token;
+  const discover='/api/v1/integrations/kasa/discover';
+  await call(discover,401,'POST',{address:'8.8.8.8'});
+  await call(discover,403,'POST',{address:'8.8.8.8'},member);
+  await call(discover,422,'POST',{address:'8.8.8.8'},owner);
+  assert.deepEqual((await call(devices,200,'GET',undefined,owner)).data,[]);
+ }finally{await server?.close();rmSync(f.dir,{recursive:true,force:true});}
+});
+
+test('selected Kasa devices and confirmed power state survive restart',async()=>{
+ const f=fixture();let server;
+ const lamp={key:'fixture-lamp',address:'192.168.1.40',name:'Desk lamp',model:'HS103',kind:'switch' as const,on:false};
+ const kitchen={...lamp,key:'fixture-kitchen',address:'192.168.1.41',name:'Kitchen plug'};
+ let discoveryCalls=0,powerCalls=0,offline=false;
+ const kasaAdapter={
+  async discover(){discoveryCalls++;return [lamp,kitchen];},
+  async read(address:string){if(offline)throw Error('offline');return address===lamp.address?lamp:kitchen;},
+  async power(address:string,key:string,on:boolean){assert.equal(address,lamp.address);assert.equal(key,lamp.key);if(offline)throw Error('offline');powerCalls++;lamp.on=on;return lamp;},
+ };
+ try {
+  const options={dbPath:f.dbPath,port:0,kasaAdapter};
+  server=await startServer(options);let call=client(server.url);
+  const owner=(await call(setup,201,'POST',{username:'owner',password})).token;
+  await call(accounts,201,'POST',{username:'member',password},owner);
+  const member=(await call(signIn,200,'POST',{username:'member',password})).token;
+  const discover='/api/v1/integrations/kasa/discover',add='/api/v1/integrations/kasa/import';
+  await call(discover,403,'POST',{},member);assert.equal(discoveryCalls,0);
+  const {data:found}=await call(discover,200,'POST',{},owner);
+  assert.deepEqual(found.devices.map((d:{name:string})=>d.name),['Desk lamp','Kitchen plug']);
+  assert.equal('address' in found.devices[0],false);
+  assert.deepEqual((await call(devices,200,'GET',undefined,member)).data,[]);
+  const {id}=found.devices[0];
+  await call(devices,422,'POST',{id,name:'Collision',provider:'kasa',kind:'switch'},member);
+  const {data:replacement}=await call(discover,200,'POST',{},owner);
+  assert.notEqual(found.scan_id,replacement.scan_id);
+  const picked={scan_id:replacement.scan_id,devices:[{id,room:' Office '}]};
+  await call(add,403,'POST',picked,member);
+  await call(add,409,'POST',{...picked,scan_id:found.scan_id},owner);
+  await call(add,409,'POST',{...picked,devices:[...picked.devices,{id:'unseen',room:'Office'}]},owner);
+  assert.deepEqual((await call(devices,200,'GET',undefined,owner)).data,[]);
+  const imported=(await call(add,201,'POST',picked,owner)).data.devices[0];
+  assert.equal(imported.id,id);assert.equal(imported.room,'Office');assert.equal(imported.simulated,false);
+  assert.equal('address' in imported,false);assert.equal('key' in imported,false);
+  await call(add,409,'POST',picked,owner);
+  await call(devices+'/'+id,401,'PATCH',{on:true});assert.equal(powerCalls,0);
+  assert.equal((await call(devices+'/'+id,200,'PATCH',{on:true},member)).data.on,true);
+  assert.equal(powerCalls,1);
+  offline=true;
+  await call(devices+'/'+id,503,'PATCH',{on:false},member);
+  assert.equal((await call(devices,200,'GET',undefined,member)).data[0].on,true);
+  offline=false;lamp.on=false;
+  assert.equal((await call(devices+'/'+id+'/refresh',200,'POST',undefined,member)).data.on,false);
+  await call(scenes+'/evening',422,'PUT',{name:'Evening',actions:[{device_id:id,on:true}]},owner);
+  await server.close();server=await startServer(options);call=client(server.url);
+  const saved=(await call(devices,200,'GET',undefined,member)).data;
+  assert.deepEqual(saved.map((d:{id:string;room:string;on:boolean})=>[d.id,d.room,d.on]),[[id,'Office',false]]);
+ }finally{await server?.close();rmSync(f.dir,{recursive:true,force:true});}
+});
+
 test('invalid external origins fail before opening the database', ()=>{
  const f=fixture();
  try {

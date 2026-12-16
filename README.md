@@ -1,6 +1,6 @@
 # Roost
 
-Roost is a local-first smart-home server for future Android and Windows clients. The first slice runs simulated devices only and starts with an empty home.
+Roost is a local-first smart-home server with a browser dashboard and a versioned API for future Android and Windows clients. It starts with an empty home.
 
 ## Run locally
 
@@ -13,7 +13,15 @@ npm start -- --port 8080
 curl http://127.0.0.1:8080/healthz
 ```
 
-`--port 0` lets the OS choose a free port; Roost prints the URL at startup. Open that URL on the server machine to create the owner account. Only the owner can create additional accounts. Members and the owner can control the same shared home. By default Roost binds only to `127.0.0.1`. First-run setup trusts the local machine: create the owner before giving other local users access. The visual prototype is not connected to this API yet.
+`--port 0` lets the OS choose a free port; Roost prints the URL at startup. Open that URL on the server machine to create the owner account. Only the owner can add devices or create additional accounts. Members and the owner can control the same shared home. By default Roost binds only to `127.0.0.1`. First-run setup trusts the local machine: create the owner before giving other local users access.
+
+## Add TP-Link Kasa devices
+
+1. Set up the device in the Kasa app first. The **Roost server**, not the browser, must be able to reach the device's local network.
+2. Sign in as the Roost owner and choose **Add devices → TP-Link Kasa**. Scan the local network, or enter a known private IPv4 address if broadcast discovery cannot reach the device.
+3. Select the devices to add, assign rooms, and confirm. Roost checks the selected devices again before saving. Turning a device on or off reads back its actual state before the dashboard updates; the dashboard otherwise shows the last confirmed state. Use the per-device refresh to check for changes made outside Roost.
+
+This first connector supports only compatible single-outlet Kasa plugs and switches using the older local protocol. It does not use a TP-Link account, support newer authenticated models, or control physical devices through scenes. Model names alone do not guarantee compatibility because revisions can use different protocols. Roost refuses to reconnect between identity verification and a power command, so devices that close the connection after every request are not controllable. Do not weaken device security settings to make a device appear. Discovery uses UDP port 9999 and control uses TCP port 9999 on a trusted local network; the legacy protocol does not authenticate devices. Do not forward these ports publicly. Reserve the imported device's IP address in DHCP; automatic address recovery is not implemented.
 
 ## Local accounts
 
@@ -66,14 +74,17 @@ Setup, sign-in, and account creation accept JSON with `username` and `password`.
 
 ## API v1
 
-Requests with a JSON body use `Content-Type: application/json`. Successful mutations return the saved object. Home endpoints require a bearer session; `/healthz` remains public. The provider catalog is a simulation catalog, not a compatibility list or a connected-account inventory.
+Requests with a JSON body use `Content-Type: application/json`. Successful mutations return the saved object. Home endpoints require a bearer session; `/healthz` remains public. The provider catalog is a simulation catalog, not a compatibility list or a connected-account inventory. Physical Kasa device records have `simulated: false`, `model`, `room`, and `last_seen_at`; Roost does not include local addresses or hardware identifiers in those records.
 
 | Method | Path | Behavior |
 | --- | --- | --- |
 | `GET` | `/healthz` | Database readiness |
 | `GET` | `/api/v1/integrations` | Simulation mode and candidate provider IDs |
-| `GET`, `POST` | `/api/v1/devices` | List or add a simulated device |
-| `PATCH` | `/api/v1/devices/{id}` | Change device settings |
+| `POST` | `/api/v1/integrations/kasa/discover` | Owner only; send `{}` or `{"address":"192.168.1.40"}`. Returns `{scan_id, devices, expires_in_seconds}`; candidates include an opaque `id` and an `added` flag |
+| `POST` | `/api/v1/integrations/kasa/import` | Owner only; send `{"scan_id":"<reviewed scan>","devices":[{"id":"<candidate id>","room":"Office"}]}` with up to 16 devices from the latest unexpired discovery |
+| `GET`, `POST` | `/api/v1/devices` | List the home's devices or explicitly add a simulated device |
+| `PATCH` | `/api/v1/devices/{id}` | Change simulated settings or set Kasa power with `{"on":true}` / `{"on":false}` |
+| `POST` | `/api/v1/devices/{id}/refresh` | Recheck a physical Kasa device's power state |
 | `GET`, `PUT` | `/api/v1/dashboard` | Read or replace the ordered dashboard |
 | `GET` | `/api/v1/scenes` | List scenes |
 | `PUT` | `/api/v1/scenes/{id}` | Create or replace a scene |
@@ -107,3 +118,5 @@ A scene accepts one action per device. Each action can set multiple compatible f
 npm test
 npm audit --omit=dev
 ```
+
+Browser workflow tests: `node --test scripts/test-web-ui.mjs`. Set `ROOST_TEST_BROWSER` to the path of Brave or another Chromium browser if the test cannot locate one.
