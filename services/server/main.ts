@@ -122,7 +122,7 @@ export async function startServer({dbPath,port,external}: {dbPath:string;port:nu
       await auth.session(req);
       return await routeHome(db,req)??json({error:'Not found'},404);
     };
-    return {url, port:actualPort, close:shutdown};
+    return {url, port:actualPort, close:shutdown, setupCode:external ? pendingSetupCode(db) : undefined};
   } catch(error) {await shutdown();throw error;}
 }
 
@@ -161,6 +161,7 @@ async function main() {
   }
   if(!values.db) mkdirSync(dirname(dirname(dbPath)),{recursive:true,mode:0o700});
   const server=await startServer({dbPath,port,external});
+  if(server.setupCode) console.log(`Roost owner setup code: ${server.setupCode}`);
   console.log(`Roost listening at http://${loopback}:${server.port}${external?` for ${server.url}`:''} (simulation only)`);
   for(const signal of ['SIGINT','SIGTERM'] as const)process.once(signal,()=>void server.close().catch(error=>{console.error(error);process.exitCode=1;}));
 }

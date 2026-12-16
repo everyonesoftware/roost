@@ -41,13 +41,7 @@ export ROOST_URL=https://roost.example.com
 docker compose up -d
 ```
 
-`ROOST_URL` is the browser-facing HTTPS origin, without a path, query or fragment. It does not change the HTTP listener or its port. On an unclaimed database, Roost generates a one-time owner setup code automatically. Retrieve it from a private terminal on the Docker host, then enter it under **Create owner account** in the browser. Don't share the code. Roost deletes it when the owner is created. Existing owners just sign in. Remove any old `ROOST_SETUP_CODE` environment setting; Roost no longer reads it.
-
-```sh
-docker compose exec roost node dist/main.js --db /data/roost.sqlite --setup-code
-```
-
-For a native install, run `npm start -- --setup-code` in the same environment as the service; if it uses `--db`, pass the same path.
+`ROOST_URL` is the browser-facing HTTPS origin, without a path, query or fragment. It does not change the HTTP listener or its port. On an unclaimed database, Roost prints `Roost owner setup code:` to stdout at startup. Find it in the container logs and enter the code under **Create owner account** in the browser. Keep those logs private while setup is pending. After the owner is created, the code no longer works and is not printed on subsequent starts. Existing owners just sign in. Remove any old `ROOST_SETUP_CODE` environment setting; Roost no longer reads it.
 
 If upgrading from Roost's direct HTTPS mode, keep the database volume, drop the old HTTPS Compose override and certificate mounts, and configure TLS on your private proxy instead.
 

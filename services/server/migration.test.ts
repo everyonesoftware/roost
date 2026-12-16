@@ -1,7 +1,9 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { existsSync, mkdirSync, mkdtempSync, rmSync } from 'node:fs';
-import { spawnSync } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
+import { once } from 'node:events';
+import { createInterface } from 'node:readline';
 import { request } from 'node:http';
 import { resolve, join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
@@ -47,10 +49,29 @@ test('first-run setup behind a private HTTPS proxy preserves the account boundar
    {env:{...process.env,ROOST_URL:origin},encoding:'utf8',timeout:30000});
   const missing=readCode(); assert.equal(missing.status,1); assert.equal(missing.stdout,'');
   assert.equal(existsSync(f.dbPath),false);
+  async function startupCode() {
+   const child=spawn(process.execPath,['dist/main.js','--db',f.dbPath,'--port','0'],
+    {env:{...process.env,ROOST_URL:origin},stdio:['ignore','pipe','ignore'],signal:AbortSignal.timeout(15000)});
+   const exited=once(child,'close');
+   void exited.catch(()=>{});
+   const lines=createInterface({input:child.stdout});
+   let code:string|undefined;
+   try {
+    for await(const line of lines) {
+     if(line.startsWith('Roost listening at ')) return code;
+     const match=/^Roost owner setup code: ([a-f0-9]{64})$/.exec(line);
+     if(match) { assert.equal(code,undefined,'printed more than one setup code'); code=match[1]; }
+    }
+    throw new Error('Roost exited before startup completed');
+   }finally{lines.close();child.kill();await exited;}
+  }
+  const logged=await startupCode();
+  assert.ok(logged,'first startup did not print the owner setup code');
   server=await startServer(options);
   const code=readCode();
   assert.ifError(code.error); assert.equal(code.status,0);
   const setupCode=code.stdout.trim(); assert.ok(/^[0-9a-f]{64}$/.test(setupCode));
+  assert.ok(logged===setupCode,'startup logged a different code');
   await server.close();
   server=await startServer(options);
   assert.ok(readCode().stdout.trim()===setupCode,'setup code changed after restart');
@@ -89,6 +110,7 @@ test('first-run setup behind a private HTTPS proxy preserves the account boundar
   }
   assert.deepEqual(JSON.parse((await call(setup)).body),{needs_setup:false});
   await server.close();
+  assert.ok(!await startupCode(),'startup logged a code after the owner was created');
   server=await startServer(options);
   assert.equal((await call(setup,remotePost)).status,409);
   const disallowed:Record<string,string>[]=[{Origin:`http://${domain}:8443`},{Origin:'https://other.example.com:8443'},
