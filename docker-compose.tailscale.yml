@@ -5,6 +5,7 @@ services:
       ROOST_TAILSCALE_HOST: ${ROOST_TAILSCALE_HOST:-}
       ROOST_TAILSCALE_IP: ${ROOST_TAILSCALE_IP:?Set the host Tailscale IPv4 address}
       ROOST_TLS_DIR: /run/roost-tls
+      ROOST_SETUP_CODE: ${ROOST_SETUP_CODE:-}
     volumes:
       - type: bind
         source: ${ROOST_TLS_DIR:?Set the host certificate directory}

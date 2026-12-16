@@ -68,8 +68,15 @@ function bearerHeaders(req:Request) {
   if (token && /^Bearer [A-Za-z0-9.%_+\-/=]{1,256}$/.test(token)) h.set('Authorization', token);
   return h;
 }
-async function credentials(req:Request, create: boolean) {
-  const data = await jsonBody(req, ['username', 'password']);
+function isSetupCode(value:unknown): value is string {
+  return typeof value==='string' && value.length===64 && !/[^0-9a-f]/.test(value);
+}
+async function credentials(req:Request, create: boolean, remoteSetup?:{code?:string}) {
+  const data = await jsonBody(req, remoteSetup ? ['username', 'password', 'setup_code'] : ['username', 'password']);
+  if (remoteSetup && (!isSetupCode(remoteSetup.code) || !isSetupCode(data.setup_code) ||
+    !timingSafeEqual(Buffer.from(remoteSetup.code,'hex'),Buffer.from(data.setup_code,'hex')))) {
+    throw new Problem(403, 'A valid owner setup code is required');
+  }
   const username = typeof data.username === 'string' ? data.username.trim().toLowerCase() : '';
   const password = typeof data.password === 'string' ? data.password : '';
   if (create && (!usernamePattern.test(username) || [...password].length < 15 || Buffer.byteLength(password) > 512)) {
@@ -78,7 +85,7 @@ async function credentials(req:Request, create: boolean) {
   return { username, password };
 }
 
-export async function createLocalAuth(db: DatabaseSync, baseURL: string, reads: DatabaseSync = db) {
+export async function createLocalAuth(db: DatabaseSync, baseURL: string, reads: DatabaseSync = db, remoteSetup?:{code?:string}) {
   const auth = betterAuth({
     database: db, secret: authSecret(db), baseURL, appName: 'Roost', telemetry: {enabled:false},
     trustedOrigins: [baseURL],
@@ -110,6 +117,9 @@ export async function createLocalAuth(db: DatabaseSync, baseURL: string, reads: 
       );
     END;`);
   const ownerExists = () => !!reads.prepare(`SELECT 1 FROM "user" WHERE role='admin'`).get();
+  if (remoteSetup && !ownerExists() && !isSetupCode(remoteSetup.code)) {
+    throw new Error('Set ROOST_SETUP_CODE to a secret generated with openssl rand -hex 32 before starting Tailscale owner setup');
+  }
   const nameExists = (username:string) => !!reads.prepare(`SELECT 1 FROM "user" WHERE email=?`).get(emailFor(username));
   const publicProfile = (user:User) => {
     const row=reads.prepare('SELECT id FROM roost_public_ids WHERE user_id=?').get(user.id);
@@ -141,9 +151,13 @@ export async function createLocalAuth(db: DatabaseSync, baseURL: string, reads: 
   }
   async function route(req:Request, path:string, peer:string): Promise<Response|null> {
     const method=req.method;
-    if (path === '/api/v1/auth/setup' && method === 'GET') return json({needs_setup:!ownerExists()});
+    if (path === '/api/v1/auth/setup' && method === 'GET') {
+      const needsSetup=!ownerExists();
+      return json({needs_setup:needsSetup,...(needsSetup && remoteSetup && {setup_code_required:true})});
+    }
     if (path === '/api/v1/auth/setup' && method === 'POST') {
-      const {username,password}=await credentials(req,true);
+      if (remoteSetup && ownerExists()) throw new Problem(409,'Owner is already set up');
+      const {username,password}=await credentials(req,true,remoteSetup);
       return passwordSlot(async()=>{
         if (ownerExists()) throw new Problem(409,'Owner is already set up');
         try { await auth.api.createUser({body:{email:emailFor(username),name:username,password,role:'admin'}}); }
@@ -208,5 +222,5 @@ export async function createLocalAuth(db: DatabaseSync, baseURL: string, reads: 
     }
     return null;
   }
-  return {route, session, ownerExists};
+  return {route, session};
 }

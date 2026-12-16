@@ -2,6 +2,7 @@
 const el = id => document.getElementById(id);
 const authForm = el('auth-form');
 const memberForm = el('member-form');
+const setupCode = authForm.elements.setup_code;
 let setup = false;
 let session = '';
 async function api(path, method = 'GET', body) {
@@ -48,10 +49,15 @@ async function refresh(focus = false) {
       if (focus) el('profile-title').focus();
       return;
     }
-    setup = (await api('auth/setup')).needs_setup;
+    const status = await api('auth/setup');
+    setup = status.needs_setup;
+    const remoteSetup = setup && status.setup_code_required === true;
     const title = setup ? 'Create owner account' : 'Sign in';
     el('access-title').textContent = el('access-submit').textContent = title;
     el('access-copy').textContent = setup ? 'Choose a local username and a password of at least 15 characters.' : 'Use your local Roost account.';
+    el('setup-code').hidden = setupCode.disabled = !remoteSetup;
+    setupCode.required = remoteSetup;
+    if (!remoteSetup) setupCode.value = '';
     authForm.elements.password.autocomplete = setup ? 'new-password' : 'current-password';
     authForm.elements.password.minLength = setup ? 15 : 0;
     el('access').hidden = false;
@@ -74,6 +80,10 @@ async function submit(form, action) {
 authForm.addEventListener('submit', e => {
   e.preventDefault();
   submit(authForm, async credentials => {
+    if (setup && !setupCode.disabled) {
+      credentials.setup_code = setupCode.value.trim();
+      setupCode.value = '';
+    }
     await api(setup ? 'auth/setup' : 'auth/sign-in', 'POST', credentials);
     authForm.reset();
     await refresh(true);

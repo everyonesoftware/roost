@@ -17,7 +17,7 @@ import { Problem, json } from './http.js';
 
 const maxBody = 64 * 1024;
 const csp = "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; form-action 'none'; frame-ancestors 'none'; base-uri 'none'";
-type DirectTLS = {origin:URL;address:string;cert:Buffer;key:Buffer};
+type DirectTLS = {origin:URL;address:string;cert:Buffer;key:Buffer;setupCode?:string};
 function assets() {
   return new Map([['/','accounts.html','text/html'],['/accounts.js','accounts.js','text/javascript'],['/accounts.css','accounts.css','text/css']].map(([route,file,kind])=>[
     route,{body:readFileSync(new URL(`./web/${file}`,import.meta.url),'utf8'),kind},
@@ -113,12 +113,10 @@ export async function startServer({dbPath,port,tls}: {dbPath:string;port:number;
     db.exec(`PRAGMA busy_timeout=3000; PRAGMA secure_delete=ON; CREATE TABLE IF NOT EXISTS records(kind TEXT NOT NULL,id TEXT NOT NULL,body BLOB NOT NULL,PRIMARY KEY(kind,id)) WITHOUT ROWID;`);
     authDb=new DatabaseSync(path);
     authDb.exec('PRAGMA busy_timeout=3000; PRAGMA secure_delete=ON');
-    const auth=await createLocalAuth(authDb,url,db);
-    if(tls&&!auth.ownerExists()) throw new Error('Create the owner locally before enabling Tailscale HTTPS');
+    const auth=await createLocalAuth(authDb,url,db,tls&&{code:tls.setupCode});
     handle=async(req,peer)=>{
       const path=new URL(req.url).pathname, read=req.method==='GET'||req.method==='HEAD';
       if(path==='/healthz'&&read){db.prepare('SELECT 1').get();return json({status:'ok'});}
-      if(tls&&path==='/api/v1/auth/setup'&&req.method==='POST') throw new Problem(403,'Owner setup is local-only');
       const asset=files.get(path);
       if(asset&&read)return new Response(asset.body,{headers:{'Content-Type':`${asset.kind}; charset=utf-8`,'Content-Security-Policy':csp,'Referrer-Policy':'no-referrer'}});
       const authResponse=await auth.route(req,path,peer);
@@ -142,7 +140,7 @@ function defaultDatabase() {
 }
 
 function tailscaleTLS(port:number): DirectTLS | undefined {
-  const {ROOST_URL:url,ROOST_TAILSCALE_HOST:host,ROOST_TAILSCALE_IP:address,ROOST_TLS_DIR:dir}=process.env;
+  const {ROOST_URL:url,ROOST_TAILSCALE_HOST:host,ROOST_TAILSCALE_IP:address,ROOST_TLS_DIR:dir,ROOST_SETUP_CODE:setupCode}=process.env;
   if(!url && !host && !address && !dir) return;
   const label='[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?';
   const domain=`${label}\\.${label}\\.ts\\.net`;
@@ -159,7 +157,7 @@ function tailscaleTLS(port:number): DirectTLS | undefined {
     throw new Error('ROOST_TAILSCALE_IP must be this machine’s Tailscale IPv4 address (tailscale ip -4)');
   }
   if(!dir || !port) throw new Error('Tailscale HTTPS requires ROOST_TLS_DIR and a fixed --port');
-  return {origin,address,cert:readFileSync(join(dir,'cert.pem')),key:readFileSync(join(dir,'key.pem'))};
+  return {origin,address,cert:readFileSync(join(dir,'cert.pem')),key:readFileSync(join(dir,'key.pem')),setupCode};
 }
 
 async function main() {

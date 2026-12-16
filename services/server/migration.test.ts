@@ -40,7 +40,7 @@ test('incomplete or invalid Tailscale environment fails before opening the datab
  }finally{rmSync(f.dir,{recursive:true,force:true});}
 });
 
-test('the direct HTTPS listener preserves the account boundary', async()=>{
+test('first-run setup on the direct HTTPS listener preserves the account boundary', async()=>{
  const f=fixture(); let server;
  try {
   const domain='roost.example.ts.net', origin=`https://${domain}:8443`;
@@ -48,13 +48,13 @@ test('the direct HTTPS listener preserves the account boundary', async()=>{
    '-subj',`/CN=${domain}`,'-addext',`subjectAltName=DNS:${domain}`,'-out','cert.pem','-keyout','key.pem'],{cwd:f.dir,stdio:'ignore'});
   const cert=readFileSync(join(f.dir,'cert.pem')), key=readFileSync(join(f.dir,'key.pem'));
   const options={dbPath:f.dbPath,port:0,tls:{origin:new URL(origin),address:'127.0.0.1',cert,key}};
-  await assert.rejects(async()=>{
-   const unexpected=await startServer(options); await unexpected.close();
-  }, /create the owner locally/i);
-  server=await startServer({dbPath:f.dbPath,port:0});
-  await client(server.url)(setup,201,'POST',{username:'owner',password});
-  await server.close();
-  server=await startServer(options);
+  const setupCode='af'.repeat(32);
+  for(const code of [undefined,'invalid']) await assert.rejects(async()=>{
+   const unexpected=await startServer({...options,tls:{...options.tls,setupCode:code}});
+   await unexpected.close();
+  }, /ROOST_SETUP_CODE/);
+  const firstRun={...options,tls:{...options.tls,setupCode}};
+  server=await startServer(firstRun);
   assert.equal(server.url,origin);
   const call=(path:string,params:{method?:string;headers?:Record<string,string>;body?:unknown;localAddress?:string}={})=>new Promise<{status:number;headers:import('node:http').IncomingHttpHeaders;body:string}>((resolve,reject)=>{
    const req=httpsRequest({hostname:'127.0.0.1',port:server!.port,servername:domain,ca:cert,path,method:params.method,localAddress:params.localAddress,
@@ -69,7 +69,23 @@ test('the direct HTTPS listener preserves the account boundary', async()=>{
   assert.equal((await call('/',{headers:{Host:'other.example.ts.net:8443','X-Forwarded-Host':`${domain}:8443`}})).status,403);
   assert.equal((await call(devices)).status,401);
   const credentials={username:'owner',password}, post={method:'POST',body:credentials};
+  const remotePost={...post,body:{...credentials,setup_code:setupCode},headers:{Origin:origin}};
+  assert.deepEqual(JSON.parse((await call(setup)).body),{needs_setup:true,setup_code_required:true});
   assert.equal((await call(setup,{...post,headers:{Origin:origin}})).status,403);
+  assert.equal((await call(setup,{...remotePost,body:{...credentials,setup_code:'ba'.repeat(32)}})).status,403);
+  assert.equal((await call(setup,{...remotePost,headers:{Origin:'https://other.example.ts.net:8443'}})).status,403);
+  assert.equal((await call(setup,{...remotePost,headers:{Origin:origin,Host:'other.example.ts.net:8443'}})).status,403);
+  assert.deepEqual(JSON.parse((await call(setup)).body),{needs_setup:true,setup_code_required:true});
+  const created=await call(setup,remotePost);
+  assert.equal(created.status,201,created.body);
+  assert.equal(JSON.parse(created.body).role,'owner');
+  assert.equal(typeof created.headers['x-roost-session'],'string');
+  assert.equal(created.headers['set-cookie'],undefined);
+  assert.equal((await call(setup,remotePost)).status,409);
+  assert.deepEqual(JSON.parse((await call(setup)).body),{needs_setup:false});
+  await server.close();
+  server=await startServer(options);
+  assert.equal((await call(setup,remotePost)).status,409);
   const disallowed:Record<string,string>[]=[{Origin:`http://${domain}:8443`},{Origin:'https://other.example.ts.net:8443'},
    {Origin:'null'},{Origin:origin,'Sec-Fetch-Site':'same-site'}];
   for(const headers of disallowed) {

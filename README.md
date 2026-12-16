@@ -34,7 +34,7 @@ The `roost-data` named volume holds the private SQLite database, including accou
 
 ### Access Roost over Tailscale
 
-Create the owner locally first. Enable MagicDNS and HTTPS certificates in the Tailscale admin console. Certificate issuance publishes the hostname in public Certificate Transparency logs. On the machine running Roost, use its full MagicDNS hostname and the address returned by `tailscale ip -4`:
+You can create the owner from a laptop on your tailnet; you do not need to open Roost on the server first. Enable MagicDNS and HTTPS certificates in the Tailscale admin console. Certificate issuance publishes the hostname in public Certificate Transparency logs. On the machine running Roost, use its full MagicDNS hostname and the address returned by `tailscale ip -4`:
 
 ```sh
 export ROOST_URL=https://roost.example.ts.net:8080
@@ -55,13 +55,15 @@ sudo mv -fT "$stage/key.pem" "$ROOST_TLS_DIR/key.pem" &&
 sudo rmdir "$stage"
 ```
 
-Before starting HTTPS, restrict inbound traffic to the configured address and TCP port 8080 to the Tailscale interface in the host firewall. In your tailnet policy, allow TCP 8080 only for the users or devices that need it. Then start the Docker service:
+Before starting HTTPS, restrict inbound traffic to the configured address and TCP port 8080 to the Tailscale interface in the host firewall. In your tailnet policy, allow TCP 8080 only for the users or devices that need it. For a new database, generate a unique setup code with `openssl rand -hex 32` and set it as `ROOST_SETUP_CODE` in your deployment's private environment. Do not put it in your Compose YAML, logs, or a URL. Roost will not start in HTTPS mode on an unclaimed database without a valid code. Then start the Docker service:
 
 ```sh
 docker compose -f docker-compose.yml -f docker-compose.tailscale.yml up -d
 ```
 
-For a native install, run `npm start -- --port 8080` with the same three settings in the service environment and the same database as local setup. Roost replaces the loopback HTTP listener with HTTPS on only the specified Tailscale IPv4 address. Open `https://roost.example.ts.net:8080` from an allowed tailnet device. Roost sign-in is still required. Do not use Funnel, a reverse proxy, or public port forwarding.
+Open `https://roost.example.ts.net:8080` from an allowed tailnet device and enter the code on **Create owner account**. The code cannot be used again once the owner exists. Remove `ROOST_SETUP_CODE` from the deployment and recreate the container (or restart the native service) to clear it from the service environment. Existing owners sign in normally and do not need a code.
+
+For a native install, run `npm start -- --port 8080` with the same settings in the service environment. Roost replaces the loopback HTTP listener with HTTPS on only the specified Tailscale IPv4 address. Do not use Tailscale Serve, Funnel, a reverse proxy, or public port forwarding. If switching from an existing Compose deployment, preserve the same database volume; verify its actual name if the Compose project name is changing.
 
 Set `ROOST_URL` to the full HTTPS URL, with no path, query, or fragment. Its port must match `--port` (8080 in Docker). The old `ROOST_TAILSCALE_HOST` setting still works when `ROOST_URL` is unset.
 
@@ -77,8 +79,8 @@ Usernames are case-insensitive ASCII (3–32 characters; letters, digits, `.`, `
 
 | Method | Path | Access and behavior |
 | --- | --- | --- |
-| `GET` | `/api/v1/auth/setup` | Reports `needs_setup` |
-| `POST` | `/api/v1/auth/setup` | Local public, once; creates the owner and signs in |
+| `GET` | `/api/v1/auth/setup` | Reports `needs_setup`; includes `setup_code_required: true` during first-run Tailscale HTTPS setup |
+| `POST` | `/api/v1/auth/setup` | Creates the owner and signs in, once; direct Tailscale HTTPS requires the `setup_code` JSON field |
 | `POST` | `/api/v1/auth/sign-in` | Signs in and issues a session token |
 | `GET` | `/api/v1/auth/session` | Returns the signed-in profile, or `401` |
 | `POST` | `/api/v1/auth/sign-out` | Revokes the current session |
