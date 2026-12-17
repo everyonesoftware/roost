@@ -1,7 +1,10 @@
 import { request } from 'node:http';
+import { listenerPort } from '../dist/port.js';
+import { configuredOrigins } from '../dist/origins.js';
 
-const host = process.env.ROOST_URL ? new URL(process.env.ROOST_URL).host : '127.0.0.1:8080';
-const probe = request({ hostname: '127.0.0.1', port: 8080, path: '/healthz',
+const port = listenerPort();
+const host = configuredOrigins()[0]?.host ?? `127.0.0.1:${port}`;
+const probe = request({ hostname: '127.0.0.1', port, path: '/healthz',
   headers: { Host: host }, signal: AbortSignal.timeout(3000) }, response => {
   response.resume();
   if (response.statusCode !== 200) process.exitCode = 1;

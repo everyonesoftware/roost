@@ -96,10 +96,11 @@ async function credentials(req:Request, create: boolean, remoteSetup?:{code?:str
   return { username, password };
 }
 
-export async function createLocalAuth(db: DatabaseSync, baseURL: string, reads: DatabaseSync = db, remote = false) {
+export async function createLocalAuth(db: DatabaseSync, baseURL: string, reads: DatabaseSync, origins: readonly string[]) {
+  const remote = origins.length > 0;
   const auth = betterAuth({
     database: db, secret: authSecret(db), baseURL, appName: 'Roost', telemetry: {enabled:false},
-    trustedOrigins: [baseURL],
+    trustedOrigins: remote ? [...origins] : [baseURL],
     session: { expiresIn: duration, disableSessionRefresh: true, cookieCache: { enabled:false } },
     emailAndPassword: { enabled:true, disableSignUp:true, minPasswordLength: 15, maxPasswordLength: 512,
       password: { hash:hashPassword, verify:verifyPassword },
@@ -137,9 +138,9 @@ export async function createLocalAuth(db: DatabaseSync, baseURL: string, reads: 
     if (!pendingSetupCode(reads) && !ownerExists()) throw new Error('Invalid owner setup code in database');
   }
   const remoteSetup = remote ? {code:pendingSetupCode(reads)} : undefined;
-  const browserRequest = (req:Request) => remote && req.headers.get('x-roost-browser') === '1';
+  const browserRequest = (req:Request) => remote && req.url.startsWith('https://') && req.headers.get('x-roost-browser') === '1';
   const requireOrigin = (req:Request) => {
-    if (req.headers.get('origin') !== baseURL) throw new Problem(403,'Cross-origin requests are not allowed');
+    if (req.headers.get('origin') !== new URL(req.url).origin) throw new Problem(403,'Cross-origin requests are not allowed');
   };
   function sessionHeaders(req:Request) {
     const headers=bearerHeaders(req);

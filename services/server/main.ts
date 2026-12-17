@@ -13,26 +13,29 @@ import { createLocalAuth, pendingSetupCode } from './local-auth.js';
 import { routeHome } from './home.js';
 import { createKasaAdapter, type KasaAdapter } from './kasa.js';
 import { kasaHome } from './kasa-home.js';
+import { listenerPort } from './port.js';
+import { configuredOrigins } from './origins.js';
 import { Problem, json } from './http.js';
 
 const maxBody = 64 * 1024;
 const csp = "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; form-action 'none'; frame-ancestors 'none'; base-uri 'none'";
 const loopback='127.0.0.1';
-type ExternalOrigin = {origin:URL};
+
 function assets() {
   return new Map([['/','accounts.html','text/html'],['/accounts.js','accounts.js','text/javascript'],['/accounts.css','accounts.css','text/css']].map(([route,file,kind])=>[
     route,{body:readFileSync(new URL(`./web/${file}`,import.meta.url),'utf8'),kind},
   ]));
 }
 
-async function httpRequest(incoming: IncomingMessage, port: number, external: ExternalOrigin | undefined) {
+async function httpRequest(incoming: IncomingMessage, port: number, allowed: ReadonlyMap<string, URL>) {
   const method=incoming.method ?? 'GET';
   const host=incoming.headersDistinct.host?.length===1?incoming.headers.host:undefined;
-  if (incoming.socket.remoteAddress!==loopback || (external ? host?.toLowerCase()!==external.origin.host :
+  const external=host ? allowed.get(host.toLowerCase()) : undefined;
+  if (incoming.socket.remoteAddress!==loopback || (allowed.size ? !external :
     host!==`${loopback}:${port}` && host?.toLowerCase()!==`localhost:${port}`)) {
-    throw new Problem(403,external?'Unexpected Roost host':'Roost is local-only');
+    throw new Problem(403,allowed.size?'Unexpected Roost host':'Roost is local-only');
   }
-  const origin=external?.origin.origin ?? `http://${host}`;
+  const origin=external?.origin ?? `http://${host}`;
   const origins=incoming.headersDistinct.origin;
   if ((origins && (origins.length!==1 || origins[0]!==origin)) ||
     (!['GET','HEAD'].includes(method) && ['cross-site','same-site'].includes(String(incoming.headers['sec-fetch-site'])))) {
@@ -76,7 +79,8 @@ async function send(out:ServerResponse, method:string|undefined, response:Respon
   out.end(method==='HEAD'?undefined:body);
 }
 
-export async function startServer({dbPath,port,external,kasaAdapter=createKasaAdapter()}: {dbPath:string;port:number;external?:ExternalOrigin;kasaAdapter?:KasaAdapter}) {
+export async function startServer({dbPath,port,origins=[],kasaAdapter=createKasaAdapter()}: {dbPath:string;port:number;origins?:readonly URL[];kasaAdapter?:KasaAdapter}) {
+  const allowed=new Map(origins.map(origin=>[origin.host,origin]));
   const files=assets();
   // Better Auth can hold an asynchronous transaction on its connection. Never
   // run app queries on that connection, lest they join an unrelated transaction.
@@ -92,7 +96,7 @@ export async function startServer({dbPath,port,external,kasaAdapter=createKasaAd
       let response:Response;
       try {
         const peer=incoming.socket.remoteAddress ?? '';
-        const req=await httpRequest(incoming,actualPort,external);
+        const req=await httpRequest(incoming,actualPort,allowed);
         response=handle?await handle(req,peer):json({error:'Roost is starting'},503);
       } catch(error) {
         if (!(error instanceof Problem)) console.error('Roost request failed:',error instanceof Error?error.name:'unknown error');
@@ -111,11 +115,11 @@ export async function startServer({dbPath,port,external,kasaAdapter=createKasaAd
   try {
     const listening=once(server,'listening'); server.listen(port,loopback); await listening;
     actualPort=(server.address() as AddressInfo).port;
-    const url=external?.origin.origin ?? `http://${loopback}:${actualPort}`;
+    const url=origins[0]?.origin ?? `http://${loopback}:${actualPort}`;
     db.exec(`PRAGMA busy_timeout=3000; PRAGMA secure_delete=ON; CREATE TABLE IF NOT EXISTS records(kind TEXT NOT NULL,id TEXT NOT NULL,body BLOB NOT NULL,PRIMARY KEY(kind,id)) WITHOUT ROWID;`);
     authDb=new DatabaseSync(path);
     authDb.exec('PRAGMA busy_timeout=3000; PRAGMA secure_delete=ON');
-    const auth=await createLocalAuth(authDb,url,db,!!external);
+    const auth=await createLocalAuth(authDb,url,db,origins.map(origin=>origin.origin));
     const kasa=kasaHome(db,kasaAdapter);
     handle=async(req,peer)=>{
       const path=new URL(req.url).pathname, read=req.method==='GET'||req.method==='HEAD';
@@ -130,7 +134,7 @@ export async function startServer({dbPath,port,external,kasaAdapter=createKasaAd
       if(kasaResponse)return kasaResponse;
       return await routeHome(db,req)??json({error:'Not found'},404);
     };
-    return {url, port:actualPort, close:shutdown, setupCode:external ? pendingSetupCode(db) : undefined};
+    return {url, port:actualPort, close:shutdown, setupCode:origins.length ? pendingSetupCode(db) : undefined};
   } catch(error) {await shutdown();throw error;}
 }
 
@@ -140,27 +144,13 @@ function defaultDatabase() {
   return join(root,'Roost','roost.sqlite');
 }
 
-function externalOrigin(): ExternalOrigin | undefined {
-  const url=process.env.ROOST_URL;
-  if(!url) return;
-  const label='[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?';
-  const domain=`${label}(?:\\.${label})*`;
-  if(url!==url.trim() || !new RegExp(`^https://${domain}(?::[0-9]{1,5})?/?$`,'i').test(url) || !URL.canParse(url)) {
-    throw new Error('ROOST_URL must be an HTTPS origin, for example https://roost.example.com');
-  }
-  const origin=new URL(url);
-  if(origin.port==='0') throw new Error('ROOST_URL must not use port zero');
-  return {origin};
-}
-
 async function main() {
   const {values}=parseArgs({options:{port:{type:'string'},db:{type:'string'},'setup-code':{type:'boolean'},help:{type:'boolean',short:'h'}}});
-  if(values.help){console.log('Usage: npm start -- [--port PORT] [--db path/to/private/roost.sqlite] [--setup-code]');return;}
-  if(values.port!==undefined && (!/^\d+$/.test(values.port) || Number(values.port)>65535))throw new Error('Port must be an integer from 0 to 65535');
-  const port=Number(values.port ?? '8080'), external=externalOrigin();
+  if(values.help){console.log('Usage: npm start -- [--port PORT] [--db path/to/private/roost.sqlite] [--setup-code]\nListener port defaults to ROOST_PORT or 8080.');return;}
+  const port=listenerPort(values.port), origins=configuredOrigins();
   const dbPath=values.db ?? defaultDatabase();
   if(values['setup-code']) {
-    if(!external || !existsSync(dbPath)) throw new Error('No pending owner setup. Start Roost with ROOST_URL first.');
+    if(!origins.length || !existsSync(dbPath)) throw new Error('No pending owner setup. Start Roost with ROOST_URL first.');
     using db=new DatabaseSync(prepareDatabase(dbPath),{readOnly:true});
     const code=pendingSetupCode(db);
     if(!code) throw new Error('No pending owner setup. If an owner exists, sign in normally.');
@@ -168,9 +158,9 @@ async function main() {
     return;
   }
   if(!values.db) mkdirSync(dirname(dirname(dbPath)),{recursive:true,mode:0o700});
-  const server=await startServer({dbPath,port,external});
+  const server=await startServer({dbPath,port,origins});
   if(server.setupCode) console.log(`Roost owner setup code: ${server.setupCode}`);
-  console.log(`Roost listening at http://${loopback}:${server.port}${external?` for ${server.url}`:''}`);
+  console.log(`Roost listening at http://${loopback}:${server.port}${origins.length?` for ${origins.map(origin=>origin.origin).join(', ')}`:''}`);
   for(const signal of ['SIGINT','SIGTERM'] as const)process.once(signal,()=>void server.close().catch(error=>{console.error(error);process.exitCode=1;}));
 }
 if(process.argv[1]&&import.meta.url===pathToFileURL(resolve(process.argv[1])).href) {

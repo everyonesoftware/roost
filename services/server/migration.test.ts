@@ -4,7 +4,7 @@ import { existsSync, mkdirSync, mkdtempSync, rmSync } from 'node:fs';
 import { spawn, spawnSync } from 'node:child_process';
 import { once } from 'node:events';
 import { createInterface } from 'node:readline';
-import { request } from 'node:http';
+import { createServer, request } from 'node:http';
 import { resolve, join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { createHash, argon2Sync } from 'node:crypto';
@@ -90,11 +90,55 @@ test('selected Kasa devices and confirmed power state survive restart',async()=>
  }finally{await server?.close();rmSync(f.dir,{recursive:true,force:true});}
 });
 
+test('ROOST_PORT sets the loopback listener and Docker health check without changing the HTTPS origin',async()=>{
+ const f=fixture();
+ const reserve=createServer().listen(0,'127.0.0.1');await once(reserve,'listening');
+ const {port}=reserve.address() as {port:number};
+ await new Promise<void>(resolve=>reserve.close(()=>resolve()));
+ const origin='https://roost.example.com:8443';
+ const env={...process.env,ROOST_URL:origin,ROOST_PORT:String(port)};
+ const child=spawn(process.execPath,['dist/main.js','--db',f.dbPath],{env,stdio:['ignore','pipe','ignore'],signal:AbortSignal.timeout(15000)});
+ const closed=once(child,'close');void closed.catch(()=>{});
+ const lines=createInterface({input:child.stdout});
+ try {
+  let started='';
+  for await(const line of lines)if(line.startsWith('Roost listening at ')){started=line;break;}
+  assert.equal(started,`Roost listening at http://127.0.0.1:${port} for ${origin}`);
+  const probe=spawnSync(process.execPath,['scripts/healthcheck.mjs'],{env,encoding:'utf8',timeout:5000});
+  assert.ifError(probe.error);assert.equal(probe.status,0,probe.stderr);
+ }finally{lines.close();child.kill();await closed;rmSync(f.dir,{recursive:true,force:true});}
+});
+
+test('invalid ROOST_PORT fails before opening SQLite and explicit --port takes precedence',async()=>{
+ const f=fixture();
+ try {
+  const env={...process.env,ROOST_URL:'',ROOST_PORT:'65536'};
+  const probe=spawnSync(process.execPath,['dist/main.js','--db',f.dbPath],{env,encoding:'utf8',timeout:5000});
+  assert.ifError(probe.error);assert.equal(probe.status,1);assert.match(probe.stderr,/ROOST_PORT/);
+  assert.equal(existsSync(f.dbPath),false);
+  const child=spawn(process.execPath,['dist/main.js','--db',f.dbPath,'--port','0'],{env,stdio:['ignore','pipe','ignore'],signal:AbortSignal.timeout(12000)});
+  const closed=once(child,'close');void closed.catch(()=>{});
+  const lines=createInterface({input:child.stdout});
+  try {
+   let started='';for await(const line of lines)if(line.startsWith('Roost listening at ')){started=line;break;}
+   assert.match(started,/^Roost listening at http:\/\/127\.0\.0\.1:[1-9]\d*$/);
+   await client(started.slice('Roost listening at '.length))('/healthz',200);
+  }finally{lines.close();child.kill();await closed;}
+ }finally{rmSync(f.dir,{recursive:true,force:true});}
+});
+
 test('invalid external origins fail before opening the database', ()=>{
  const f=fixture();
  try {
   const env={...process.env,ROOST_URL:'https://roost.example.com'};
-  for(const [overrides,message] of [[{ROOST_URL:'http://roost.example.com:8080'},/ROOST_URL/],
+  for(const [overrides,message] of [[{ROOST_URL:'http://*.example.com:8080'},/ROOST_URL/],
+   [{ROOST_URL:'https://roost.example.com, http://192.168.1.10/path'},/ROOST_URL/],
+   [{ROOST_URL:'https://roost.example.com,'},/ROOST_URL/],
+   [{ROOST_URL:'http://localhost:8181, https://localhost:8181'},/ROOST_URL/],
+   [{ROOST_URL:'http://roost.example.com:65536'},/ROOST_URL/],
+   [{ROOST_URL:'http://roost.example.com:0'},/ROOST_URL/],
+   [{ROOST_URL:'http://user@roost.example.com:8080'},/ROOST_URL/],
+   [{ROOST_URL:'http://localhost:8080/path'},/ROOST_URL/],
    [{ROOST_URL:'https://roost.example.com:0'},/ROOST_URL/],
    [{ROOST_URL:'https://roost.example.com:8080/path'},/ROOST_URL/],
    [{ROOST_URL:'https://roost.example.com?x'},/ROOST_URL/]] as const) {
@@ -105,11 +149,63 @@ test('invalid external origins fail before opening the database', ()=>{
  }finally{rmSync(f.dir,{recursive:true,force:true});}
 });
 
+test('mixed ROOST_URL origins enforce same-origin requests and HTTPS-only remembered sign-in',async()=>{
+ const f=fixture();
+ const origin='http://roost.example.ts.net:8181';
+ const child=spawn(process.execPath,['dist/main.js','--db',f.dbPath,'--port','0'],{
+  env:{...process.env,ROOST_URL:`${origin}, https://roost.example.com`},stdio:['ignore','pipe','ignore'],signal:AbortSignal.timeout(15000),
+ });
+ const closed=once(child,'close');void closed.catch(()=>{});
+ const lines=createInterface({input:child.stdout});
+ try {
+  let bound='',code='';
+  for await(const line of lines) {
+   if(line.startsWith('Roost owner setup code: '))code=line.slice('Roost owner setup code: '.length);
+   const found=/^Roost listening at (http:\/\/127\.0\.0\.1:\d+) for http:\/\/roost\.example\.ts\.net:8181, https:\/\/roost\.example\.com$/.exec(line);
+   if(found){bound=found[1];break;}
+  }
+  assert.ok(bound,'Roost did not start with a hostname and port in its HTTP origin');
+  const health=spawnSync(process.execPath,['scripts/healthcheck.mjs'],{env:{...process.env,ROOST_PORT:new URL(bound).port,ROOST_URL:`${origin}, https://roost.example.com`},timeout:5000});
+  assert.ifError(health.error);assert.equal(health.status,0);
+  assert.ok(/^[a-f0-9]{64}$/.test(code),'Expected the configured-origin setup code');
+  const host={Host:new URL(origin).host};
+  const api=(route:string,status:number,method='GET',body?:unknown,token?:string,headers:Record<string,string>={})=>new Promise<{data: any;token?:string;headers:import('node:http').IncomingHttpHeaders}>((resolve,reject)=>{
+   const req=request(new URL(route,bound),{method,headers:{...headers,...(body!==undefined?{'Content-Type':'application/json'}:{}),...(token?{Authorization:`Bearer ${token}`}:{})},signal:AbortSignal.timeout(5000)},async res=>{
+    try {
+     res.setEncoding('utf8');let text='';for await(const chunk of res)text+=chunk;
+     assert.equal(res.statusCode,status,`${method} ${route}: ${text}`);
+     resolve({data:JSON.parse(text),token:res.headers['x-roost-session'] as string|undefined,headers:res.headers});
+    }catch(error){reject(error);}
+   });
+   req.on('error',reject);req.end(body===undefined?undefined:JSON.stringify(body));
+  });
+  await api('/healthz',200,'GET',undefined,undefined,host);
+  await api('/healthz',200,'GET',undefined,undefined,{Host:'roost.example.com'});
+  await api('/healthz',403,'GET',undefined,undefined,{...host,Origin:'https://roost.example.com'});
+  assert.equal((await api(setup,200,'GET',undefined,undefined,host)).data.setup_code_required,true);
+  await api('/healthz',403);
+  await api('/healthz',403,'GET',undefined,undefined,{Host:'roost.example.ts.net:8182','X-Forwarded-Host':host.Host});
+  const credentials={username:'owner',password,setup_code:code};
+  await api(setup,403,'POST',credentials,undefined,{...host,Origin:'http://127.0.0.1:8181'});
+  const {token,headers}=await api(setup,201,'POST',credentials,undefined,{...host,Origin:origin,'X-Roost-Browser':'1'});
+  assert.ok(token);assert.equal(headers['set-cookie'],undefined);
+  const remote=await api(signIn,200,'POST',{username:'owner',password},undefined,{Host:'roost.example.com',Origin:'https://roost.example.com','X-Roost-Browser':'1'});
+  assert.equal(remote.token,undefined);
+  const cookie=remote.headers['set-cookie']?.[0];
+  assert.match(cookie ?? '',/^__Host-roost-session=.*; Secure; HttpOnly; SameSite=Strict; Max-Age=604800$/);
+  const browser={Cookie:cookie!.split(';')[0],'X-Roost-Browser':'1'};
+  await api('/api/v1/auth/session',200,'GET',undefined,undefined,{...browser,Host:'roost.example.com'});
+  await api('/api/v1/auth/session',401,'GET',undefined,undefined,{...browser,...host});
+  await api(devices,200,'GET',undefined,token,host);
+  await api(devices,401,'GET',undefined,undefined,{...host,'X-Roost-Browser':'1',Cookie:`__Host-roost-session=${token}`});
+ }finally{lines.close();child.kill();await closed;rmSync(f.dir,{recursive:true,force:true});}
+});
+
 test('first-run setup behind a private HTTPS proxy preserves the account boundary', async()=>{
  const f=fixture(); let server;
  try {
   const domain='roost.example.com', origin=`https://${domain}`;
-  const options={dbPath:f.dbPath,port:0,external:{origin:new URL(origin)}};
+  const options={dbPath:f.dbPath,port:0,origins:[new URL(origin)]};
   const readCode=()=>spawnSync(process.execPath,['dist/main.js','--db',f.dbPath,'--setup-code'],
    {env:{...process.env,ROOST_URL:origin},encoding:'utf8',timeout:30000});
   const missing=readCode(); assert.equal(missing.status,1); assert.equal(missing.stdout,'');

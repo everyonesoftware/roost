@@ -6,6 +6,7 @@ services:
     read_only: true
     environment:
       ROOST_URL: ${ROOST_URL:-}
+      ROOST_PORT: ${ROOST_PORT:-8080}
     cap_drop: [ALL]
     security_opt: ["no-new-privileges:true"]
     volumes:

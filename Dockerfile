@@ -4,7 +4,7 @@ WORKDIR /app
 COPY package.json package-lock.json ./
 RUN npm ci --no-audit --no-fund
 COPY tsconfig.json ./
-COPY scripts/copy-web.mjs scripts/
+COPY scripts/copy-web.mjs scripts/healthcheck.mjs scripts/
 COPY services/server services/server
 RUN --mount=type=tmpfs,target=/test-data ROOST_TEST_TMP=/test-data npm test \
     && npm audit --omit=dev --audit-level=high \

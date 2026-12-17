@@ -36,7 +36,7 @@ docker compose up -d
 
 Each successful publishing run on `main` tags the image `0.1.N`, where `N` is the number of Git commits reachable from the build commit, including merged history. The `latest` tag points to the same image. Previously published tags remain available.
 
-For local-only setup, open `http://127.0.0.1:8080` on the Docker host with `ROOST_URL` unset. The Compose example uses native Linux host networking. Do not publish the backend port. Other processes on the host can reach the local first-run setup, so use this mode only on a trusted host. Docker Desktop host networking is not covered by this example.
+For local-only setup, open `http://127.0.0.1:8080` on the Docker host with `ROOST_URL` unset. Set `ROOST_PORT` (for example `ROOST_PORT=8181`) in your Compose `.env` when using the supplied Compose file, or under the `roost` service's `environment` in a custom file. The built-in container health check uses the same setting. The port must be a whole number from 1 to 65535 and defaults to 8080 when unset. An explicit `--port` overrides it at startup; use `ROOST_PORT` instead of a command override in Docker so the built-in health check stays in sync. The Compose example uses native Linux host networking. Do not publish the backend port. Other processes on the host can reach the local first-run setup, so use this mode only on a trusted host. Docker Desktop host networking is not covered by this example.
 
 The `roost-data` named volume holds the private SQLite database, including accounts and sessions. Keep the volume when updating (`docker compose pull && docker compose up -d`); do not use `down -v` unless you intend to delete the data. Set `ROOST_TAG` to a published version tag to pin an update. For a local build, use `docker build -t ghcr.io/everyonesoftware/roost:local .` followed by `ROOST_TAG=local docker compose up -d --pull never`.
 
@@ -49,9 +49,13 @@ export ROOST_URL=https://roost.example.com
 docker compose up -d
 ```
 
-`ROOST_URL` is the browser-facing HTTPS origin, without a path, query or fragment. It does not change the HTTP listener or its port. On an unclaimed database, Roost prints `Roost owner setup code:` to stdout at startup. Find it in the container logs and enter the code under **Create owner account** in the browser. Keep those logs private while setup is pending. After the owner is created, the code no longer works and is not printed on subsequent starts. Existing owners just sign in. Remove any old `ROOST_SETUP_CODE` environment setting; Roost no longer reads it.
+`ROOST_URL` is the browser-facing HTTPS origin, without a path, query or fragment. It does not change the HTTP listener or its port. If you set `ROOST_PORT`, point the proxy at `http://127.0.0.1:<ROOST_PORT>` and leave `ROOST_URL` set to the external HTTPS address. On an unclaimed database, Roost prints `Roost owner setup code:` to stdout at startup. Find it in the container logs and enter the code under **Create owner account** in the browser. Keep those logs private while setup is pending. After the owner is created, the code no longer works and is not printed on subsequent starts. Existing owners just sign in. Remove any old `ROOST_SETUP_CODE` environment setting; Roost no longer reads it.
 
 If upgrading from Roost's direct HTTPS mode, keep the database volume, drop the old HTTPS Compose override and certificate mounts, and configure TLS on your private proxy instead.
+
+For direct HTTP access on the Roost host, leave `ROOST_URL` unset or set it to a loopback origin such as `http://127.0.0.1:8181`. To use HTTP through a private proxy, set it to the exact address you open in the browser, for example `http://roost.example.ts.net:8181`. `ROOST_URL` accepts explicit HTTP and HTTPS origins with a hostname or IP address and an optional port, not wildcards, credentials, paths, queries, or fragments. This does not bind Roost to that hostname or publish the port. Keep the backend on loopback, and use HTTPS when possible: HTTP does not provide browser-to-proxy TLS or remembered sign-in. Do not expose Roost publicly.
+
+To allow both local and private HTTPS access, use a comma-separated list, for example `ROOST_URL=http://127.0.0.1:8181,https://roost.example.com`. Set `ROOST_PORT=8181` if the first address is for direct access to that listener. List every origin you intend to use; no other hosts are implicitly allowed. Requests with an `Origin` header must match the exact origin selected by their `Host` header, not another entry in the list. The Docker health check uses the first origin's host while still connecting to the loopback listener. Remembered browser sign-in remains HTTPS-only.
 
 ### Account storage
 
