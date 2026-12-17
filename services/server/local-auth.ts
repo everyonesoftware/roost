@@ -1,4 +1,4 @@
-import { argon2, randomBytes, timingSafeEqual } from 'node:crypto';
+import { argon2, createHash, randomBytes, timingSafeEqual } from 'node:crypto';
 import type { DatabaseSync } from 'node:sqlite';
 import { betterAuth } from 'better-auth';
 import { admin, bearer } from 'better-auth/plugins';
@@ -7,6 +7,10 @@ import { Problem, json, jsonBody } from './http.js';
 
 const usernamePattern = /^[a-z0-9][a-z0-9._-]{2,31}$/;
 const duration = 12 * 60 * 60;
+const browserDuration = 7 * 24 * 60 * 60;
+const browserCookie = '__Host-roost-session';
+const signedToken = /^[A-Za-z0-9.%_+\-/=]{1,256}$/;
+const cookieValue = (token:string, age:number) => `${browserCookie}=${token}; Path=/; Secure; HttpOnly; SameSite=Strict; Max-Age=${age}`;
 const emailFor = (username: string) => `${Buffer.from(username).toString('hex')}@roost.invalid`;
 const storedHash = (salt: Uint8Array, hash: Uint8Array) => `roost-argon2id-v1:${Buffer.from(salt).toString('hex')}:${Buffer.from(hash).toString('hex')}`;
 function derive(password: string, salt: Buffer): Promise<Buffer> {
@@ -133,6 +137,20 @@ export async function createLocalAuth(db: DatabaseSync, baseURL: string, reads: 
     if (!pendingSetupCode(reads) && !ownerExists()) throw new Error('Invalid owner setup code in database');
   }
   const remoteSetup = remote ? {code:pendingSetupCode(reads)} : undefined;
+  const browserRequest = (req:Request) => remote && req.headers.get('x-roost-browser') === '1';
+  const requireOrigin = (req:Request) => {
+    if (req.headers.get('origin') !== baseURL) throw new Problem(403,'Cross-origin requests are not allowed');
+  };
+  function sessionHeaders(req:Request) {
+    const headers=bearerHeaders(req);
+    if (req.headers.has('authorization') || !browserRequest(req)) return {headers,cookie:false};
+    const cookies=(req.headers.get('cookie') ?? '').split(';').map(part=>part.trim()).filter(part=>part.startsWith(`${browserCookie}=`));
+    const token=cookies.length===1 ? cookies[0].slice(browserCookie.length+1) : '';
+    if (!signedToken.test(token)) return {headers,cookie:false};
+    if (req.method!=='GET' && req.method!=='HEAD') requireOrigin(req);
+    headers.set('Authorization',`Bearer ${token}`);
+    return {headers,cookie:true};
+  }
   const nameExists = (username:string) => !!reads.prepare(`SELECT 1 FROM "user" WHERE email=?`).get(emailFor(username));
   const publicProfile = (user:User) => {
     const row=reads.prepare('SELECT id FROM roost_public_ids WHERE user_id=?').get(user.id);
@@ -147,19 +165,32 @@ export async function createLocalAuth(db: DatabaseSync, baseURL: string, reads: 
     working = true;
     try { return await action(); } finally { working=false; }
   }
-  async function session(req:Request) {
-    const headers = bearerHeaders(req);
+  async function authenticated(req:Request) {
+    const {headers,cookie}=sessionHeaders(req);
     if (!headers.has('authorization')) throw unauthenticated();
     const result = await auth.api.getSession({headers});
     if (!result) throw unauthenticated();
-    return publicProfile(result.user);
+    const account=publicProfile(result.user);
+    const context=cookie ? createHash('sha256').update(result.session.id).digest('hex') : undefined;
+    const expected=req.headers.get('x-roost-session-context');
+    if (cookie && ((req.method!=='GET' && req.method!=='HEAD') || expected!==null) && expected!==context) {
+      throw new Problem(401,'Your browser sign-in changed. Review the current account before trying again.');
+    }
+    return {account,headers,context};
   }
-  async function signIn(username:string,password:string,status:number) {
+  async function session(req:Request) { return (await authenticated(req)).account; }
+  async function signIn(username:string,password:string,status:number,remember:boolean) {
     const result = await auth.api.signInEmail({ body:{email:emailFor(username),password,rememberMe:true}, returnHeaders:true });
     const token = result.headers.get('set-auth-token');
-    if (!token) throw new Error('Better Auth returned no signed session token');
+    if (!token || !signedToken.test(token)) throw new Error('Better Auth returned no signed session token');
     const response = json(publicProfile(result.response.user),status);
-    response.headers.set('X-Roost-Session',token);
+    if (remember) {
+      const expiry=new Date(Date.now()+browserDuration*1000).toISOString();
+      if (db.prepare('UPDATE session SET expiresAt=? WHERE token=?').run(expiry,result.response.token).changes!==1) {
+        throw new Error('Could not set browser session expiry');
+      }
+      response.headers.set('Set-Cookie',cookieValue(token,browserDuration));
+    } else response.headers.set('X-Roost-Session',token);
     return response;
   }
   async function route(req:Request, path:string, peer:string): Promise<Response|null> {
@@ -169,16 +200,20 @@ export async function createLocalAuth(db: DatabaseSync, baseURL: string, reads: 
       return json({needs_setup:needsSetup,...(needsSetup && remoteSetup && {setup_code_required:true})});
     }
     if (path === '/api/v1/auth/setup' && method === 'POST') {
+      const remember=browserRequest(req);
+      if (remember) requireOrigin(req);
       if (remoteSetup && ownerExists()) throw new Problem(409,'Owner is already set up');
       const {username,password}=await credentials(req,true,remoteSetup);
       return passwordSlot(async()=>{
         if (ownerExists()) throw new Problem(409,'Owner is already set up');
         try { await auth.api.createUser({body:{email:emailFor(username),name:username,password,role:'admin'}}); }
         catch (e) { if (ownerExists()) throw new Problem(409,'Owner is already set up'); throw e; }
-        return signIn(username,password,201);
+        return signIn(username,password,201,remember);
       });
     }
     if (path === '/api/v1/auth/sign-in' && method === 'POST') {
+      const remember=browserRequest(req);
+      if (remember) requireOrigin(req);
       const {username,password}=await credentials(req,false);
       return passwordSlot(async()=>{
         const now=Date.now();
@@ -189,7 +224,7 @@ export async function createLocalAuth(db: DatabaseSync, baseURL: string, reads: 
         if(window.count>=5){const response=json({error:'Too many sign-in attempts; try again shortly'},429);response.headers.set('Retry-After',String(Math.max(1,Math.ceil((window.until-now)/1000))));return response;}
         try {
           if(!usernamePattern.test(username)||Buffer.byteLength(password)>512) throw new Problem(401,'Invalid username or password');
-          return await signIn(username,password,200);
+          return await signIn(username,password,200,remember);
         } catch(e) {
           if (!(e instanceof Problem) && !(e instanceof APIError && e.statusCode === 401)) throw e;
           if(window.count===0) {
@@ -204,17 +239,22 @@ export async function createLocalAuth(db: DatabaseSync, baseURL: string, reads: 
         }
       });
     }
-    if (path === '/api/v1/auth/session' && method === 'GET') return json(await session(req));
+    if (path === '/api/v1/auth/session' && method === 'GET') {
+      const {account,context}=await authenticated(req);
+      return json({...account,...(context && {browser_session:context})});
+    }
     if (path === '/api/v1/auth/sign-out' && method === 'POST') {
-      await session(req);
-      const headers = bearerHeaders(req);
+      const {headers}=await authenticated(req);
       await auth.api.signOut({headers});
       // The library can clear its cookie even when deleting the session fails.
       if (await auth.api.getSession({headers})) throw new Problem(503,'Could not revoke session; try again');
+      // The revoked cookie is inert. An asynchronous clear could erase a
+      // replacement sign-in cookie issued by another tab during this request.
       return new Response(null,{status:204});
     }
     if (path === '/api/v1/accounts' && (method === 'GET' || method === 'POST')) {
-      if ((await session(req)).role!=='owner') throw roleError();
+      const {account,headers}=await authenticated(req);
+      if (account.role!=='owner') throw roleError();
       if (method==='GET') {
         const rows=reads.prepare('SELECT p.id,u.name,u.role FROM roost_public_ids p JOIN "user" u ON p.user_id=u.id ORDER BY p.id').all() as {id:number;name:string;role:string|null}[];
         return json(rows.map(row=>profile(row.id,row)));
@@ -223,7 +263,7 @@ export async function createLocalAuth(db: DatabaseSync, baseURL: string, reads: 
       return passwordSlot(async()=>{
         if (nameExists(username)) throw new Problem(409,'Username already exists');
         try {
-          const result=await auth.api.createUser({headers:bearerHeaders(req),body:{email:emailFor(username),name:username,password,role:'user'}});
+          const result=await auth.api.createUser({headers,body:{email:emailFor(username),name:username,password,role:'user'}});
           return json(publicProfile(result.user),201);
         } catch(e) {
           if (nameExists(username)) throw new Problem(409,'Username already exists');

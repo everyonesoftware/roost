@@ -7,6 +7,11 @@ const memberForm = el('member-form');
 const setupCode = authForm.elements.setup_code;
 let setup = false;
 let session = '';
+const rememberSignIn = location.protocol === 'https:';
+const signOutKey = context => `roost.sign-out-pending.${context}`;
+const pendingSignOut = new Set();
+const unsavedSignOut = new Set();
+const signOutWarning = 'Sign-out could not be confirmed or saved. Retry before closing Roost, or clear Roost’s site data on this browser.';
 let profile = null;
 let page = 'home';
 let tab = 'integrations';
@@ -31,26 +36,48 @@ const icon = name => `<svg aria-hidden="true"><use href="#i-${name}"/></svg>`;
 const count = (n, label) => `${n} ${label}${n === 1 ? '' : 's'}`;
 const message = e => e.message || 'Request failed.';
 
-async function api(path, method = 'GET', body) {
+async function api(path, method = 'GET', body, context = profile?.browser_session) {
   const headers = {};
-  if (session) headers.Authorization = 'Bearer ' + session;
+  if (rememberSignIn) {
+    headers['X-Roost-Browser'] = '1';
+    if (context) headers['X-Roost-Session-Context'] = context;
+  } else if (session) headers.Authorization = 'Bearer ' + session;
   if (body) headers['Content-Type'] = 'application/json';
   const response = await fetch('/api/v1/' + path, {
-    method, headers, mode: 'same-origin', credentials: 'omit', cache: 'no-store', redirect: 'error',
+    method, headers, mode: 'same-origin', credentials: rememberSignIn ? 'same-origin' : 'omit', cache: 'no-store', redirect: 'error',
     ...(body && {body: JSON.stringify(body)}),
   });
   if (response.status === 204) return;
   const data = await response.json().catch(() => null);
   if (!response.ok) throw Object.assign(new Error(data?.error || 'Request failed.'), {status: response.status});
   if (!data) throw new Error('The server returned an invalid response.');
-  if ((path === 'auth/setup' && method === 'POST') || path === 'auth/sign-in') {
+  if (!rememberSignIn && ((path === 'auth/setup' && method === 'POST') || path === 'auth/sign-in')) {
     session = response.headers.get('X-Roost-Session') || '';
     if (!session) throw new Error('The server did not issue a session.');
   }
   return data;
 }
 
+function saveSignOut(context) {
+  pendingSignOut.add(context);
+  try { localStorage.setItem(signOutKey(context), '1'); unsavedSignOut.delete(context); }
+  catch { unsavedSignOut.add(context); }
+}
+
+function signOutError(error) { return unsavedSignOut.size ? signOutWarning : message(error); }
+
+async function revokeBrowserSession(context) {
+  try { await api('auth/sign-out', 'POST', {}, context); }
+  catch (e) { if (e.status !== 401) throw e; return false; }
+  pendingSignOut.delete(context);
+  unsavedSignOut.delete(context);
+  // A stale marker cannot restore or authorize anything, even if cleanup fails.
+  try { localStorage.removeItem(signOutKey(context)); } catch { /* already revoked */ }
+  return true;
+}
+
 function resetView() {
+  memberForm.reset();
   profile = devices = scenes = mutation = null;
   accountListLoaded = accountLoading = homeLoading = false;
   page = 'home'; tab = 'integrations';
@@ -73,6 +100,18 @@ async function refresh(focus = false) {
     try { current = await api('auth/session'); }
     catch (e) { if (e.status !== 401) throw e; if (turn === generation) session = ''; }
     if (turn !== generation) return;
+    if (current && rememberSignIn) {
+      const context = current.browser_session;
+      if (!/^[a-f0-9]{64}$/.test(context)) throw new Error('The server did not confirm a browser session.');
+      if (pendingSignOut.has(context) || localStorage.getItem(signOutKey(context))) {
+        if (unsavedSignOut.has(context)) saveSignOut(context);
+        if (!await revokeBrowserSession(context)) {
+          throw new Error('Your browser sign-in changed. Retry to check the current session.');
+        }
+        if (turn !== generation) return;
+        current = null;
+      }
+    }
     if (current) {
       profile = current;
       text('identity', current.username);
@@ -99,7 +138,7 @@ async function refresh(focus = false) {
     if (focus) el('access-title').focus();
   } catch (e) {
     if (turn !== generation) return;
-    resetView(); text('error', message(e)); el('retry').hidden = false;
+    resetView(); text('error', signOutError(e)); el('retry').hidden = false;
   }
 }
 
@@ -178,6 +217,19 @@ el('sign-out').addEventListener('click', async () => {
   if (button.disabled) return;
   button.disabled = true;
   text('home-error'); text('error');
+  if (rememberSignIn && profile?.browser_session) {
+    const context = profile.browser_session;
+    saveSignOut(context);
+    ++generation;
+    resetView();
+    try { await revokeBrowserSession(context); await refresh(true); }
+    catch (e) {
+      text('error', signOutError(e));
+      el('retry').hidden = false;
+    }
+    finally { button.disabled = false; }
+    return;
+  }
   try {
     await api('auth/sign-out', 'POST', {});
     session = '';

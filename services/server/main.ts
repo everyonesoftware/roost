@@ -63,9 +63,12 @@ async function httpRequest(incoming: IncomingMessage, port: number, external: Ex
 async function send(out:ServerResponse, method:string|undefined, response:Response) {
   const body=Buffer.from(await response.arrayBuffer());
   for(const [name,value] of response.headers) {
-    // Better Auth credentials are opt-in bearer headers, never ambient cookies.
     if(name.toLowerCase()!=='set-cookie') out.setHeader(name,value);
   }
+  // Only Roost's HTTP auth routes create cookie responses; Better Auth's raw
+  // responses and auxiliary cookies are not forwarded.
+  const cookies=response.headers.getSetCookie();
+  if(cookies.length)out.setHeader('Set-Cookie',cookies);
   out.setHeader('Cache-Control','no-store');out.setHeader('X-Content-Type-Options','nosniff');
   if(response.status===413) out.setHeader('Connection','close');
   if(response.status!==204) out.setHeader('Content-Length',body.length);

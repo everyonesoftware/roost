@@ -185,6 +185,57 @@ test('first-run setup behind a private HTTPS proxy preserves the account boundar
   }
   const login=await call(signIn,{...post,headers:{Origin:origin}});
   assert.equal(login.status,200,login.body); assert.equal(login.headers['set-cookie'],undefined);
+  const browser={'X-Roost-Browser':'1',Origin:origin};
+  const remembered=await call(signIn,{...post,headers:browser});
+  assert.equal(remembered.status,200);
+  const cookies=remembered.headers['set-cookie'];
+  assert.equal(cookies?.length,1);
+  assert.match(cookies![0],/^__Host-roost-session=[^;]+; Path=\/; Secure; HttpOnly; SameSite=Strict; Max-Age=604800$/);
+  assert.equal(remembered.headers['x-roost-session'],undefined);
+  const cookie=cookies![0].split(';')[0];
+  const useCookie={...browser,Cookie:cookie};
+  const restored=await call('/api/v1/auth/session',{headers:useCookie});
+  assert.equal(restored.status,200);
+  const marker=JSON.parse(restored.body).browser_session;
+  assert.match(marker,/^[a-f0-9]{64}$/);
+  const ownerBrowser={...useCookie,'X-Roost-Session-Context':marker};
+  assert.equal((await call(devices,{headers:{Cookie:cookie}})).status,401);
+  assert.equal((await call(accounts,{...post,headers:useCookie})).status,401);
+  assert.equal((await call(accounts,{...post,headers:{...ownerBrowser,'X-Roost-Session-Context':'0'}})).status,401);
+  assert.equal((await call(signOut,{method:'POST',headers:{...ownerBrowser,Origin:'https://elsewhere.example'}})).status,403);
+  const {Origin:_,...withoutOrigin}=ownerBrowser;
+  assert.equal((await call(signOut,{method:'POST',headers:withoutOrigin})).status,403);
+  {
+   using db=new DatabaseSync(f.dbPath);
+   const latest=db.prepare('SELECT id, createdAt, expiresAt FROM session ORDER BY expiresAt DESC LIMIT 1').get()!;
+   const expiry=new Date(String(latest.expiresAt)).getTime()-new Date(String(latest.createdAt)).getTime();
+   assert.ok(Math.abs(expiry-7*24*60*60*1000)<2000);
+   db.prepare('UPDATE session SET expiresAt=? WHERE id=?').run(new Date(Date.now()-1000).toISOString(),latest.id!);
+  }
+  assert.equal((await call('/api/v1/auth/session',{headers:useCookie})).status,401);
+  const next=await call(signIn,{...post,headers:browser});
+  const nextCookie=next.headers['set-cookie']![0].split(';')[0];
+  const nextBrowser={...browser,Cookie:nextCookie};
+  assert.equal((await call(signOut,{method:'POST',headers:{...ownerBrowser,Cookie:nextCookie}})).status,401);
+  const nextMarker=JSON.parse((await call('/api/v1/auth/session',{headers:nextBrowser})).body).browser_session;
+  assert.notEqual(nextMarker,marker);
+  const nextHeaders={...nextBrowser,'X-Roost-Session-Context':nextMarker};
+  await server.close(); server=await startServer(options);
+  assert.equal((await call(devices,{headers:nextHeaders})).status,200);
+  {
+   using db=new DatabaseSync(f.dbPath);
+   db.exec(`CREATE TRIGGER block_browser_logout BEFORE DELETE ON session BEGIN SELECT RAISE(ABORT, 'test revocation failure'); END;`);
+   try {
+    const failedLogout=await call(signOut,{method:'POST',headers:nextHeaders});
+    assert.equal(failedLogout.status,503);
+    assert.equal(failedLogout.headers['set-cookie'],undefined);
+    assert.equal((await call(devices,{headers:nextHeaders})).status,200);
+   } finally { db.exec('DROP TRIGGER block_browser_logout'); }
+  }
+  const signedOut=await call(signOut,{method:'POST',headers:nextHeaders});
+  assert.equal(signedOut.status,204);
+  assert.equal(signedOut.headers['set-cookie'],undefined);
+  assert.equal((await call(devices,{headers:nextHeaders})).status,401);
   const token=login.headers['x-roost-session']; assert.equal(typeof token,'string');
   assert.equal((await call(devices,{headers:{Cookie:`__Secure-better-auth.session_token=${token}`}})).status,401);
   const headers={Authorization:`Bearer ${token}`,Origin:origin};
