@@ -67,7 +67,7 @@ test('owner discovers, reviews and imports a Kasa device, then switches it by ke
       writes.push([req.method, path, body]);
       if (path.endsWith('/discover')) {
         if (++scanCount === 1) await scanGate;
-        return respond(200, {scan_id:`fixture-scan-${scanCount}`, devices:[{id:device.id, name:device.name, kind:device.kind, model:device.model, added:!!added}], expires_in_seconds:30});
+        return respond(200, {scan_id:`fixture-scan-${scanCount}`, devices:[{id:device.id, name:device.name, kind:device.kind, model:'EP40(US)', added:!!added, group_id:'fixture-group',outlet:1},{id:'garden',name:'Garden lights',kind:'switch',model:'EP40(US)',added:false,group_id:'fixture-group',outlet:2}], expires_in_seconds:30});
       }
       if (path.endsWith('/import')) {
         if (conflict) { conflict = false; return respond(409, {error:'Discovery expired'}); }
@@ -86,7 +86,7 @@ test('owner discovers, reviews and imports a Kasa device, then switches it by ke
   let socket;
   try {
     const until = async (description, fn) => {
-      for (let i = 0; i < 100; i++) { const value = await fn(); if (value) return value; await sleep(50); }
+      for (let i = 0; i < 140; i++) { const value = await fn(); if (value) return value; await sleep(50); }
       assert.fail(description);
     };
     const port = await until('Chromium did not start', async () => (await readFile(join(scratch, 'DevToolsActivePort'), 'utf8').catch(() => '')).split('\n')[0]);
@@ -148,6 +148,8 @@ test('owner discovers, reviews and imports a Kasa device, then switches it by ke
     releaseScan();
     await waitFor('[data-select]');
     await text(device.name);
+    await text('Kasa Outdoor Plug');
+    assert.equal(await evaluate('document.querySelectorAll(".outlet-group [data-select]").length'),2);
     await click('[data-select]');
     await click('[data-review]');
     await evaluate(`document.querySelector('[data-room]').value='Office'; document.querySelector('[data-room]').dispatchEvent(new Event('input', {bubbles:true}))`);
@@ -178,6 +180,9 @@ test('owner discovers, reviews and imports a Kasa device, then switches it by ke
     assert.equal(await evaluate('document.activeElement.hasAttribute("data-power")'), true);
     await click('[data-refresh-device]');
     await until('Refresh reports an externally changed state', () => evaluate('document.querySelector("[data-power]")?.getAttribute("aria-pressed") === "false"'));
+    added.on = true;
+    await until('Background status updates without any device action', () => evaluate('document.querySelector("[data-power]")?.getAttribute("aria-pressed") === "true"'));
+    assert.equal(await evaluate('document.activeElement.hasAttribute("data-power")'), true);
     await send('Emulation.setDeviceMetricsOverride', {width:320, height:600, deviceScaleFactor:1, mobile:false});
     assert.equal(await evaluate('document.documentElement.scrollWidth <= innerWidth'), true);
     assert.deepEqual(writes, [

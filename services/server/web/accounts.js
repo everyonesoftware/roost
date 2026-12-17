@@ -267,14 +267,50 @@ async function loadHome(focus = false) {
   render();
 }
 
-function deviceRow(device) {
-  const sub = [kind(device), provider(device), device.model].filter(Boolean).join(' · ');
+function reportedState(device) {
   const seen = new Date(device.last_seen_at);
   const reported = Number.isNaN(seen.valueOf()) ? 'Last reported state' : `Last reported ${seen.toLocaleString()}`;
+  return device.reachable === false ? `Not confirmed · ${reported}` : reported;
+}
+
+let readingStatus = false;
+let controlRevision = 0;
+const mayReadStatus = () => profile && !document.hidden && !mutation && !homeLoading && !wizard.open && ['home', 'devices'].includes(page) && devices?.some(device => device.provider === 'kasa');
+async function readStatus() {
+  if (readingStatus || !mayReadStatus()) return;
+  const turn = generation, before = devices, revision = controlRevision;
+  readingStatus = true;
+  try {
+    const rows = await api('devices');
+    if (turn !== generation || devices !== before || revision !== controlRevision || !mayReadStatus() || !Array.isArray(rows)) return;
+    const latest = rows.filter(isReal);
+    devices = latest;
+    if (latest.length !== before.length || latest.some((next, i) => {
+      const prev = before[i];
+      return ['id', 'on', 'reachable', 'room', 'name', 'kind', 'provider', 'model', 'outlet'].some(key => prev[key] !== next[key]);
+    })) render();
+    else {
+      const byId = new Map(latest.map(device => [device.id, device]));
+      for (const node of view.querySelectorAll('[data-reported]')) {
+        const device = byId.get(node.dataset.reported);
+        if (!device) continue;
+        const reported = reportedState(device);
+        if (node.textContent !== reported) node.textContent = reported;
+      }
+    }
+  } catch (error) {
+    if (error.status === 401 && turn === generation && revision === controlRevision && mayReadStatus()) refresh(true);
+  } finally { readingStatus = false; }
+}
+setInterval(readStatus, 5000);
+document.addEventListener('visibilitychange', readStatus);
+
+function deviceRow(device) {
+  const sub = [device.outlet ? `Outlet ${device.outlet}` : kind(device), provider(device), device.model].filter(Boolean).join(' · ');
   const disabled = !!mutation || homeLoading;
   const refreshButton = device.provider === 'kasa' ? `<button type="button" class="ghost icon" data-refresh-device="${escape(device.id)}" aria-label="Refresh ${escape(device.name)}" title="Refresh device state" aria-disabled="${disabled}">${icon('refresh')}</button>` : '';
-  const powerButton = typeof device.on === 'boolean' ? `<button type="button" class="power" data-power="${escape(device.id)}" aria-label="Power for ${escape(device.name)} (last reported)" aria-pressed="${device.on}" aria-disabled="${disabled}">${icon('power')}${device.on ? 'On' : 'Off'}</button>` : '';
-  return `<div class="item"><span class="symbol">${icon(device.kind === 'switch' ? 'switch' : 'plug')}</span><div class="itemtext"><strong>${escape(device.name)}</strong><small>${escape(sub)}</small><small>${escape(reported)}</small></div><div class="device-actions">${refreshButton}${powerButton}</div></div>`;
+  const powerButton = typeof device.on === 'boolean' ? `<button type="button" class="power" data-power="${escape(device.id)}" aria-label="Power for ${escape(device.name)} (last reported)" aria-pressed="${device.on}" aria-disabled="${disabled || device.reachable === false}">${icon('power')}${device.on ? 'On' : 'Off'}</button>` : '';
+  return `<div class="item"><span class="symbol">${icon(device.outlet || device.kind === 'plug' ? 'plug' : 'switch')}</span><div class="itemtext"><strong>${escape(device.name)}</strong><small>${escape(sub)}</small><small data-reported="${escape(device.id)}">${escape(reportedState(device))}</small></div><div class="device-actions">${refreshButton}${powerButton}</div></div>`;
 }
 
 function roomGroups() {
@@ -355,9 +391,10 @@ function upsertDevices(updated) {
 async function control(button, check = false) {
   if (mutation || homeLoading || !devices) return;
   const target = devices.find(device => device.id === (check ? button.dataset.refreshDevice : button.dataset.power));
-  if (!target) return;
+  if (!target || (!check && target.reachable === false)) return;
   const id = encodeURIComponent(target.id);
   const turn = generation;
+  controlRevision++;
   mutation = target;
   text('home-error'); text('home-status', `Contacting ${target.name}…`);
   render();
@@ -419,7 +456,15 @@ function renderWizard(focus = false) {
     body.innerHTML = '<h3>No compatible devices found</h3><p class="muted">Check that your devices are powered on and reachable from the Roost server. You can also go back and enter a known IP address.</p>';
     foot.innerHTML = back + scan;
   } else if (stage === 'results') {
-    body.innerHTML = `<h3>${count(found.length, 'device')} found</h3><p class="muted">Choose up to ${selectionLimit} devices. Unselected devices stay in Kasa.</p>${found.map(device => `<div class="result"><label><input type="checkbox" data-select="${escape(device.id)}"${selected.has(device.id) ? ' checked' : ''}${device.added ? ' disabled' : ''}><span><strong>${escape(device.name)}</strong><small>${escape([kind(device), device.model, device.added && 'Already added'].filter(Boolean).join(' · '))}</small></span></label></div>`).join('')}`;
+    const grouped = new Map();
+    for (const device of found) {
+      const key = device.group_id || device.id;
+      if (!grouped.has(key)) grouped.set(key, []);
+      grouped.get(key).push(device);
+    }
+    const row = device => `<div class="result"><label><input type="checkbox" data-select="${escape(device.id)}"${selected.has(device.id) ? ' checked' : ''}${device.added ? ' disabled' : ''}><span><strong>${escape(device.name)}</strong><small>${escape([device.outlet ? `Outlet ${device.outlet}` : kind(device), !device.outlet && device.model, device.outlet && typeof device.on === 'boolean' && (device.on ? 'On' : 'Off'), device.added && 'Already added'].filter(Boolean).join(' · '))}</small></span></label></div>`;
+    const results = [...grouped.values()].map(group => group[0].group_id ? `<section class="outlet-group" aria-label="Kasa Outdoor Plug"><div class="outlet-head"><span class="symbol">${icon('plug')}</span><span><strong>Kasa Outdoor Plug</strong><small>${escape(group[0].model)} · ${count(group.length, 'outlet')}</small></span></div>${group.map(row).join('')}</section>` : group.map(row).join(''));
+    body.innerHTML = found.some(device => device.outlet) ? `<h3>Choose devices and outlets</h3><p class="muted">Choose up to ${selectionLimit}. You can add either outlet or both.</p>${results.join('')}` : `<h3>${count(found.length, 'device')} found</h3><p class="muted">Choose up to ${selectionLimit} devices. Unselected devices stay in Kasa.</p>${results.join('')}`;
     foot.innerHTML = back + '<button type="button" class="primary" data-review></button>';
     updateSelection();
   } else if (stage === 'stale') {
@@ -429,7 +474,7 @@ function renderWizard(focus = false) {
     const picked = found.filter(device => selected.has(device.id));
     const busy = stage === 'importing';
     const locations = [...new Set([...(devices ?? []).map(device => device.room).filter(Boolean), 'Living room', 'Hallway', 'Office', 'Kitchen', 'Entry'])];
-    body.innerHTML = `<h3>${count(picked.length, 'device')} selected</h3><p class="muted">Choose where each device should appear in Roost. Leave the room blank for Unassigned.</p>${picked.map(device => `<div class="result"><div><strong>${escape(device.name)}</strong><small>${escape([kind(device), device.model].filter(Boolean).join(' · '))}</small></div><input data-room="${escape(device.id)}" aria-label="Room for ${escape(device.name)}" list="rooms" placeholder="Unassigned" autocomplete="off" maxlength="${roomBytes}" value="${escape(rooms.get(device.id) || '')}"${busy ? ' disabled' : ''}></div>`).join('')}<datalist id="rooms">${locations.map(room => `<option value="${escape(room)}"></option>`).join('')}</datalist><p class="info">Only the selected devices will appear in Roost. This doesn’t change anything in the Kasa app.</p>`;
+    body.innerHTML = `<h3>${count(picked.length, 'device')} selected</h3><p class="muted">Choose where each device should appear in Roost. Leave the room blank for Unassigned.</p>${picked.map(device => `<div class="result"><div><strong>${escape(device.name)}</strong><small>${escape([device.outlet ? `Outlet ${device.outlet}` : kind(device), device.model].filter(Boolean).join(' · '))}</small></div><input data-room="${escape(device.id)}" aria-label="Room for ${escape(device.name)}" list="rooms" placeholder="Unassigned" autocomplete="off" maxlength="${roomBytes}" value="${escape(rooms.get(device.id) || '')}"${busy ? ' disabled' : ''}></div>`).join('')}<datalist id="rooms">${locations.map(room => `<option value="${escape(room)}"></option>`).join('')}</datalist><p class="info">Only the selected devices will appear in Roost. This doesn’t change anything in the Kasa app.</p>`;
     foot.innerHTML = busy ? '<p role="status">Adding devices…</p>' : back + `<button type="button" class="primary" data-import>Add ${count(picked.length, 'device')}</button>`;
   }
   if (focus) el('wizard-title').focus();

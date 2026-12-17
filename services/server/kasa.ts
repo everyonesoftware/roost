@@ -4,11 +4,13 @@ import { createConnection, isIPv4 } from "node:net";
 import type { Socket } from "node:net";
 import { networkInterfaces } from "node:os";
 
-export type KasaCandidate = { key: string; address: string; name: string; model: string; kind: "switch"; on: boolean };
+export type KasaCandidate = { key: string; address: string; name: string; model: string; kind: "switch"; on: boolean; outlet?: number; parentKey?: string };
+type Target = KasaCandidate & { childId?: string };
 
 export interface KasaAdapter {
   discover(address?: string): Promise<KasaCandidate[]>;
-  read(address: string): Promise<KasaCandidate>;
+  read(address: string, key?: string): Promise<KasaCandidate>;
+  readAll?(address: string): Promise<KasaCandidate[]>;
   power(address: string, key: string, on: boolean): Promise<KasaCandidate>;
 }
 
@@ -19,6 +21,7 @@ const udpDeadlineMs = 900;
 const maxDiscoveryPackets = 256;
 const maxDiscoveryDevices = 64;
 const maxConcurrentTcp = 32;
+export class KasaTcpCapacity extends Error {}
 const sysinfo = { system: { get_sysinfo: {} } };
 const utf8 = new TextDecoder("utf-8", { fatal: true });
 
@@ -105,20 +108,41 @@ function validKey(value: unknown): value is string {
   return boundedString(value, 128) && value.trim() === value;
 }
 
-function candidate(body: unknown, address: string): KasaCandidate {
+function candidates(body: unknown, address: string): Target[] {
   const data = fields(fields(fields(body).system).get_sysinfo);
   const types = [data.mic_type, data.type].filter((type) => type !== undefined);
-  // No bulbs, strips (child relays), dimmers without a relay, or other device classes.
-  if (data.err_code !== 0 || !types.length || types.some((type) => type !== "IOT.SMARTPLUGSWITCH") ||
-      (data.child_num !== undefined && data.child_num !== 0) || data.children !== undefined) {
+  if (data.err_code !== 0 || !types.length || types.some((type) => type !== "IOT.SMARTPLUGSWITCH")) {
     throw new Error("Not a supported legacy Kasa switch");
   }
   const { deviceId: key, alias, model, relay_state: relay } = data;
-  if (!validKey(key) || !boundedString(model, 96) || !model.trim() || (relay !== 0 && relay !== 1)) {
+  if (!validKey(key) || !boundedString(model, 96) || !model.trim()) {
     throw new Error("Invalid Kasa switch information");
   }
-  const name = boundedString(alias, 128) && alias.trim() ? alias.trim() : model.trim();
-  return { key, address, name, model: model.trim(), kind: "switch", on: relay === 1 };
+  const base = { address, model: model.trim(), kind: "switch" as const };
+  if (/^EP40(?:\([A-Z]+\))?$/.test(base.model)) {
+    if (data.child_num !== 2 || !Array.isArray(data.children) || data.children.length !== 2) throw new Error("Invalid EP40 outlet list");
+    const outlets = data.children.map(value => {
+      const { id, state, alias } = fields(value);
+      const outlet = id === key + "00" ? 1 : id === key + "01" ? 2 : 0;
+      if (!outlet || typeof id !== "string" || (state !== 0 && state !== 1)) throw new Error("Invalid EP40 outlet");
+      const name = boundedString(alias, 128) && alias.trim() ? alias.trim() : `Outlet ${outlet}`;
+      // NUL reserves a disjoint namespace: legacy device IDs cannot contain it.
+      return { ...base, key: `\0${JSON.stringify([key, id])}`, parentKey: key, childId: id, outlet, name, on: state === 1 };
+    }).sort((a, b) => a.outlet - b.outlet);
+    if (outlets[0].outlet === outlets[1].outlet) throw new Error("Duplicate EP40 outlet");
+    return outlets;
+  }
+  if ((data.child_num !== undefined && data.child_num !== 0) || data.children !== undefined || (relay !== 0 && relay !== 1)) {
+    throw new Error("Not a supported legacy Kasa switch");
+  }
+  const name = boundedString(alias, 128) && alias.trim() ? alias.trim() : base.model;
+  return [{ ...base, key, name, on: relay === 1 }];
+}
+
+function selected(devices: Target[], key?: string): Target {
+  const device = key === undefined && devices.length === 1 ? devices[0] : devices.find(device => device.key === key);
+  if (!device) throw new Error("Kasa device identity changed or outlet selection is missing");
+  return device;
 }
 
 function tcpRequest(socket: Socket, command: object, connected: boolean): Promise<unknown> {
@@ -182,7 +206,7 @@ async function withConnection<T>(connect: ConnectTcp, address: string, operation
 function broadcast(createUdpSocket: () => UdpSocket): Promise<KasaCandidate[]> {
   return new Promise((resolve, reject) => {
     const socket = createUdpSocket();
-    const devices = new Map<string, KasaCandidate>();
+    const devices = new Map<string, KasaCandidate[]>();
     const keys = new Map<string, number>();
     const addresses = new Map<string, number>();
     let received = 0;
@@ -196,7 +220,7 @@ function broadcast(createUdpSocket: () => UdpSocket): Promise<KasaCandidate[]> {
       clearTimeout(timer);
       try { socket.close(); } catch { /* An unbound or closed socket has no handle to release. */ }
       if (error) reject(error);
-      else resolve([...devices.values()].filter(({ key, address }) => keys.get(key) === 1 && addresses.get(address) === 1));
+      else resolve([...devices.values()].filter(group => keys.get(group[0].parentKey ?? group[0].key) === 1 && addresses.get(group[0].address) === 1).flat());
     }
 
     socket.on("error", () => finish(new Error("Kasa UDP discovery failed")));
@@ -205,14 +229,16 @@ function broadcast(createUdpSocket: () => UdpSocket): Promise<KasaCandidate[]> {
       if (done) return;
       if (++received > maxDiscoveryPackets) return finish(new Error("Kasa discovery datagram limit exceeded"));
       if (peer.family !== "IPv4" || !message.length || message.length > maxPayload || !isKasaAddress(peer.address)) return;
-      let device: KasaCandidate;
-      try { device = candidate(decode(message), peer.address); } catch { return; }
-      const pair = `${device.address}:${device.key}`;
+      let group: KasaCandidate[];
+      try { group = candidates(decode(message), peer.address); } catch { return; }
+      const {address, key, parentKey} = group[0];
+      const identity = parentKey ?? key;
+      const pair = JSON.stringify([address, group.map(device => device.key)]);
       if (devices.has(pair)) return;
       if (devices.size >= maxDiscoveryDevices) return finish(new Error("Kasa discovery device limit exceeded"));
-      devices.set(pair, device);
-      keys.set(device.key, (keys.get(device.key) ?? 0) + 1);
-      addresses.set(device.address, (addresses.get(device.address) ?? 0) + 1);
+      devices.set(pair, group);
+      keys.set(identity, (keys.get(identity) ?? 0) + 1);
+      addresses.set(address, (addresses.get(address) ?? 0) + 1);
     });
     socket.once("listening", () => {
       if (done) return;
@@ -239,39 +265,40 @@ export function createKasaAdapter(io: { connectTcp?: ConnectTcp; createUdpSocket
   let tcpInFlight = 0;
 
   async function withTcpSlot<T>(operation: () => Promise<T>): Promise<T> {
-    if (tcpInFlight >= maxConcurrentTcp) throw new Error("Kasa concurrent TCP request limit exceeded");
+    if (tcpInFlight >= maxConcurrentTcp) throw new KasaTcpCapacity("Kasa concurrent TCP request limit exceeded");
     tcpInFlight++;
     try { return await operation(); } finally { tcpInFlight--; }
   }
 
-  async function readDevice(address: string): Promise<KasaCandidate> {
-    return withConnection(connect, address, async request => candidate(await request(sysinfo), address));
+  function readAll(address: string): Promise<Target[]> {
+    return withTcpSlot(() => withConnection(connect, address, async request => candidates(await request(sysinfo), address)));
   }
 
-  function read(address: string): Promise<KasaCandidate> {
-    return withTcpSlot(() => readDevice(address));
+  async function read(address: string, key?: string): Promise<KasaCandidate> {
+    return selected(await readAll(address), key);
   }
 
-  async function power(address: string, key: string, on: boolean): Promise<KasaCandidate> {
-    if (!validKey(key)) throw new Error("Invalid Kasa device identity");
+  async function power(address: string, identity: unknown, on: boolean): Promise<KasaCandidate> {
+    if (typeof identity !== "string" || !(identity.startsWith("\0[") ? identity.length <= 530 : validKey(identity))) throw new Error("Invalid Kasa device identity");
+    const key = identity;
     if (typeof on !== "boolean") throw new Error("Invalid Kasa power state");
     // Never reconnect between verifying the intended device and writing to it.
     return withTcpSlot(() => withConnection(connect, address, async request => {
-      if (candidate(await request(sysinfo), address).key !== key) throw new Error("Kasa device identity changed");
-      const reply = await request({ system: { set_relay_state: { state: on ? 1 : 0 } } });
+      const before = selected(candidates(await request(sysinfo), address), key);
+      const command = { system: { set_relay_state: { state: on ? 1 : 0 } } };
+      const reply = await request(before.childId ? { context: { child_ids: [before.childId] }, ...command } : command);
       const ack = fields(fields(fields(reply).system).set_relay_state);
       if (ack.err_code !== 0) throw new Error("Kasa device rejected the power command");
-      const after = candidate(await request(sysinfo), address);
-      if (after.key !== key) throw new Error("Kasa device identity changed after the power command");
+      const after = selected(candidates(await request(sysinfo), address), key);
       if (after.on !== on) throw new Error("Kasa power state was not confirmed");
       return after;
     }));
   }
 
   async function discover(address?: string): Promise<KasaCandidate[]> {
-    if (address !== undefined) return [await read(address)];
+    if (address !== undefined) return readAll(address);
     scan ??= broadcast(openUdp).finally(() => { scan = undefined; });
     return (await scan).map((device) => ({ ...device }));
   }
-  return { read, discover, power };
+  return { read, readAll, discover, power };
 }

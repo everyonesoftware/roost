@@ -109,6 +109,10 @@ summary { cursor: pointer; color: var(--accent); min-height: 44px; align-content
 .result { display: grid; grid-template-columns: minmax(0, 1fr) minmax(100px, 42%); gap: 8px; align-items: center; min-height: 57px; border-top: 1px solid var(--border); padding: 5px 0; overflow-wrap: anywhere; }
 .result label { display: flex; align-items: center; gap: 10px; min-width: 0; min-height: 44px; cursor: pointer; grid-column: 1 / -1; }
 .result strong, .result small { display: block; }
+.outlet-group { margin: 10px 0; border: 1px solid var(--border); border-radius: 10px; background: #1b1f1b; }
+.outlet-head { display: flex; align-items: center; gap: 10px; padding: 9px 12px; }
+.outlet-head small { display: block; }
+.outlet-group .result { padding-inline: 12px; }
 input[type=checkbox] { accent-color: var(--accent); width: 19px; height: 19px; flex: none; margin: 0; }
 .dlgfoot { border-top: 1px solid var(--border); padding: 10px 20px; display: flex; justify-content: space-between; gap: 9px; position: sticky; bottom: 0; background: var(--panel); }
 .dlgfoot .primary { margin-left: auto; }

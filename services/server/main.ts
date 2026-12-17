@@ -85,6 +85,7 @@ export async function startServer({dbPath,port,origins=[],kasaAdapter=createKasa
   // Better Auth can hold an asynchronous transaction on its connection. Never
   // run app queries on that connection, lest they join an unrelated transaction.
   let authDb:DatabaseSync|undefined;
+  let kasa:ReturnType<typeof kasaHome>|undefined;
   let actualPort=0;
   let handle:((req:Request,peer:string)=>Promise<Response>)|undefined;
   const options={maxHeaderSize:16*1024,headersTimeout:3000,requestTimeout:10000,keepAliveTimeout:5000};
@@ -108,6 +109,7 @@ export async function startServer({dbPath,port,origins=[],kasaAdapter=createKasa
   });
   server.setTimeout(10_000, socket=>socket.destroy());
   const shutdown=async()=>{
+    await kasa?.stop();
     if(server.listening) await new Promise<void>((done,reject)=>server.close(e=>e?reject(e):done()));
     if(authDb?.isOpen)authDb.close();
     if(db.isOpen)db.close();
@@ -120,7 +122,7 @@ export async function startServer({dbPath,port,origins=[],kasaAdapter=createKasa
     authDb=new DatabaseSync(path);
     authDb.exec('PRAGMA busy_timeout=3000; PRAGMA secure_delete=ON');
     const auth=await createLocalAuth(authDb,url,db,origins.map(origin=>origin.origin));
-    const kasa=kasaHome(db,kasaAdapter);
+    const localKasa=kasa=kasaHome(db,kasaAdapter);
     handle=async(req,peer)=>{
       const path=new URL(req.url).pathname, read=req.method==='GET'||req.method==='HEAD';
       if(path==='/healthz'&&read){db.prepare('SELECT 1').get();return json({status:'ok'});}
@@ -130,7 +132,7 @@ export async function startServer({dbPath,port,origins=[],kasaAdapter=createKasa
       if(authResponse)return authResponse;
       if(!path.startsWith('/api/v1/'))return json({error:'Not found'},404);
       const session=await auth.session(req);
-      const kasaResponse=await kasa.route(req,path,session,()=>auth.session(req));
+      const kasaResponse=await localKasa.route(req,path,session,()=>auth.session(req));
       if(kasaResponse)return kasaResponse;
       return await routeHome(db,req)??json({error:'Not found'},404);
     };

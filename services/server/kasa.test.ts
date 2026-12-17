@@ -93,6 +93,26 @@ test("read sends the exact legacy frame and accepts a split header and UTF-8 bod
 
 const ack = (code = 0) => frame({ system: { set_relay_state: { err_code: code } } });
 
+test("EP40 lists separate outlets and scopes a write to the selected child", async (context) => {
+  const children = [{id:key+"00", alias:"Patio",state:0},{id:key+"01",alias:"Garden",state:0}];
+  const strip = (items = children, deviceId = key) => frame(response({deviceId,model:"EP40(US)",relay_state:undefined,child_num:2,children:items}));
+  const {adapter, packets, contacts} = await tcpFixture(context, [
+    socket => socket.end(strip()),
+    socket => socket.write(strip([...children].reverse())),
+    socket => socket.write(ack()),
+    socket => socket.end(strip([{...children[0],state:1},children[1]])),
+    socket => socket.end(strip([children[0],{...children[1],id:"replacement"}])),
+  ]);
+  const found = await adapter.discover(address);
+  assert.deepEqual(found.map(({name,on})=>[name,on]),[["Patio",false],["Garden",false]]);
+  assert.notEqual(found[0].key,found[1].key);
+  assert.equal((await adapter.power(address,found[0].key,true)).on,true);
+  await assert.rejects(adapter.power(address,found[1].key,true));
+  const command = frame({context:{child_ids:[children[0].id]},system:{set_relay_state:{state:1}}}).toString("hex");
+  assert.deepEqual(packets,[get,get,command,get,get]);
+  assert.equal(contacts.length,3);
+});
+
 test("power verifies live identity, changes state, and confirms the live readback", async (context) => {
   const { adapter, packets, contacts } = await tcpFixture(context, [
     (socket) => socket.write(frame(response({ alias: "Renamed" }))),

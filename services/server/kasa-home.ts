@@ -1,11 +1,14 @@
 import { createHash, randomUUID } from 'node:crypto';
 import type { DatabaseSync } from 'node:sqlite';
+import { clearInterval, setInterval } from 'node:timers';
 import { json, jsonBody, Problem } from './http.js';
-import { isKasaAddress, type KasaAdapter, type KasaCandidate } from './kasa.js';
+import { isKasaAddress, KasaTcpCapacity, type KasaAdapter, type KasaCandidate } from './kasa.js';
 
 const lifetime = 120_000;
 const selectionLimit = 16;
 const inventoryLimit = 128;
+const pollInterval = 5_000;
+const pollConcurrency = 16; // Leave the other half of the TCP slots for interactive reads and writes.
 const discoverPath = '/api/v1/integrations/kasa/discover';
 const importPath = '/api/v1/integrations/kasa/import';
 // The dot is outside the public simulation ID grammar, including older stored rows.
@@ -14,11 +17,12 @@ const stale = () => new Problem(409, 'The selection is no longer available. Scan
 const offline = () => new Problem(503, 'Roost could not confirm the device state. Check that the device is reachable and refresh before trying again.');
 const deviceId = (key: string) => 'kasa.' + createHash('sha256').update(key).digest('hex').slice(0, 32);
 type Binding = { key: string; address: string };
-type Connection = { id: string; name: string; model: string; kind: 'switch'; provider: 'kasa'; room: string; simulated: false; on: boolean; last_seen_at: string };
+type Connection = { id: string; name: string; model: string; kind: 'switch'; provider: 'kasa'; room: string; simulated: false; on: boolean; last_seen_at: string; outlet?: number; reachable?: boolean };
 type Session = { id: number; role: string };
 
 export function kasaHome(db: DatabaseSync, adapter: KasaAdapter) {
   const binding = db.prepare("SELECT body FROM records WHERE kind='kasa-binding' AND id=?");
+  const bindings = db.prepare("SELECT id,body FROM records WHERE kind='kasa-binding'");
   const homeDevice = db.prepare("SELECT body FROM records WHERE kind='device' AND id=?");
   const insert = db.prepare('INSERT INTO records(kind,id,body) VALUES(?,?,?)');
   const update = db.prepare("UPDATE records SET body=? WHERE kind='device' AND id=?");
@@ -26,8 +30,58 @@ export function kasaHome(db: DatabaseSync, adapter: KasaAdapter) {
   let scanning = false;
   let importing = false;
   const pending = new Set<string>();
+  const activeReads = new Map<string, { superseded: boolean }>();
+  let stopped = false;
+  let polling: Promise<void> | undefined;
   const parse = <T>(body: unknown): T => JSON.parse(Buffer.from(body as Uint8Array).toString('utf8')) as T;
   const encode = (data: unknown) => Buffer.from(JSON.stringify(data));
+
+  async function poll() {
+    const groups = new Map<string, {id: string; key: string}[]>();
+    for (const row of bindings.all()) {
+      const {address, key} = parse<Binding>(row.body);
+      const group = groups.get(address) ?? [];
+      group.push({id: String(row.id), key});
+      groups.set(address, group);
+    }
+    const queue = groups.entries();
+    async function worker() {
+      while (!stopped) {
+        const next = queue.next();
+        if (next.done) return;
+        const [address, targets] = next.value;
+        if (pending.has(address)) continue;
+        const ticket = {superseded: false};
+        activeReads.set(address, ticket);
+        let live: KasaCandidate[];
+        try { live = await (adapter.readAll?.(address) ?? adapter.read(address).then(device => [device])); }
+        catch (error) {
+          if (error instanceof KasaTcpCapacity) continue;
+          live = [];
+        }
+        finally { activeReads.delete(address); }
+        if (stopped || ticket.superseded) continue;
+        for (const target of targets) {
+          const row = homeDevice.get(target.id);
+          if (!row) continue;
+          const device = parse<Connection>(row.body);
+          const verified = live.find(item => item.key === target.key && item.address === address);
+          if (verified) update.run(encode({...device, on: verified.on, reachable: true, last_seen_at: new Date().toISOString()}), target.id);
+          else if (device.reachable !== false) update.run(encode({...device, reachable: false}), target.id);
+        }
+      }
+    }
+    const workers = await Promise.allSettled(Array.from({length: Math.min(groups.size, pollConcurrency)}, () => worker()));
+    if (workers.some(result => result.status === 'rejected')) throw new Error('Kasa poll worker failed');
+  }
+  const timer = setInterval(() => {
+    polling ??= poll().catch(() => { console.error('Roost could not poll enrolled Kasa devices'); }).finally(() => { polling = undefined; });
+  }, pollInterval).unref();
+  async function stop() {
+    stopped = true;
+    clearInterval(timer);
+    await polling;
+  }
 
   function owner(session: Session) {
     if (session.role !== 'owner') throw new Problem(403, 'Only the owner can add devices');
@@ -56,7 +110,7 @@ export function kasaHome(db: DatabaseSync, adapter: KasaAdapter) {
           }
           for (const id of conflicts) seen.delete(id);
           snapshot = { id: randomUUID(), owner: session.id, expires: Date.now() + lifetime, candidates: seen };
-          return json({ scan_id: snapshot.id, devices: [...seen].map(([id, c]) => ({ id, name: c.name, model: c.model, kind: c.kind, added: !!binding.get(id) })), expires_in_seconds: lifetime / 1000 });
+          return json({ scan_id: snapshot.id, devices: [...seen].map(([id, c]) => ({ id, name: c.name, model: c.model, kind: c.kind, added: !!binding.get(id), ...(c.parentKey && {group_id: deviceId(c.parentKey), outlet: c.outlet, on: c.on}) })), expires_in_seconds: lifetime / 1000 });
         } finally { scanning = false; }
       }
       const { scan_id, devices } = await jsonBody(req, ['scan_id', 'devices']);
@@ -84,7 +138,7 @@ export function kasaHome(db: DatabaseSync, adapter: KasaAdapter) {
       try {
         // Reconfirm every selected device without operating it. Wait for the entire
         // bounded batch even if one read fails before releasing the import gate.
-        const confirmed = await Promise.allSettled(items.map(({ candidate }) => adapter.read(candidate.address)));
+        const confirmed = await Promise.allSettled(items.map(({ candidate }) => adapter.read(candidate.address, candidate.key)));
         owner(await recheck());
         if (review !== snapshot || review.expires <= Date.now()) throw stale();
         const saved = items.map(({ id, candidate, room }, index) => {
@@ -92,7 +146,7 @@ export function kasaHome(db: DatabaseSync, adapter: KasaAdapter) {
           if (result.status !== 'fulfilled') throw offline();
           const live = result.value;
           if (live.key !== candidate.key || live.address !== candidate.address || homeDevice.get(id)) throw stale();
-          const device: Connection = { id, name: live.name, model: live.model, kind: live.kind, room, provider: 'kasa', simulated: false, on: live.on, last_seen_at: new Date().toISOString() };
+          const device: Connection = { id, name: live.name, model: live.model, kind: live.kind, room, provider: 'kasa', simulated: false, on: live.on, reachable: true, last_seen_at: new Date().toISOString(), ...(live.outlet && {outlet: live.outlet}) };
           return { device, binding: { key: live.key, address: live.address } };
         });
         db.exec('BEGIN');
@@ -123,22 +177,24 @@ export function kasaHome(db: DatabaseSync, adapter: KasaAdapter) {
     if (req.method !== method) return new Response(null, { status: 405, headers: { Allow: method } });
     const on = !refresh ? (await jsonBody(req, ['on'])).on : undefined;
     if (!refresh && typeof on !== 'boolean') throw new Problem(422, 'Use a boolean power setting');
-    if (pending.has(id) || pending.size >= selectionLimit) throw new Problem(409, 'A device operation is already in progress');
     const target = parse<Binding>(current.body);
+    if (pending.has(target.address) || pending.size >= selectionLimit) throw new Problem(409, 'A device operation is already in progress');
     const row = homeDevice.get(id);
     if (!row) throw new Problem(404, 'Device not found');
     const device = parse<Connection>(row.body);
-    pending.add(id);
+    pending.add(target.address);
+    const background = activeReads.get(target.address);
+    if (background) background.superseded = true;
     try {
       let live: KasaCandidate;
-      try { live = typeof on === 'boolean' ? await adapter.power(target.address, target.key, on) : await adapter.read(target.address); }
+      try { live = typeof on === 'boolean' ? await adapter.power(target.address, target.key, on) : await adapter.read(target.address, target.key); }
       catch { throw offline(); }
       if (target.key !== live.key || target.address !== live.address) throw offline();
-      const confirmed = { ...device, on: live.on, last_seen_at: new Date().toISOString() };
+      const confirmed = { ...device, on: live.on, reachable: true, last_seen_at: new Date().toISOString() };
       update.run(encode(confirmed), id);
       if (typeof on === 'boolean' && live.on !== on) throw offline();
       return json(confirmed);
-    } finally { pending.delete(id); }
+    } finally { pending.delete(target.address); }
   }
-  return { route };
+  return { route, stop };
 }

@@ -90,6 +90,48 @@ test('selected Kasa devices and confirmed power state survive restart',async()=>
  }finally{await server?.close();rmSync(f.dir,{recursive:true,force:true});}
 });
 
+test('enrolled Kasa state follows external changes without issuing a power or refresh request',async()=>{
+ const {KasaTcpCapacity}=await import('./kasa.js');
+ const f=fixture();let server;
+ const plug={key:'poll-fixture',address:'192.168.1.40',name:'Desk lamp',model:'HS103',kind:'switch' as const,on:false};
+ const other={...plug,key:'other-fixture',address:'192.168.1.41'};
+ let reads=0,offline=false,busy=false;
+ const kasaAdapter={
+  async discover(){return [plug,other];},
+  async read(address:string){assert.equal(address,plug.address);reads++;if(busy) throw new KasaTcpCapacity('local TCP pool full');if(offline) throw Error('offline');return {...plug};},
+  async power():Promise<never>{assert.fail('Polling must not send a power command');},
+ };
+ try {
+  server=await startServer({dbPath:f.dbPath,port:0,kasaAdapter});const call=client(server.url);
+  const owner=(await call(setup,201,'POST',{username:'owner',password})).token;
+  const found=(await call('/api/v1/integrations/kasa/discover',200,'POST',{},owner)).data;
+  const imported=(await call('/api/v1/integrations/kasa/import',201,'POST',{scan_id:found.scan_id,devices:[{id:found.devices[0].id,room:'Office'}]},owner)).data.devices[0];
+  assert.equal(reads,1);
+  const until=async (predicate:(row:typeof imported)=>boolean)=>{
+   const end=Date.now()+6750;
+   do {
+    const [row]=(await call(devices,200,'GET',undefined,owner)).data;
+    if(predicate(row))return row;
+    await new Promise(resolve=>setTimeout(resolve,100));
+   }while(Date.now()<end);
+   assert.fail('Enrolled state did not update within one poll interval');
+  };
+  plug.on=true;
+  const confirmed=await until(row=>row.on===true);
+  assert.notEqual(confirmed.last_seen_at,imported.last_seen_at);
+  busy=true;
+  const count=reads;
+  const unchanged=await until(()=>reads>count);
+  assert.equal(unchanged.reachable,true);assert.equal(unchanged.last_seen_at,confirmed.last_seen_at);
+  busy=false;
+  offline=true;plug.on=false;
+  const stale=await until(row=>row.reachable===false);
+  assert.equal(stale.on,true);assert.equal(stale.last_seen_at,confirmed.last_seen_at);
+  offline=false;
+  assert.equal((await until(row=>row.on===false)).reachable,true);
+ }finally{await server?.close();rmSync(f.dir,{recursive:true,force:true});}
+});
+
 test('ROOST_PORT sets the loopback listener and Docker health check without changing the HTTPS origin',async()=>{
  const f=fixture();
  const reserve=createServer().listen(0,'127.0.0.1');await once(reserve,'listening');
