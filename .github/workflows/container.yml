@@ -62,3 +62,11 @@ jobs:
           name: published-roost
           path: ${{ runner.temp }}/published-roost.json
           if-no-files-found: error
+
+  windows-release:
+    needs: container
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main' && github.repository == 'everyonesoftware/roost'
+    uses: everyonesoftware/workflows-common/.github/workflows/release-v1.yml@61b0b54be7fd5a7bc776775bf74c7f50c70c1c89
+    permissions:
+      contents: write
+      packages: read

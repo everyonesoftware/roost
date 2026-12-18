@@ -1,12 +1,12 @@
-# Roost for Windows — native preview
+# Roost for Windows
 
 `Roost.exe` is a Windows x64 background app with a native notification-area icon. It bundles the Go HTTP server, SQLite and the existing Roost web interface; Node.js is needed only for the build script and smoke test, not to run the executable.
 
-1. Double-click `Roost.exe`. No browser or application window opens automatically. If the icon is hidden, check the notification-area overflow (`^`).
+1. Download the Windows x64 Velopack installer from the [latest release](https://github.com/everyonesoftware/roost/releases/latest). After installation, open **Roost** from the Start menu. If the icon is hidden, check the notification-area overflow (`^`). You can also run a locally built `Roost.exe` without an installer.
 2. Left-click the Roost house icon to open the web interface. Right-click for **Roost** or **Quit Roost…**. Closing the browser does not stop the server.
 3. Create a fresh preview owner account on first launch. Open the browser from the tray to authorize this step; there is no code to enter. Quit from the notification area and confirm to stop the listener and close SQLite.
 
-The preview uses an OS-assigned IPv4 loopback port and a separate database at `%APPDATA%\Roost Preview\roost-preview.sqlite`. It does not use or migrate the current Roost database. This is a local preview, not a replacement for the deployed server: physical Kasa devices, remote access, and remembered HTTPS sign-in are not available. Simulated devices can be exercised through the API. No installer, startup registration or deployment is included.
+The Windows app uses an OS-assigned IPv4 loopback port and a separate database at `%APPDATA%\Roost Preview\roost-preview.sqlite`. It does not use or migrate the current Roost database. It is not a replacement for the deployed server: physical Kasa devices, remote access, and remembered HTTPS sign-in are not available. Simulated devices can be exercised through the API. The installer adds a Start menu shortcut and a Windows uninstall entry. It does not configure startup or in-app automatic updates.
 
 ## Build and verify
 

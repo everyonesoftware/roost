@@ -21,6 +21,14 @@ import (
 var assets embed.FS
 
 func main() {
+	// Velopack runs these hooks with the package version as a second argument.
+	// They need no app work and must not open the tray, browser, or database.
+	if len(os.Args) == 3 {
+		switch os.Args[1] {
+		case "--veloapp-install", "--veloapp-uninstall", "--veloapp-updated", "--veloapp-obsolete":
+			return
+		}
+	}
 	flags := flag.NewFlagSet("Roost", flag.ContinueOnError)
 	port := flags.Int("port", 0, "loopback port (0 chooses a free port)")
 	database := flags.String("db", "", "preview SQLite path")
