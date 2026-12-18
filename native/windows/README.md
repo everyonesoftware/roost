@@ -1,14 +1,10 @@
 # Roost for Windows
 
-For a Docker replacement that starts before sign-in and supports physical Kasa devices, see the [Windows service package](SERVICE.md). The per-user Roost Preview described below is not that service.
+The only supported Windows distribution is the [Roost Windows service](SERVICE.md). It starts before sign-in and supports physical Kasa devices.
 
-`Roost.exe` is a Windows x64 background app with a native notification-area icon. It bundles the Go HTTP server, SQLite and the existing Roost web interface; Node.js is needed only for the build script and smoke test, not to run the executable.
+## Historical preview (development only)
 
-1. Download the Windows x64 Velopack installer from the [latest release](https://github.com/everyonesoftware/roost/releases/latest). After installation, open **Roost** from the Start menu. If the icon is hidden, check the notification-area overflow (`^`). You can also run a locally built `Roost.exe` without an installer.
-2. Left-click the Roost house icon to open the web interface. Right-click for **Roost** or **Quit Roost…**. Closing the browser does not stop the server.
-3. Create a fresh preview owner account on first launch. Open the browser from the tray to authorize this step; there is no code to enter. Quit from the notification area and confirm to stop the listener and close SQLite.
-
-The Windows app uses an OS-assigned IPv4 loopback port and a separate database at `%APPDATA%\Roost Preview\roost-preview.sqlite`. It does not use or migrate the current Roost database. It is not a replacement for the deployed server: physical Kasa devices, remote access, and remembered HTTPS sign-in are not available. Simulated devices can be exercised through the API. The installer adds a Start menu shortcut and a Windows uninstall entry. It does not configure startup or in-app automatic updates.
+The old `Roost.exe` tray app is kept in source for development and historical tests, not as a release download. It runs a simulated home with separate data at `%APPDATA%\Roost Preview\roost-preview.sqlite`. It does not support physical Kasa devices, remote access, or automatic startup.
 
 ## Build and verify
 

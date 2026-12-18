@@ -1,0 +1,239 @@
+param(
+    [Parameter(Mandatory)] [string] $Archive,
+    [Parameter(Mandatory)] [string] $Work,
+    [Parameter(Mandatory)] [string] $Evidence,
+    [Parameter(Mandatory)] [string] $Version,
+    [Parameter(Mandatory)] [string] $ArchiveHash,
+    [Parameter(Mandatory)] [string] $Node
+)
+$ErrorActionPreference = 'Stop'
+Set-StrictMode -Version Latest
+$PSNativeCommandUseErrorActionPreference = $true
+if (-not $IsWindows -or -not [Environment]::Is64BitProcess -or
+    $env:GITHUB_ACTIONS -cne 'true' -or $env:RUNNER_ENVIRONMENT -cne 'github-hosted' -or
+    $env:RUNNER_OS -cne 'Windows' -or -not $env:RUNNER_TEMP) {
+    throw 'The SCM lifecycle smoke runs only on a disposable GitHub-hosted Windows runner.'
+}
+$identity = [Security.Principal.WindowsIdentity]::GetCurrent()
+try {
+    $principal = [Security.Principal.WindowsPrincipal]::new($identity)
+    if (-not $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
+        throw 'The hosted SCM lifecycle requires an already elevated runner; no UAC fallback.'
+    }
+} finally { $identity.Dispose() }
+
+$Work = (Resolve-Path -LiteralPath $Work).Path
+$Archive = (Resolve-Path -LiteralPath $Archive).Path
+$Evidence = (Resolve-Path -LiteralPath $Evidence).Path
+$temp = (Resolve-Path -LiteralPath $env:RUNNER_TEMP).Path.TrimEnd('\')
+if ((Split-Path $Work -Parent) -ine $temp -or (Split-Path $Work -Leaf) -cnotmatch '\Aroost-package-[0-9a-f]{32}\z' -or
+    $Version -cnotmatch '\A0\.1\.[1-9][0-9]{0,4}\z' -or
+    $Archive -ine (Join-Path $Work "candidate/Roost-$Version-win-x64-Service.zip") -or
+    $ArchiveHash -cnotmatch '\A[0-9a-f]{64}\z' -or (Get-FileHash -LiteralPath $Archive -Algorithm SHA256).Hash -ine $ArchiveHash) {
+    throw 'Installer smoke requires an owned scratch directory and the exact candidate ZIP.'
+}
+
+$servicePath = 'HKLM:\SYSTEM\CurrentControlSet\Services\Roost'
+$program = Join-Path ([Environment]::GetFolderPath('ProgramFiles')) 'Roost Service'
+$state = Join-Path ([Environment]::GetFolderPath('CommonApplicationData')) 'Roost Service'
+$data = Join-Path $state 'data'
+$database = Join-Path $data 'roost.sqlite'
+$settings = Join-Path $data 'settings.json'
+$pending = Join-Path $data 'pending-owner-setup'
+$hostExe = Join-Path $program 'RoostService.exe'
+$nodeExe = Join-Path $program 'runtime/node.exe'
+$image = '"{0}" --name Roost --data-dir "{1}"' -f $hostExe, $data
+$desktop = Join-Path ([Environment]::SystemDirectory) 'WindowsPowerShell/v1.0/powershell.exe'
+$extract = Join-Path $Work 'install-input'
+# Do not rely on Test-Path alone: reject reparse entries even when the target is unavailable.
+foreach ($path in @($program, $state, $extract)) {
+    try { [void][IO.File]::GetAttributes($path); throw "Refusing pre-existing lifecycle path: $path" }
+    catch [IO.FileNotFoundException] { }
+    catch [IO.DirectoryNotFoundException] { }
+}
+if ((Test-Path -LiteralPath $servicePath) -or (Get-Service -Name Roost -ErrorAction SilentlyContinue)) {
+    throw 'Refusing pre-existing Roost service registration.'
+}
+
+$browser = @(
+    (Join-Path ${env:ProgramFiles(x86)} 'Microsoft/Edge/Application/msedge.exe'),
+    (Join-Path $env:ProgramFiles 'Google/Chrome/Application/chrome.exe')
+) | Where-Object { Test-Path -LiteralPath $_ -PathType Leaf } | Select-Object -First 1
+if (-not $browser) { throw 'A native Chromium browser is required for installed owner setup.' }
+[IO.Compression.ZipFile]::ExtractToDirectory($Archive, $extract)
+$installer = Join-Path $extract 'service-install.ps1'
+$log = Join-Path $Evidence 'service-installer-lifecycle.txt'
+function Record([string] $Message) {
+    Write-Host $Message
+    Add-Content -LiteralPath $log -Value $Message -Encoding utf8
+}
+function Invoke-Installer([string[]] $Arguments) {
+    & $desktop -NoProfile -NonInteractive -ExecutionPolicy Bypass -File $installer @Arguments
+    if ($LASTEXITCODE -ne 0) { throw "Service installer failed ($LASTEXITCODE)." }
+}
+function Get-Listeners {
+    # Enumerate first so no match is distinct from a failed provider query.
+    Get-NetTCPConnection -State Listen -ErrorAction Stop
+}
+function Assert-RunningService {
+    $configuration = Get-ItemProperty -LiteralPath $servicePath
+    $service = Get-CimInstance -ClassName Win32_Service -Filter "Name='Roost'"
+    if (-not $service -or $service.State -ne 'Running' -or $service.StartMode -ne 'Auto' -or
+        $service.StartName -ine 'NT SERVICE\Roost' -or $configuration.ObjectName -ine 'NT SERVICE\Roost' -or
+        $configuration.Type -ne 0x10 -or $configuration.ImagePath -cne $image -or $configuration.Start -ne 2 -or
+        -not $service.ProcessId) { throw 'SCM readback did not confirm the expected running automatic virtual-account service.' }
+    $allListeners = @(Get-Listeners)
+    $listeners = @($allListeners | Where-Object LocalPort -EQ $port)
+    if ($listeners.Count -ne 1 -or $listeners[0].LocalAddress -cne '127.0.0.1') {
+        throw 'Roost did not bind the expected IPv4 loopback listener exclusively.'
+    }
+    $workerId = [uint32]$listeners[0].OwningProcess
+    if (@($allListeners | Where-Object { $_.OwningProcess -eq $workerId -or $_.OwningProcess -eq $service.ProcessId }).Count -ne 1) {
+        throw 'The service process tree opened an unexpected additional listener.'
+    }
+    $worker = Get-CimInstance -ClassName Win32_Process -Filter "ProcessId=$workerId"
+    $hostProcess = Get-CimInstance -ClassName Win32_Process -Filter ('ProcessId={0}' -f [uint32]$service.ProcessId)
+    if (-not $worker -or -not $hostProcess -or $worker.ParentProcessId -ne $service.ProcessId -or
+        $worker.ExecutablePath -ine $nodeExe -or $hostProcess.ExecutablePath -ine $hostExe) {
+        throw 'The installed SCM executable and bundled Node worker did not own the listener.'
+    }
+    foreach ($process in @($hostProcess, $worker)) {
+        $owner = Invoke-CimMethod -InputObject $process -MethodName GetOwnerSid
+        if ($owner.ReturnValue -ne 0 -or $owner.Sid -ne $sid) { throw 'The service process did not run as its virtual account.' }
+    }
+    return @{ HostId = $service.ProcessId; WorkerId = $workerId }
+}
+function Assert-ListenerGone($Previous) {
+    if (@(Get-Listeners | Where-Object LocalPort -EQ $port).Count -ne 0 -or
+        (Get-Process -Id $Previous.HostId -ErrorAction SilentlyContinue) -or
+        (Get-Process -Id $Previous.WorkerId -ErrorAction SilentlyContinue)) {
+        throw 'A service process or its listener survived SCM shutdown.'
+    }
+}
+function Invoke-Api([string] $Path, [int] $Status, [hashtable] $Body, [hashtable] $Headers = @{}) {
+    $options = @{ Uri = $baseUrl + $Path; Headers = $Headers; TimeoutSec = 5; NoProxy = $true;
+        MaximumRedirection = 0; SkipHttpErrorCheck = $true }
+    if ($null -ne $Body) {
+        $options.Method = 'Post'; $options.ContentType = 'application/json'; $options.Body = $Body | ConvertTo-Json -Compress
+    }
+    $response = Invoke-WebRequest @options
+    if ([int]$response.StatusCode -ne $Status) {
+        throw "Unexpected status at ${Path}: got $($response.StatusCode), expected $Status."
+    }
+    return $response
+}
+function Assert-OwnerSession($Credentials) {
+    $signIn = Invoke-Api '/api/v1/auth/sign-in' 200 $Credentials
+    $token = @($signIn.Headers['X-Roost-Session'])
+    if ($token.Count -ne 1 -or -not $token[0] -or $signIn.Headers.ContainsKey('Set-Cookie')) {
+        throw 'Local sign-in did not return a memory-only bearer session.'
+    }
+    $session = (Invoke-Api '/api/v1/auth/session' 200 $null @{ Authorization = 'Bearer ' + $token[0] }).Content | ConvertFrom-Json
+    if ($session.username -cne $Credentials.username -or $session.role -cne 'owner') {
+        throw 'The authenticated session did not identify the expected owner.'
+    }
+    return $session.id
+}
+
+# Let Winsock choose an unoccupied non-default port. Release it just before install;
+# verify the resulting listener by SCM PID, installed binary and owner, not by port alone.
+$socket = [Net.Sockets.TcpListener]::new([Net.IPAddress]::Loopback, 0)
+$socket.Start()
+$port = $socket.LocalEndpoint.Port
+$socket.Stop()
+$baseUrl = "http://127.0.0.1:$port"
+$credentials = @{ username = 'service-smoke-owner'; password = [Guid]::NewGuid().ToString('N') }
+$sid = [Security.Principal.NTAccount]::new('NT SERVICE', 'Roost')
+$attempted = $false
+$removed = $false
+try {
+    Record "Candidate SHA-256: $ArchiveHash"
+    $attempted = $true
+    Invoke-Installer @('-Install', '-Port', [string]$port)
+    $sid = $sid.Translate([Security.Principal.SecurityIdentifier]).Value
+    $first = Assert-RunningService
+    foreach ($file in @('RoostService.exe', 'runtime/node.exe', 'backend/service.mjs', 'backend/web/accounts.js', 'backend/web/accounts.html')) {
+        if ((Get-FileHash -LiteralPath (Join-Path $program $file) -Algorithm SHA256).Hash -cne
+            (Get-FileHash -LiteralPath (Join-Path $extract $file) -Algorithm SHA256).Hash) { throw "Installed file differs from tested ZIP: $file" }
+    }
+    Record 'Installed and running: automatic SCM startup, NT SERVICE\Roost process identity, packaged binaries and IPv4 loopback verified.'
+
+    $health = (Invoke-Api '/healthz' 200).Content | ConvertFrom-Json
+    $page = (Invoke-Api '/' 200).Content
+    $status = (Invoke-Api '/api/v1/auth/setup' 200).Content | ConvertFrom-Json
+    if ($health.status -cne 'ok' -or -not $page.Contains('<meta name="roost-version" content="' + $Version + '">') -or
+        $status.needs_setup -ne $true -or $status.setup_code_required -ne $true -or @($status.PSObject.Properties).Count -ne 2) {
+        throw 'The installed backend did not serve the expected release and protected setup status.'
+    }
+    [void](Invoke-Api '/healthz' 403 $null @{ Host = 'not-roost.invalid'; 'X-Forwarded-Host' = "127.0.0.1:$port" })
+    [void](Invoke-Api '/healthz' 403 $null @{ Origin = 'https://not-roost.invalid' })
+    [void](Invoke-Api '/api/v1/dashboard' 401 $null @{ 'X-Forwarded-User' = $credentials.username })
+    [void](Invoke-Api '/api/v1/auth/setup' 403 $credentials)
+    [void](Invoke-Api '/api/v1/auth/setup' 403 ($credentials + @{ setup_code = '0' * 64 }))
+    $grant = [IO.File]::ReadAllText($pending)
+    if ($grant -cnotmatch '\A[0-9a-f]{64}\n\z') { throw 'The private owner grant did not have the expected format.' }
+    # Exercise the browser flow with the same fragment the elevated opener uses.
+    # Send the grant and synthetic password via stdin, not the process command line or evidence.
+    $fixture = @{
+        helper = (Join-Path $PSScriptRoot 'browser-smoke.mjs'); browser = $browser;
+        profile = (Join-Path $Work 'service-browser'); origin = $baseUrl;
+        grant = $grant.TrimEnd("`n"); credentials = $credentials
+    } | ConvertTo-Json -Compress
+    $browserCheck = @'
+import { pathToFileURL } from 'node:url';
+const chunks = [];
+for await (const chunk of process.stdin) chunks.push(chunk);
+const f = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+const { createOwnerInBrowser } = await import(pathToFileURL(f.helper));
+await createOwnerInBrowser(f.browser, f.profile, f.origin, f.grant, f.credentials, 'Windows service setup helper');
+'@
+    $fixture | & $Node --input-type=module -e $browserCheck
+    if ($LASTEXITCODE -ne 0) { throw "Installed browser setup failed ($LASTEXITCODE)." }
+    if (Test-Path -LiteralPath $pending) { throw 'Consumed owner grant was not removed.' }
+    [void](Invoke-Api '/api/v1/auth/setup' 409 ($credentials + @{ setup_code = $grant.TrimEnd("`n") }))
+    $ownerId = Assert-OwnerSession $credentials
+    if (-not $ownerId) { throw 'The initialized owner has no stable public ID.' }
+    Record 'Installed browser owner setup, unauthorized and spoofed request rejection, one-time grant, and bearer sign-in verified.'
+
+    Stop-Service -Name Roost
+    Assert-ListenerGone $first
+    Start-Service -Name Roost
+    $second = Assert-RunningService
+    if ($second.HostId -eq $first.HostId -or $second.WorkerId -eq $first.WorkerId -or
+        (Test-Path -LiteralPath $pending) -or (Assert-OwnerSession $credentials) -ne $ownerId) {
+        throw 'SCM restart did not preserve the original owner with a fresh process tree.'
+    }
+    $afterRestart = (Invoke-Api '/api/v1/auth/setup' 200).Content | ConvertFrom-Json
+    if ($afterRestart.needs_setup -ne $false) { throw 'Restart incorrectly reopened owner setup.' }
+    Record 'SCM stop/start and persistent owner sign-in verified.'
+
+    if (-not (Test-Path -LiteralPath $database -PathType Leaf) -or -not (Test-Path -LiteralPath $settings -PathType Leaf)) {
+        throw 'Installed service did not create data and settings in the expected paths.'
+    }
+    $dbLink = Get-Item -LiteralPath $database
+    if (($dbLink.Attributes -band [IO.FileAttributes]::ReparsePoint)) { throw 'Unexpected database reparse point.' }
+    $settingsHash = (Get-FileHash -LiteralPath $settings -Algorithm SHA256).Hash
+    Invoke-Installer @('-Uninstall')
+    $removed = $true
+    if ((Test-Path -LiteralPath $servicePath) -or (Get-Service -Name Roost -ErrorAction SilentlyContinue) -or
+        (Test-Path -LiteralPath $program)) { throw 'Uninstall retained the service registration or program files.' }
+    Assert-ListenerGone $second
+    if ((Get-FileHash -LiteralPath $settings -Algorithm SHA256).Hash -cne $settingsHash) { throw 'Uninstall changed the retained settings.' }
+    $dbCheck = @'
+import { DatabaseSync } from 'node:sqlite';
+const db = new DatabaseSync(process.argv[1], { readOnly: true });
+try {
+  const row = db.prepare('SELECT u.name, p.id FROM roost_public_ids p JOIN "user" u ON p.user_id=u.id WHERE p.id = ?').get(Number(process.argv[2]));
+  if (!row || row.name !== 'service-smoke-owner' || db.prepare('PRAGMA quick_check').get().quick_check !== 'ok') process.exitCode = 1;
+} finally { db.close(); }
+'@
+    & $Node --input-type=module -e $dbCheck $database $ownerId
+    if ($LASTEXITCODE -ne 0) { throw 'Uninstall did not retain a readable, intact database with the original owner.' }
+    Record 'Uninstall removed SCM registration, program files and processes; settings and the intact SQLite owner data were retained.'
+} finally {
+    # Do not attempt cleanup before the actual readbacks, or ever delete the data tree.
+    if ($attempted -and -not $removed) {
+        try { Invoke-Installer @('-Uninstall') }
+        catch { Write-Warning 'Service cleanup did not complete; the disposable hosted runner will be destroyed.' }
+    }
+}

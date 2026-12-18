@@ -9,7 +9,7 @@
       "script": "native/windows/package.ps1",
       "path": "dist/windows",
       "evidencePath": "dist/windows-evidence",
-      "inputs": ["native/windows/", "services/server/web/"],
+      "inputs": ["native/windows/", "services/server/", "package.json", "package-lock.json", "tsconfig.json"],
       "prepare": "native/windows/prepare-release.mjs"
     }
   },
@@ -18,20 +18,6 @@
     "Dockerfile",
     "docker-compose.yml",
     "README.md",
-    "scripts/",
-    "services/server/home.test.ts",
-    "services/server/home.ts",
-    "services/server/http.ts",
-    "services/server/kasa-home.ts",
-    "services/server/kasa.test.ts",
-    "services/server/kasa.ts",
-    "services/server/local-auth.ts",
-    "services/server/main.ts",
-    "services/server/migration.test.ts",
-    "services/server/origins.ts",
-    "services/server/port.ts",
-    "services/server/storage.test.ts",
-    "services/server/storage.ts",
-    "tsconfig.json"
+    "scripts/"
   ]
 }

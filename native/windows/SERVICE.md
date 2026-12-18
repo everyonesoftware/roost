@@ -1,6 +1,8 @@
 # Roost Windows Service
 
-This package runs the same Roost server as the Docker deployment, with the same SQLite database format, web dashboard, and Kasa integration. The Windows Service Control Manager starts it at boot. Nothing depends on a browser, tray process, signed-in user, Docker, or a machine-wide Node.js installation. The old Roost Preview tray app is separate and still uses its own simulation database.
+This package runs the same Roost server as the Docker deployment, with the same SQLite database format, web dashboard, and Kasa integration. The Windows Service Control Manager starts it at boot. Nothing depends on a browser, tray process, signed-in user, Docker, or a machine-wide Node.js installation.
+
+Use the release asset named `Roost-<version>-win-x64-Service.zip` and its `.sha256` sidecar. The `Setup.exe` on older releases installs the discontinued simulation-only preview, not the Windows service. There is no automatic upgrade from the old tray app. Quit it from its tray icon and optionally remove it using Windows **Installed apps**. Your service database is separate from preview data and from Docker until you explicitly import a snapshot.
 
 The service binds to IPv4 loopback only. It does not install a firewall rule, configure a private HTTPS proxy, or publish the dashboard to the internet.
 

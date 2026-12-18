@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { constants } from 'node:fs';
 import { copyFile, mkdir } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
-import { exactDirectory, verifyBuild } from './release-assets.mjs';
+import { exactDirectory, verifyBuild } from './service-release.mjs';
 
 const [input, stage, version, sha, tag] = process.argv.slice(2);
 assert.equal(process.argv.length, 7, 'Expected input directory, stage directory, version, source SHA and tag');

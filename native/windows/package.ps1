@@ -16,10 +16,10 @@ if ((git -C $workspace rev-parse HEAD).Trim() -cne $sha -or
 
 $actions = $env:GITHUB_ACTIONS -ceq 'true'
 $hosted = $actions -and $env:RUNNER_ENVIRONMENT -ceq 'github-hosted' -and $env:RUNNER_OS -ceq 'Windows'
-if ($actions -and -not $hosted) { throw 'Installer release requires a disposable GitHub-hosted Windows runner.' }
+if ($actions -and -not $hosted) { throw 'Service release requires a disposable GitHub-hosted Windows runner.' }
 if ($hosted) {
     if ((Resolve-Path $env:GITHUB_WORKSPACE).Path -ine $workspace) { throw 'Wrong hosted checkout.' }
-    if (git -C $workspace status --porcelain --untracked-files=all -- native/windows services/server/web) {
+    if (git -C $workspace status --porcelain --untracked-files=all) {
         throw 'Hosted packaging inputs must match the committed source.'
     }
 }
@@ -63,13 +63,47 @@ function ResolveGo {
     return Join-Path $work 'go/bin/go.exe'
 }
 
+function ResolveNode {
+    $current = Get-Command node.exe -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
+    if ($current) {
+        $reported = & $current.Source -p 'process.platform + " " + process.arch + " " + process.version'
+        if ($reported -cmatch '\Awin32 x64 v24\.([0-9]+)\.[0-9]+\z' -and [int]$Matches[1] -ge 15 -and
+            (Test-Path -LiteralPath (Join-Path (Split-Path $current.Source) 'LICENSE') -PathType Leaf) -and
+            (Test-Path -LiteralPath (Join-Path (Split-Path $current.Source) 'node_modules/npm/bin/npm-cli.js') -PathType Leaf)) {
+            return $current.Source
+        }
+    }
+    if (-not $hosted) { throw 'Use the Windows x64 Node.js 24.15+ (24.x) distribution with its LICENSE and npm.' }
+    # The pinned shared Windows workflow does not provision Node. Do not trust
+    # an unpinned download or silently use a different major from the image.
+    $release = 'node-v24.24.0-win-x64'
+    $archive = Join-Path $work "$release.zip"
+    $expected = '97cde0e6f2bfc44422cdb37ea507ca06f257b8bd70852ee532d44684e46561fc'
+    Invoke-WebRequest -Uri "https://nodejs.org/dist/v24.24.0/$release.zip" -OutFile $archive -TimeoutSec 180
+    if ((Get-FileHash -LiteralPath $archive -Algorithm SHA256).Hash -ine $expected) { throw 'Node archive SHA-256 mismatch.' }
+    Expand-Archive -LiteralPath $archive -DestinationPath $work
+    return Join-Path $work "$release/node.exe"
+}
+
 try {
     $env:GOTOOLCHAIN = 'local'
     $env:ROOST_GO = ResolveGo
     $env:ROOST_BUILD_VERSION = $version
+    $node = ResolveNode
+    $nodeDir = Split-Path $node
+    $env:PATH = "$nodeDir;$env:PATH"
+    $npm = Join-Path $nodeDir 'node_modules/npm/bin/npm-cli.js'
+    $env:npm_execpath = $npm
+    & $node --version | Tee-Object -FilePath (Join-Path $evidence 'node-version.txt')
     & $env:ROOST_GO version | Tee-Object -FilePath (Join-Path $evidence 'go-version.txt')
-    $exe = Join-Path $work 'native/Roost.exe'
-    node (Join-Path $PSScriptRoot 'build.mjs') $exe
+    Push-Location -LiteralPath $workspace
+    try {
+        if ($hosted) { & $node $npm ci --ignore-scripts }
+        & $node $npm test
+        & $node $npm audit --omit=dev
+    } finally { Pop-Location }
+    $payload = Join-Path $work 'payload'
+    & $node (Join-Path $PSScriptRoot 'build-service.mjs') $payload
     # The hosted user's default TEMP may contain an 8.3 alias; exercise the
     # storage boundary against ordinary paths without weakening its checks.
     $oldTemp, $oldTmp = $env:TEMP, $env:TMP
@@ -77,53 +111,47 @@ try {
     New-Item -ItemType Directory $testTemp | Out-Null
     try {
         $env:TEMP = $env:TMP = $testTemp
-        & $env:ROOST_GO -C $PSScriptRoot test -count=1 ./...
+        # Run packages serially; the SCM fixtures have short child startup
+        # deadlines, and other packages also spawn native processes.
+        & $env:ROOST_GO -C $PSScriptRoot test -p 1 -count=1 ./...
     } finally {
         $env:TEMP, $env:TMP = $oldTemp, $oldTmp
     }
     & $env:ROOST_GO -C $PSScriptRoot vet ./...
 
-    # Use only NuGet.org; ignore package sources from machine/user configuration.
-    $nuget = Join-Path $work 'nuget.config'
-    '<configuration><packageSources><clear/><add key="nuget.org" value="https://api.nuget.org/v3/index.json" /></packageSources></configuration>' | Set-Content -LiteralPath $nuget -Encoding utf8
-    $tools = Join-Path $work 'tools'
-    dotnet tool install vpk --version 1.2.161 --tool-path $tools --configfile $nuget
-    $vpk = Join-Path $tools 'vpk.exe'
-    $raw = Join-Path $work 'raw'
-    & $vpk pack --packId Roost --packTitle Roost --packAuthors EveryoneSoftware --packVersion $version `
-        --packDir (Split-Path $exe) --mainExe Roost.exe --runtime win-x64 --channel win-x64 `
-        --outputDir $raw --delta None --noPortable --skipVeloAppCheck --shortcuts StartMenu --instLocation PerUser |
-        Tee-Object -FilePath (Join-Path $evidence 'velopack-pack.log')
-
-    $setup = "Roost-$version-win-x64-Setup.exe"
     $candidateDir = Join-Path $work 'candidate'
     New-Item -ItemType Directory $candidateDir | Out-Null
-    Copy-Item -LiteralPath (Join-Path $raw 'Roost-win-x64-Setup.exe') -Destination (Join-Path $candidateDir $setup)
-    foreach ($name in @("Roost-$version-win-x64-full.nupkg", 'releases.win-x64.json', 'RELEASES-win-x64')) {
-        Copy-Item -LiteralPath (Join-Path $raw $name) -Destination $candidateDir
-    }
+    $archive = Join-Path $candidateDir "Roost-$version-win-x64-Service.zip"
+    # Zip the complete payload, including hidden dependency files.
+    [IO.Compression.ZipFile]::CreateFromDirectory($payload, $archive)
+    $archiveHash = (Get-FileHash -LiteralPath $archive -Algorithm SHA256).Hash.ToLowerInvariant()
+    $extracted = Join-Path $work 'extracted'
+    [IO.Compression.ZipFile]::ExtractToDirectory($archive, $extracted)
+    $env:ROOST_SERVICE_PACKAGE = $extracted
+    $env:ROOST_TEST_TEMP = $testTemp
+    & $node --test (Join-Path $PSScriptRoot 'service.test.mjs') |
+        Tee-Object -FilePath (Join-Path $evidence 'service-console.log')
+
     $lifecycle = 'local-pack-only'
     if ($hosted) {
         # A separate process gives the entire disposable native lifecycle a hard time limit.
         $pwsh = [Diagnostics.ProcessStartInfo]::new((Join-Path $PSHOME 'pwsh.exe'))
         $pwsh.UseShellExecute = $false
-        foreach ($arg in @('-NoProfile', '-NonInteractive', '-File', (Join-Path $PSScriptRoot 'installer-smoke.ps1'),
-                (Join-Path $candidateDir $setup), $work, $evidence, $version, (Get-FileHash -LiteralPath $exe -Algorithm SHA256).Hash)) {
+        foreach ($arg in @('-NoProfile', '-NonInteractive', '-File', (Join-Path $PSScriptRoot 'service-installer-smoke.ps1'),
+                $archive, $work, $evidence, $version, $archiveHash, $node)) {
             $pwsh.ArgumentList.Add($arg)
         }
         $smoke = [Diagnostics.Process]::Start($pwsh)
         try {
-            if (-not $smoke.WaitForExit(300000)) { $smoke.Kill($true); throw 'Hosted installer lifecycle exceeded five minutes.' }
-            if ($smoke.ExitCode -ne 0) { throw "Hosted installer lifecycle failed ($($smoke.ExitCode))." }
+            if (-not $smoke.WaitForExit(300000)) { $smoke.Kill($true); throw 'Hosted service lifecycle exceeded five minutes.' }
+            if ($smoke.ExitCode -ne 0) { throw "Hosted service lifecycle failed ($($smoke.ExitCode))." }
         } finally { $smoke.Dispose() }
-        $lifecycle = 'github-hosted-windows-install-use-uninstall'
+        $lifecycle = 'github-hosted-windows-service-install-use-uninstall'
     } else {
-        Write-Warning 'Local packaging only: Setup and uninstaller were not run; these artifacts cannot be published.'
+        Write-Warning 'Local packaging only: the SCM service was not installed or removed; these artifacts cannot be published.'
     }
-    node (Join-Path $PSScriptRoot 'release-assets.mjs') $candidateDir $version $sha $exe $lifecycle
-    $env:ROOST_TEST_RELEASE_ARTIFACTS = $candidateDir
-    $env:ROOST_TEST_RELEASE_TMP = $work
-    node --test (Join-Path $PSScriptRoot 'prepare-release.test.mjs')
+    if ((Get-FileHash -LiteralPath $archive -Algorithm SHA256).Hash -ine $archiveHash) { throw 'Candidate ZIP changed after validation.' }
+    & $node (Join-Path $PSScriptRoot 'service-release.mjs') $candidateDir $version $sha $lifecycle
     Copy-Item -LiteralPath $candidateDir -Destination $artifacts -Recurse
 } finally {
     Remove-Item -LiteralPath $work -Recurse -Force

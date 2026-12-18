@@ -32,7 +32,9 @@ try {
   run(process.execPath, [join(root, 'node_modules', 'typescript', 'bin', 'tsc'), '-p', 'tsconfig.json', '--outDir', backend], root);
   for (const entry of await readdir(backend)) if (entry.endsWith('.test.js')) await rm(join(backend, entry));
   for (const file of ['package.json', 'package-lock.json']) await copyFile(join(root, file), join(backend, file), constants.COPYFILE_EXCL);
-  run(process.execPath, [npmCli, 'ci', '--omit=dev', '--ignore-scripts'], backend);
+  // The service imports modules directly and does not use npm command shims.
+  // Keep the installer input a regular tree with no dependency-created links.
+  run(process.execPath, [npmCli, 'ci', '--omit=dev', '--ignore-scripts', '--no-bin-links'], backend);
   await cp(join(root, 'services', 'server', 'web'), join(backend, 'web'), { recursive: true });
   const page = join(backend, 'web', 'accounts.html');
   const script = join(backend, 'web', 'accounts.js');
