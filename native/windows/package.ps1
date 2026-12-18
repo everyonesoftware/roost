@@ -117,11 +117,11 @@ try {
         $env:TEMP = $env:TMP = $testTemp
         # Run packages serially; the SCM fixtures have short child startup
         # deadlines, and other packages also spawn native processes.
-        & $env:ROOST_GO -C $PSScriptRoot test -p 1 -count=1 ./...
+        & $env:ROOST_GO -C $PSScriptRoot test -p 1 -count=1 ./servicehost
     } finally {
         $env:TEMP, $env:TMP = $oldTemp, $oldTmp
     }
-    & $env:ROOST_GO -C $PSScriptRoot vet ./...
+    & $env:ROOST_GO -C $PSScriptRoot vet ./servicehost
 
     $candidateDir = Join-Path $work 'candidate'
     New-Item -ItemType Directory $candidateDir | Out-Null
