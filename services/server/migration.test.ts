@@ -392,7 +392,10 @@ test('Better Auth HTTP lifecycle, authorization, origin, and existing home contr
  const f=fixture(); let server;
  try {
   server=await startServer({dbPath:f.dbPath,port:0}); let api=client(server.url);
-  await api('/healthz',200); await api('/',200); await api('/accounts.js',200);
+  await api('/healthz',200); await api('/accounts.js',200);
+  const html=await fetch(server.url);
+  assert.equal(html.status,200);
+  assert.equal((await html.text()).match(/<meta name="roost-version" content="([^"]*)">/)?.[1],process.env.ROOST_BUILD_VERSION ?? '');
   assert.equal((await api(setup,200)).data.needs_setup,true);
   await api(devices,401); await api('/api/v1/integrations',401); await api('/api/auth/sign-up/email',404,'POST',{email:'x@localhost.invalid',name:'x',password});
   await api(setup,403,'POST',{username:'owner',password},undefined,{Origin:'http://127.0.0.1:12345'});

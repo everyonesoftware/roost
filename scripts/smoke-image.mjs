@@ -3,8 +3,8 @@ import { execFileSync } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
 import { setTimeout as wait } from 'node:timers/promises';
 
-const image = process.argv[2];
-if (!image) throw new Error('Usage: node scripts/smoke-image.mjs IMAGE');
+const [image, version] = process.argv.slice(2);
+if (!image) throw new Error('Usage: node scripts/smoke-image.mjs IMAGE [VERSION]');
 const name = `roost-smoke-${randomBytes(6).toString('hex')}`;
 const volume = `${name}-data`;
 const password = randomBytes(24).toString('hex');
@@ -14,7 +14,7 @@ const probe = `const [route,method,body,token,origin]=process.argv.slice(1);
 const req=require('node:http').request('http://127.0.0.1:8080'+route,{method,signal:AbortSignal.timeout(3000),
 headers:{...(origin&&{Host:new URL(origin).host,Origin:origin}),...(body&&{'Content-Type':'application/json'}),...(token&&{Authorization:'Bearer '+token})}},async r=>{
 let text='';r.setEncoding('utf8');for await(const chunk of r)text+=chunk;
-console.log(JSON.stringify({status:r.statusCode,body:JSON.parse(text),token:r.headers['x-roost-session']}));});
+console.log(JSON.stringify({status:r.statusCode,body:route==='/'?text:JSON.parse(text),token:r.headers['x-roost-session']}));});
 req.on('error',()=>process.exitCode=1);req.end(body||undefined);`;
 const request = (route, method = 'GET', body, token = '') => {
   // Send disposable credentials over stdin of the probe, not its command line.
@@ -38,6 +38,10 @@ function expect(route, status, method, body, token) {
 try {
   docker('volume', 'create', volume);
   await launch();
+  if (version) {
+    const { body } = expect('/', 200);
+    assert.equal(body.match(/<meta name="roost-version" content="([^"]*)">/)?.[1], version);
+  }
   if (process.env.ROOST_SMOKE_NETWORK === 'host') {
     assert.equal((await fetch('http://127.0.0.1:8080/healthz')).status, 200);
   }

@@ -1,6 +1,7 @@
 'use strict';
 const el = id => document.getElementById(id);
 const view = el('view');
+const buildVersion = document.querySelector('meta[name="roost-version"]')?.content || 'Development build';
 const wizard = el('wizard');
 const authForm = el('auth-form');
 const memberForm = el('member-form');
@@ -368,7 +369,10 @@ function render(focus = false) {
   else if (page === 'devices') view.innerHTML = header('Household', 'Devices', 'All connected devices in your home, grouped by room.', devices?.length ? addButton() : '') + `<div class="narrow">${roomContent}</div>`;
   else if (page === 'scenes') view.innerHTML = header('Household', 'Scenes', 'View the household’s saved scenes.') + `<section class="panel settingsbody narrow"><h2>Saved scenes</h2>${savedScenes()}</section>`;
   else view.innerHTML = header(owner() ? 'Owner workspace' : 'Household', 'Settings', 'Manage connections and household access.') +
-    `<div class="narrow"><div class="settings-tabs" role="group" aria-label="Settings sections">${['integrations', 'household'].map(name => `<button type="button" class="ghost" data-tab="${name}" aria-pressed="${tab === name}">${name === 'integrations' ? 'Integrations' : 'Household'}</button>`).join('')}</div>${household ? '' : `<section class="panel"><div class="sidehead"><h2>Integrations</h2>${addButton()}</div><div class="settingsbody">${connections()}<p class="muted">Compatible legacy Kasa plugs and switches only.</p></div></section>`}</div>`;
+    `<div class="narrow">
+      <section class="panel version-panel" aria-labelledby="current-version"><h2 id="current-version">Current version</h2><span class="muted">${escape(buildVersion)}</span></section>
+      <div class="settings-tabs" role="group" aria-label="Settings sections">${['integrations', 'household'].map(name => `<button type="button" class="ghost" data-tab="${name}" aria-pressed="${tab === name}">${name === 'integrations' ? 'Integrations' : 'Household'}</button>`).join('')}</div>${household ? '' : `<section class="panel"><div class="sidehead"><h2>Integrations</h2>${addButton()}</div><div class="settingsbody">${connections()}<p class="muted">Compatible legacy Kasa plugs and switches only.</p></div></section>`}
+    </div>`;
   document.title = `${view.querySelector('h1').textContent} · Roost`;
   if (household) loadAccounts();
   if (focus) {

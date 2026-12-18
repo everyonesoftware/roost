@@ -31,8 +31,8 @@ jobs:
           node --test scripts/release-version.test.mjs
           version="$(node scripts/release-version.mjs "$GITHUB_SHA")"
           ref="$IMAGE:$version"
-          docker build --label "org.opencontainers.image.revision=$GITHUB_SHA" --label "org.opencontainers.image.version=$version" -t "$ref" .
-          node scripts/smoke-image.mjs "$ref"
+          docker build --build-arg "ROOST_BUILD_VERSION=$version" --label "org.opencontainers.image.revision=$GITHUB_SHA" --label "org.opencontainers.image.version=$version" -t "$ref" .
+          node scripts/smoke-image.mjs "$ref" "$version"
           echo "version=$version" >> "$GITHUB_OUTPUT"
       - name: Publish and verify GHCR readback
         id: publish

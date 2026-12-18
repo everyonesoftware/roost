@@ -16,6 +16,7 @@ const executable = process.env.ROOST_TEST_BROWSER || [
 ].find(existsSync);
 const csp = "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; form-action 'none'; frame-ancestors 'none'; base-uri 'none'";
 const paths = new Map([['/', 'html'], ['/accounts.css', 'css'], ['/accounts.js', 'js']]);
+const expectedVersion = process.env.ROOST_BUILD_VERSION || 'Development build';
 const device = {id: 'test-plug', provider: 'kasa', name: '<Desk & lamp>', kind: 'plug', model: 'Test model', simulated: false, on: false, last_seen_at: '2026-12-16T16:00:00.000Z'};
 
 test('owner discovers, reviews and imports a Kasa device, then switches it by keyboard', {timeout:30_000}, async () => {
@@ -39,7 +40,7 @@ test('owner discovers, reviews and imports a Kasa device, then switches it by ke
       if (paths.has(req.url)) {
         const ext = paths.get(req.url);
         res.writeHead(200, {'Content-Type': `text/${ext === 'js' ? 'javascript' : ext}`, 'Content-Security-Policy': csp});
-        res.end(await readFile(new URL(`../services/server/web/accounts.${ext}`, import.meta.url)));
+        res.end(await readFile(new URL(`../dist/web/accounts.${ext}`, import.meta.url)));
         return;
       }
       const path = req.url.replace('/api/v1/', '');
@@ -132,6 +133,11 @@ test('owner discovers, reviews and imports a Kasa device, then switches it by ke
     await signIn(true);
     await waitFor('[data-open]', 'Signed-in owners should see Add devices');
     await text('Add your first device');
+    assert.equal(await evaluate('document.body.innerText.includes("Current version")'), false);
+    await click('[data-page=settings]');
+    await text('Current version');
+    await text(expectedVersion);
+    await click('[data-page=home]');
     assert.equal(await evaluate(`getComputedStyle(document.querySelector('.shell')).gridTemplateColumns.split(' ')[0]`), '214px');
     await evaluate(`document.querySelector('[data-open]').focus()`);
     await key('Enter', 13);
@@ -195,6 +201,8 @@ test('owner discovers, reviews and imports a Kasa device, then switches it by ke
     ]);
     await click('[data-page=settings]');
     await text('1 connected device');
+    await text(expectedVersion);
+    assert.equal(await evaluate('document.documentElement.scrollWidth <= innerWidth'), true);
     await click('[data-tab=household]');
     await click('#member-details summary');
     await evaluate(`document.querySelector('#member-user').value='new-member'; document.querySelector('#member-form [name=password]').value='sample-passphrase'; document.querySelector('#member-form').requestSubmit()`);
@@ -206,6 +214,7 @@ test('owner discovers, reviews and imports a Kasa device, then switches it by ke
     await click('[data-page=settings]');
     await click('[data-tab=household]');
     await text('Only the owner can add household members.');
+    await text(expectedVersion);
     assert.equal(await evaluate(visible('#member-details summary')), 0);
     assert.equal(await evaluate('localStorage.length + sessionStorage.length'), 0);
   } finally {

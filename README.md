@@ -38,6 +38,8 @@ docker compose up -d
 
 Each successful publishing run on `main` tags the image `0.1.N`, where `N` is the number of Git commits reachable from the build commit, including merged history. The `latest` tag points to the same image. Previously published tags remain available.
 
+**Settings → Current version** shows the version of the build that served the open tab. Unversioned local builds show **Development build**.
+
 For local-only setup, open `http://127.0.0.1:8080` on the Docker host with `ROOST_URL` unset. Set `ROOST_PORT` (for example `ROOST_PORT=8181`) in your Compose `.env` when using the supplied Compose file, or under the `roost` service's `environment` in a custom file. The built-in container health check uses the same setting. The port must be a whole number from 1 to 65535 and defaults to 8080 when unset. An explicit `--port` overrides it at startup; use `ROOST_PORT` instead of a command override in Docker so the built-in health check stays in sync. The Compose example uses native Linux host networking. Do not publish the backend port. Other processes on the host can reach the local first-run setup, so use this mode only on a trusted host. Docker Desktop host networking is not covered by this example.
 
 The `roost-data` named volume holds the private SQLite database, including accounts and sessions. Keep the volume when updating (`docker compose pull && docker compose up -d`); do not use `down -v` unless you intend to delete the data. Set `ROOST_TAG` to a published version tag to pin an update. For a local build, use `docker build -t ghcr.io/everyonesoftware/roost:local .` followed by `ROOST_TAG=local docker compose up -d --pull never`.
@@ -125,4 +127,4 @@ npm test
 npm audit --omit=dev
 ```
 
-Browser workflow tests: `node --test scripts/test-web-ui.mjs`. Set `ROOST_TEST_BROWSER` to the path of Brave or another Chromium browser if the test cannot locate one.
+Browser workflow tests: `npm run build` followed by `node --test scripts/test-web-ui.mjs`. Set `ROOST_TEST_BROWSER` to the path of Brave or another Chromium browser if the test cannot locate one.
