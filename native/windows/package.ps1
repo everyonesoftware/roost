@@ -96,19 +96,23 @@ try {
     $env:npm_execpath = $npm
     & $node --version | Tee-Object -FilePath (Join-Path $evidence 'node-version.txt')
     & $env:ROOST_GO version | Tee-Object -FilePath (Join-Path $evidence 'go-version.txt')
+    # Windows storage tests reject 8.3 path aliases. Use an owned normal-name
+    # temp directory for both backend and Go test processes on the runner.
+    $oldTemp, $oldTmp, $oldRoostTemp = $env:TEMP, $env:TMP, $env:ROOST_TEST_TMP
+    $testTemp = Join-Path $work 't'
+    New-Item -ItemType Directory $testTemp | Out-Null
     Push-Location -LiteralPath $workspace
     try {
+        $env:TEMP = $env:TMP = $env:ROOST_TEST_TMP = $testTemp
         if ($hosted) { & $node $npm ci --ignore-scripts }
         & $node $npm test
         & $node $npm audit --omit=dev
-    } finally { Pop-Location }
+    } finally {
+        $env:TEMP, $env:TMP, $env:ROOST_TEST_TMP = $oldTemp, $oldTmp, $oldRoostTemp
+        Pop-Location
+    }
     $payload = Join-Path $work 'payload'
     & $node (Join-Path $PSScriptRoot 'build-service.mjs') $payload
-    # The hosted user's default TEMP may contain an 8.3 alias; exercise the
-    # storage boundary against ordinary paths without weakening its checks.
-    $oldTemp, $oldTmp = $env:TEMP, $env:TMP
-    $testTemp = Join-Path $work 't'
-    New-Item -ItemType Directory $testTemp | Out-Null
     try {
         $env:TEMP = $env:TMP = $testTemp
         # Run packages serially; the SCM fixtures have short child startup
