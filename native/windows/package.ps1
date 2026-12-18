@@ -70,7 +70,17 @@ try {
     & $env:ROOST_GO version | Tee-Object -FilePath (Join-Path $evidence 'go-version.txt')
     $exe = Join-Path $work 'native/Roost.exe'
     node (Join-Path $PSScriptRoot 'build.mjs') $exe
-    & $env:ROOST_GO -C $PSScriptRoot test -count=1 ./...
+    # The hosted user's default TEMP may contain an 8.3 alias; exercise the
+    # storage boundary against ordinary paths without weakening its checks.
+    $oldTemp, $oldTmp = $env:TEMP, $env:TMP
+    $testTemp = Join-Path $work 't'
+    New-Item -ItemType Directory $testTemp | Out-Null
+    try {
+        $env:TEMP = $env:TMP = $testTemp
+        & $env:ROOST_GO -C $PSScriptRoot test -count=1 ./...
+    } finally {
+        $env:TEMP, $env:TMP = $oldTemp, $oldTmp
+    }
     & $env:ROOST_GO -C $PSScriptRoot vet ./...
 
     # Use only NuGet.org; ignore package sources from machine/user configuration.
