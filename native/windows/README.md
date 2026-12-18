@@ -1,5 +1,7 @@
 # Roost for Windows
 
+For a Docker replacement that starts before sign-in and supports physical Kasa devices, see the [Windows service package](SERVICE.md). The per-user Roost Preview described below is not that service.
+
 `Roost.exe` is a Windows x64 background app with a native notification-area icon. It bundles the Go HTTP server, SQLite and the existing Roost web interface; Node.js is needed only for the build script and smoke test, not to run the executable.
 
 1. Download the Windows x64 Velopack installer from the [latest release](https://github.com/everyonesoftware/roost/releases/latest). After installation, open **Roost** from the Start menu. If the icon is hidden, check the notification-area overflow (`^`). You can also run a locally built `Roost.exe` without an installer.

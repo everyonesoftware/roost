@@ -79,7 +79,7 @@ async function send(out:ServerResponse, method:string|undefined, response:Respon
   out.end(method==='HEAD'?undefined:body);
 }
 
-export async function startServer({dbPath,port,origins=[],kasaAdapter=createKasaAdapter()}: {dbPath:string;port:number;origins?:readonly URL[];kasaAdapter?:KasaAdapter}) {
+export async function startServer({dbPath,port,origins=[],kasaAdapter=createKasaAdapter(),onOwnerSetup,rotateSetupCode=false}: {dbPath:string;port:number;origins?:readonly URL[];kasaAdapter?:KasaAdapter;onOwnerSetup?:()=>void;rotateSetupCode?:boolean}) {
   const allowed=new Map(origins.map(origin=>[origin.host,origin]));
   const files=assets();
   // Better Auth can hold an asynchronous transaction on its connection. Never
@@ -121,7 +121,7 @@ export async function startServer({dbPath,port,origins=[],kasaAdapter=createKasa
     db.exec(`PRAGMA busy_timeout=3000; PRAGMA secure_delete=ON; CREATE TABLE IF NOT EXISTS records(kind TEXT NOT NULL,id TEXT NOT NULL,body BLOB NOT NULL,PRIMARY KEY(kind,id)) WITHOUT ROWID;`);
     authDb=new DatabaseSync(path);
     authDb.exec('PRAGMA busy_timeout=3000; PRAGMA secure_delete=ON');
-    const auth=await createLocalAuth(authDb,url,db,origins.map(origin=>origin.origin));
+    const auth=await createLocalAuth(authDb,url,db,origins.map(origin=>origin.origin),rotateSetupCode);
     const localKasa=kasa=kasaHome(db,kasaAdapter);
     handle=async(req,peer)=>{
       const path=new URL(req.url).pathname, read=req.method==='GET'||req.method==='HEAD';
@@ -129,7 +129,10 @@ export async function startServer({dbPath,port,origins=[],kasaAdapter=createKasa
       const asset=files.get(path);
       if(asset&&read)return new Response(asset.body,{headers:{'Content-Type':`${asset.kind}; charset=utf-8`,'Content-Security-Policy':csp,'Referrer-Policy':'no-referrer'}});
       const authResponse=await auth.route(req,path,peer);
-      if(authResponse)return authResponse;
+      if(authResponse){
+        if(path==='/api/v1/auth/setup'&&req.method==='POST'&&authResponse.status===201)onOwnerSetup?.();
+        return authResponse;
+      }
       if(!path.startsWith('/api/v1/'))return json({error:'Not found'},404);
       const session=await auth.session(req);
       const kasaResponse=await localKasa.route(req,path,session,()=>auth.session(req));

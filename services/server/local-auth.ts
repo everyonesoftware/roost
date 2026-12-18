@@ -96,7 +96,7 @@ async function credentials(req:Request, create: boolean, remoteSetup?:{code?:str
   return { username, password };
 }
 
-export async function createLocalAuth(db: DatabaseSync, baseURL: string, reads: DatabaseSync, origins: readonly string[]) {
+export async function createLocalAuth(db: DatabaseSync, baseURL: string, reads: DatabaseSync, origins: readonly string[], rotateSetupCode = false) {
   const remote = origins.length > 0;
   const auth = betterAuth({
     database: db, secret: authSecret(db), baseURL, appName: 'Roost', telemetry: {enabled:false},
@@ -133,7 +133,7 @@ export async function createLocalAuth(db: DatabaseSync, baseURL: string, reads: 
     DELETE FROM roost_config WHERE key='owner_setup_code';
   END;`);
   if (remote && !ownerExists()) {
-    db.prepare(`INSERT OR IGNORE INTO roost_config (key,value) SELECT 'owner_setup_code', ?
+    db.prepare(`INSERT OR ${rotateSetupCode ? 'REPLACE' : 'IGNORE'} INTO roost_config (key,value) SELECT 'owner_setup_code', ?
       WHERE NOT EXISTS (SELECT 1 FROM "user" WHERE role='admin')`).run(randomBytes(32).toString('hex'));
     if (!pendingSetupCode(reads) && !ownerExists()) throw new Error('Invalid owner setup code in database');
   }

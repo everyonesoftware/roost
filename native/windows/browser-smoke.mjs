@@ -5,7 +5,7 @@ import { readFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 
-export async function createOwnerInBrowser(browser, profile, origin, grant, credentials) {
+export async function createOwnerInBrowser(browser, profile, origin, grant, credentials, setupHint = 'Windows tray icon') {
   const child = spawn(browser, ['--headless', '--disable-gpu', '--disable-background-networking', '--no-first-run', '--remote-debugging-port=0', `--user-data-dir=${profile}`, 'about:blank'], { stdio: 'ignore' });
   const closed = new Promise(resolve => child.once('close', resolve));
   let spawnError, socket;
@@ -52,7 +52,7 @@ export async function createOwnerInBrowser(browser, profile, origin, grant, cred
       assert.ok(!response.errorText, 'could not open preview page');
     };
     await navigate(origin);
-    await wait('direct browser entry did not block owner setup', () => evaluate(`document.querySelector('#auth-form')?.hidden && document.querySelector('#access-copy')?.textContent.includes('Windows tray icon')`));
+    await wait('direct browser entry did not block owner setup', () => evaluate(`document.querySelector('#auth-form')?.hidden && document.querySelector('#access-copy')?.textContent.includes(${JSON.stringify(setupHint)})`));
     // Use a fresh document to test the exact URL the Windows shell will open.
     await navigate('about:blank');
     await wait('document did not unload', () => evaluate(`location.href === 'about:blank'`));

@@ -48,3 +48,40 @@ if (location.hash.startsWith('#roost-setup=')) {
     previewSetupGrant = '';`);
   return source;
 }
+
+// Service mode uses the production auth UI, including remembered HTTPS sign-in.
+// Only first-owner bootstrapping changes: the elevated launcher supplies a grant.
+export function serviceAccountScript(source) {
+  source = source.replaceAll('\r\n', '\n');
+  source = replaceOnce(source, 'const setupCode = authForm.elements.setup_code;', `let ownerSetupGrant = '';
+if (location.hash.startsWith('#roost-setup=')) {
+  if (location.protocol === 'http:' && location.hostname === '127.0.0.1') {
+    ownerSetupGrant = /^#roost-setup=([0-9a-f]{64})$/.exec(location.hash)?.[1] || '';
+  }
+  history.replaceState(null, '', location.pathname + location.search);
+}`);
+  source = replaceOnce(source, `    el('setup-code').hidden = setupCode.disabled = !remoteSetup;
+    setupCode.required = remoteSetup;
+    if (!remoteSetup) setupCode.value = '';`, `    if (!setup) ownerSetupGrant = '';
+    authForm.hidden = remoteSetup && !ownerSetupGrant;
+    if (authForm.hidden) text('access-copy', 'Open Roost from the Windows service setup helper to create the owner account.');`);
+  source = replaceOnce(source, `    if (setup && !setupCode.disabled) {
+      credentials.setup_code = setupCode.value.trim();
+      setupCode.value = '';
+    }
+    await api(setup ? 'auth/setup' : 'auth/sign-in', 'POST', credentials);`, `    if (setup) {
+      if (!ownerSetupGrant) return;
+      credentials.setup_code = ownerSetupGrant;
+    }
+    try { await api(setup ? 'auth/setup' : 'auth/sign-in', 'POST', credentials); }
+    catch (error) {
+      if (setup && (error.status === 403 || error.status === 409)) {
+        ownerSetupGrant = '';
+        await refresh(true);
+        return;
+      }
+      throw error;
+    }
+    ownerSetupGrant = '';`);
+  return source;
+}
