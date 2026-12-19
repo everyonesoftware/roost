@@ -82,9 +82,19 @@ function Open-RoostSnapshot([string] $Path) {
 }
 
 function Invoke-RoostSc([string[]] $Arguments) {
-    $output = & ([IO.Path]::Combine([Environment]::SystemDirectory, 'sc.exe')) @Arguments
-    if ($LASTEXITCODE -ne 0) { throw "SCM operation '$($Arguments[0])' failed ($LASTEXITCODE): $output" }
-    return $output
+    # These internal arguments are fixed tokens. Wait for sc.exe explicitly:
+    # Windows PowerShell can return early when launched without a console.
+    foreach ($argument in $Arguments) {
+        if ($argument -cnotmatch '\A[a-zA-Z]+=?\z') { throw 'Unexpected SCM argument.' }
+    }
+    $info = [Diagnostics.ProcessStartInfo]::new([IO.Path]::Combine([Environment]::SystemDirectory, 'sc.exe'), ($Arguments -join ' '))
+    $info.UseShellExecute = $false
+    $info.CreateNoWindow = $true
+    $child = [Diagnostics.Process]::Start($info)
+    try {
+        if (-not $child.WaitForExit(15000)) { $child.Kill(); throw "SCM operation '$($Arguments[0])' timed out." }
+        if ($child.ExitCode -ne 0) { throw "SCM operation '$($Arguments[0])' failed ($($child.ExitCode))." }
+    } finally { $child.Dispose() }
 }
 
 function Get-RoostServiceSid {
