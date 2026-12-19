@@ -540,10 +540,12 @@ function Resolve-RoostDesktopOwner([bool] $UseExplorer) {
         $desktop = Get-RoostExplorerDesktop
         if (-not $desktop) { throw 'Could not identify one unprivileged Explorer desktop in this Windows session.' }
         Assert-RoostDesktopSid $desktop.Sid
+        Assert-RoostLimitedTasks $desktop.Sid
         return $desktop
     }
     # The advanced script is quiet by default. The native setup can only take
-    # this path if its already-elevated operator explicitly selects it.
+    # this path if its already-elevated operator explicitly selects it. It
+    # registers tasks but never runs the tray on this headless install path.
     $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
     try { $sid = $identity.User.Value } finally { $identity.Dispose() }
     Assert-RoostDesktopSid $sid
@@ -747,7 +749,6 @@ function Install-Roost($Layout, [string] $Package, [int] $Port, [bool] $PortSpec
     }
     $validatedOrigins = @(Resolve-RoostOrigins $Port $Origins)
     Assert-RoostDesktopSid $Layout.DesktopOwnerSid
-    Assert-RoostLimitedTasks $Layout.DesktopOwnerSid
     $taskFolder = Get-RoostTaskFolder
     $taskModes = @($true, $false) # Register on-demand first; the logon task is last.
     foreach ($open in $taskModes) {

@@ -145,10 +145,15 @@ test('installer uses the Explorer SID, never falls back when it is missing, and 
     $caller = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value;
     $script:observed = @{ Sid = 'S-1-5-21-11-22-33-1001'; Session = 4 };
     function Get-RoostExplorerDesktop { $script:observed }
+    $script:limitedChecks = 0;
+    function Assert-RoostLimitedTasks($sid) {
+      if ($sid -cne $script:observed.Sid) { throw 'checked the wrong desktop account' }
+      $script:limitedChecks++;
+    }
     $desktop = Resolve-RoostDesktopOwner $true;
     if ($desktop.Session -ne 4 -or $desktop.Sid -ceq $caller) { throw 'did not select Explorer owner' }
+    if ($script:limitedChecks -ne 1) { throw 'interactive setup did not preflight limited desktop launch' }
     $layout = Get-RoostLayout $desktop.Sid;
-    function Assert-RoostLimitedTasks {}
     function Get-RoostTaskFolder {}
     function Assert-RoostTrayTask {}
     function Get-RoostTrayTask($folder, $open) {
@@ -169,6 +174,7 @@ test('installer uses the Explorer SID, never falls back when it is missing, and 
     catch { if ($_.Exception.Message -notmatch 'Could not identify one unprivileged Explorer desktop') { throw } }
     $explicit = Resolve-RoostDesktopOwner $false;
     if ($explicit.Sid -cne $caller -or $explicit.Session -ne 0) { throw 'unsafe quiet fallback' }
+    if ($script:limitedChecks -ne 2) { throw 'explicit headless setup must not require an interactive launch' }
     exit 0`);
   assert.equal(result.status, 0, result.stdout + result.stderr);
 });
