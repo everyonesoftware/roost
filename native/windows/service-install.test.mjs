@@ -37,6 +37,25 @@ test('service installer parses in Windows PowerShell and refuses unelevated muta
   }
 });
 
+test('interactive upgrade confirmation names both installed and candidate versions', { skip: !windows }, () => {
+  const result = run(`$ErrorActionPreference = 'Stop';
+    $installer = [Management.Automation.Language.Parser]::ParseFile(${quote(script('service-install'))}, [ref]$null, [ref]$null);
+    $upgrade = $installer.Find({ param($node)
+      $node -is [Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq 'Update-Roost'
+    }, $true);
+    $prompt = @($upgrade.Body.FindAll({ param($node)
+      $node -is [Management.Automation.Language.InvokeMemberExpressionAst] -and
+      $node.Expression.Extent.Text -eq '[Windows.Forms.MessageBox]' -and $node.Member.Value -eq 'Show'
+    }, $true));
+    if ($prompt.Count -ne 1) { throw 'Expected one upgrade confirmation dialog' }
+    $installed = [version]'0.1.41';
+    $candidate = [version]'0.1.42';
+    # Render the actual dialog argument without opening Setup or touching SCM.
+    & ([scriptblock]::Create($prompt[0].Arguments[0].Extent.Text));`);
+  assert.equal(result.status, 0, result.stdout + result.stderr);
+  assert.equal(result.stdout.trim(), 'Update Roost from 0.1.41 to 0.1.42? The service will restart briefly. Your household data and settings will be kept.');
+});
+
 test('snapshot validation rejects sidecars and non-SQLite contents without modifying the source', { skip: !windows }, () => {
   const setup = `. ${quote(script('service-install'))};
     $dir = [IO.Path]::Combine($env:ROOST_TEST_SCRATCH, 'roost-test-' + [Guid]::NewGuid());

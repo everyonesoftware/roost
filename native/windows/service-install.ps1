@@ -1051,7 +1051,7 @@ function Update-Roost($Layout, $Registration, [string] $Package, [string] $Sourc
     if ((Get-RoostStartingStatus).State -ne 4) { throw 'Start the existing Roost service before updating.' }
     if ($Interactive) {
         Add-Type -AssemblyName 'System.Windows.Forms, Version=4.0.0.0, Culture=neutral, PublicKeyToken=b77a5c561934e089'
-        if ([Windows.Forms.MessageBox]::Show("Update Roost from $installed to $candidate? The service will restart briefly. Your household data and settings will be kept.", 'Update Roost', 'YesNo', 'Question', 'Button2') -ne 'Yes') { return }
+        if ([Windows.Forms.MessageBox]::Show("Update Roost from $installed to ${candidate}? The service will restart briefly. Your household data and settings will be kept.", 'Update Roost', 'YesNo', 'Question', 'Button2') -ne 'Yes') { return }
     }
     # The predecessor's cached launcher checks the active command under our
     # shared lock. Publish and flush the compatible launcher before leaving
