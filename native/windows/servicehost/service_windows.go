@@ -150,7 +150,7 @@ func (h serviceHost) run(requests <-chan svc.ChangeRequest, stop <-chan struct{}
 			}
 			if protectDesktop {
 				var err error
-				broker, err = handoff.Start(h.options.dataDir, h.options.desktopOwnerSID, proc.job, done)
+				broker, err = handoff.Start(h.options.dataDir, h.options.desktopOwnerSID, proc.pid, done)
 				if err != nil {
 					beginStop(launchFailure(windows.ERROR_GEN_FAILURE, "could not start the local browser handoff", err))
 					continue

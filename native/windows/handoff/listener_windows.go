@@ -8,26 +8,6 @@ import (
 	"golang.org/x/sys/windows"
 )
 
-// The host puts its authenticated Node child in a fresh private job at
-// CreateProcess time. Require that child to be the job's only process.
-func workerPID(job windows.Handle) (uint32, error) {
-	var list struct {
-		assigned, listed uint32
-		pid              uintptr
-	}
-	var pin runtime.Pinner
-	pin.Pin(&list)
-	defer pin.Unpin()
-	if err := windows.QueryInformationJobObject(job, windows.JobObjectBasicProcessIdList,
-		uintptr(unsafe.Pointer(&list)), uint32(unsafe.Sizeof(list)), nil); err != nil {
-		return 0, err
-	}
-	if list.assigned != 1 || list.listed != 1 || list.pid == 0 || list.pid != uintptr(uint32(list.pid)) {
-		return 0, errUnavailable
-	}
-	return uint32(list.pid), nil
-}
-
 var getExtendedTCPTable = windows.NewLazySystemDLL("iphlpapi.dll").NewProc("GetExtendedTcpTable")
 
 const (

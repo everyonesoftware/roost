@@ -23,6 +23,7 @@ const procThreadAttributeJobList = 0x0002000d
 type child struct {
 	stdin *os.File
 	job   windows.Handle
+	pid   uint32 // Assigned by CreateProcess to the exact bundled Node worker.
 	ready chan bool
 	done  chan struct{}
 	clean bool // Written before done closes.
@@ -129,18 +130,19 @@ func launchChild(root, dataDir string) (*child, *failure) {
 	}
 	_ = windows.CloseHandle(process.Thread)
 	c := &child{
-		stdin: os.NewFile(uintptr(hostIn), "backend stdin"), job: job,
+		stdin: os.NewFile(uintptr(hostIn), "backend stdin"), job: job, pid: process.ProcessId,
 		ready: make(chan bool, 1), done: make(chan struct{}),
 	}
 	stdout := os.NewFile(uintptr(hostOut), "backend stdout")
 	hostIn, hostOut, keepJob = 0, 0, true
 	go c.readOutput(stdout)
 	go func() {
+		defer windows.CloseHandle(process.Process)
 		state, err := windows.WaitForSingleObject(process.Process, windows.INFINITE)
 		var code uint32
 		c.clean = err == nil && state == windows.WAIT_OBJECT_0 &&
 			windows.GetExitCodeProcess(process.Process, &code) == nil && code == 0
-		_ = windows.CloseHandle(process.Process)
+		// Publish the exit before letting Windows reuse this process ID.
 		close(c.done)
 	}()
 	return c, nil

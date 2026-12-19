@@ -1,11 +1,14 @@
 package handoff
 
 import (
+	"context"
+	"fmt"
 	"io"
 	"net"
 	"os"
 	"os/exec"
 	"testing"
+	"time"
 
 	"golang.org/x/sys/windows"
 )
@@ -32,27 +35,48 @@ func TestRunningLoopbackListenerIdentity(t *testing.T) {
 	}
 }
 
-func TestWorkerPIDFromPrivateJob(t *testing.T) {
+func TestBrowserHandoffUsesExactWorkerWithTwoProcessesInJob(t *testing.T) {
 	job, err := windows.CreateJobObject(nil, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer windows.CloseHandle(job)
-	if _, err := workerPID(job); err == nil {
-		t.Fatal("an empty job identified a worker")
+	t.Cleanup(func() { _ = windows.CloseHandle(job) })
+	workerPID, port := launchJobFixture(t, job, "worker")
+	helperPID, _ := launchJobFixture(t, job, "helper")
+	name, dir, sid := fixture(t)
+	if broker, err := startForWorker(name, dir, sid, sid, helperPID, nil); err == nil {
+		broker.Close()
+		t.Fatal("a different process in the same job redirected the handoff")
 	}
-	child := exec.Command(os.Args[0], "-test.run=^TestJobWorkerHelper$")
-	child.Env = append(os.Environ(), "ROOST_HANDOFF_JOB_TEST=1")
-	stdin, err := child.StdinPipe()
+	broker, err := startForWorker(name, dir, sid, sid, workerPID, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer stdin.Close()
-	if err := child.Start(); err != nil {
+	defer broker.Close()
+	if url, err := browserURL(name, currentPID); err != nil || url != fmt.Sprintf("http://127.0.0.1:%d/", port) {
+		t.Fatalf("worker handoff returned the wrong result: %v", err)
+	}
+}
+
+func launchJobFixture(t *testing.T, job windows.Handle, role string) (uint32, uint16) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), 12*time.Second)
+	t.Cleanup(cancel)
+	cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestJobWorkerHelper$")
+	cmd.Env = append(os.Environ(), "ROOST_HANDOFF_JOB_TEST="+role)
+	input, err := cmd.StdinPipe()
+	if err != nil {
 		t.Fatal(err)
 	}
-	defer func() { _ = child.Process.Kill(); _ = child.Wait() }()
-	pid := uint32(child.Process.Pid)
+	output, err := cmd.StdoutPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = input.Close(); _ = cmd.Process.Kill(); _ = cmd.Wait() })
+	pid := uint32(cmd.Process.Pid)
 	h, err := windows.OpenProcess(windows.PROCESS_SET_QUOTA|windows.PROCESS_TERMINATE, false, pid)
 	if err != nil {
 		t.Fatal(err)
@@ -61,13 +85,21 @@ func TestWorkerPIDFromPrivateJob(t *testing.T) {
 	if err := windows.AssignProcessToJobObject(job, h); err != nil {
 		t.Fatal(err)
 	}
-	if got, err := workerPID(job); err != nil || got != pid {
-		t.Fatalf("worker PID = %d, want %d (%v)", got, pid, err)
+	var port uint16
+	if _, err := fmt.Fscan(output, &port); err != nil {
+		t.Fatalf("fixture process did not signal readiness: %v", err)
 	}
+	return pid, port
 }
 
 func TestJobWorkerHelper(t *testing.T) {
-	if os.Getenv("ROOST_HANDOFF_JOB_TEST") != "1" {
+	switch os.Getenv("ROOST_HANDOFF_JOB_TEST") {
+	case "worker":
+		_, port := listenerFixture(t)
+		fmt.Println(port)
+	case "helper":
+		fmt.Println(0)
+	default:
 		t.Skip("worker subprocess only")
 	}
 	_, _ = io.Copy(io.Discard, os.Stdin)

@@ -38,8 +38,9 @@ type Broker struct {
 }
 
 // Start starts the production broker. Only call it after the worker is ready
-// and has verified the private data directory. ownerSID comes from SCM ImagePath.
-func Start(dataDir, ownerSID string, job windows.Handle, childDone <-chan struct{}) (*Broker, error) {
+// and has verified the private data directory. ownerSID comes from SCM ImagePath;
+// workerPID comes from the successful CreateProcess of the bundled backend.
+func Start(dataDir, ownerSID string, workerPID uint32, childDone <-chan struct{}) (*Broker, error) {
 	owner, err := windows.StringToSid(ownerSID)
 	if err != nil || !owner.IsValid() {
 		return nil, windows.ERROR_INVALID_SID
@@ -52,18 +53,15 @@ func Start(dataDir, ownerSID string, job windows.Handle, childDone <-chan struct
 	if err != nil || !service.Equals(user.User.Sid) {
 		return nil, windows.ERROR_INVALID_OWNER
 	}
-	pid, err := workerPID(job)
-	if err != nil {
-		if errors.Is(err, errUnavailable) {
-			return nil, windows.ERROR_INVALID_HANDLE
-		}
-		return nil, err
-	}
+	return startForWorker(pipeName, dataDir, service, owner, workerPID, childDone)
+}
+
+func startForWorker(name, dataDir string, service, owner *windows.SID, pid uint32, childDone <-chan struct{}) (*Broker, error) {
 	port, err := loopbackPort(pid)
 	if err != nil {
 		return nil, windows.ERROR_INVALID_DATA
 	}
-	return start(pipeName, dataDir, service, owner, port, pid, childDone)
+	return start(name, dataDir, service, owner, port, pid, childDone)
 }
 
 func start(name, dataDir string, service, owner *windows.SID, port uint16, pid uint32, childDone <-chan struct{}) (*Broker, error) {
