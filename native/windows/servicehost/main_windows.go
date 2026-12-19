@@ -18,9 +18,9 @@ import (
 const readyLine = "ROOST_READY\n"
 
 type options struct {
-	name, dataDir string
-	console       bool
-	failure       *failure
+	name, dataDir, desktopOwnerSID string
+	console                        bool
+	failure                        *failure
 }
 
 func parseOptions(args []string) options {
@@ -29,11 +29,18 @@ func parseOptions(args []string) options {
 	flags.SetOutput(io.Discard) // Flag errors can contain raw arguments.
 	flags.StringVar(&o.name, "name", "Roost", "SCM service name")
 	flags.StringVar(&o.dataDir, "data-dir", "", "absolute service data directory")
+	flags.StringVar(&o.desktopOwnerSID, "desktop-owner-sid", "", "Windows account permitted to open owner setup")
 	flags.BoolVar(&o.console, "console", false, "run without SCM; stop on interrupt or stdin EOF")
 	if err := flags.Parse(args); err != nil || flags.NArg() != 0 {
 		o.failure = &failure{windows.ERROR_INVALID_PARAMETER, "invalid service arguments"}
 	} else if !filepath.IsAbs(o.dataDir) || strings.ContainsRune(o.dataDir, 0) {
 		o.failure = &failure{windows.ERROR_INVALID_PARAMETER, "--data-dir must be an absolute path"}
+	} else if !o.console || o.desktopOwnerSID != "" {
+		sid, err := windows.StringToSid(o.desktopOwnerSID)
+		if err != nil || sid.String() != o.desktopOwnerSID ||
+			(!strings.HasPrefix(o.desktopOwnerSID, "S-1-5-21-") && !strings.HasPrefix(o.desktopOwnerSID, "S-1-12-1-")) {
+			o.failure = &failure{windows.ERROR_INVALID_PARAMETER, "invalid desktop owner account SID"}
+		}
 	}
 	return o
 }

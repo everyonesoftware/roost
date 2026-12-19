@@ -16,6 +16,28 @@ import (
 	"golang.org/x/sys/windows"
 )
 
+func TestInstalledDesktopHandoffRequiresAnExplicitUser(t *testing.T) {
+	dir := t.TempDir()
+	for _, tc := range []struct {
+		name string
+		args []string
+		ok   bool
+	}{
+		{"no owner", nil, false},
+		{"system is not a desktop owner", []string{"--desktop-owner-sid", "S-1-5-18"}, false},
+		{"invalid owner", []string{"--desktop-owner-sid", "not-a-sid"}, false},
+		{"designated user", []string{"--desktop-owner-sid", "S-1-5-21-100-200-300-1001"}, true},
+		{"console needs no owner", []string{"--console"}, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			opts := parseOptions(append([]string{"--data-dir", dir}, tc.args...))
+			if (opts.failure == nil) != tc.ok {
+				t.Errorf("accepted = %t; want %t", opts.failure == nil, tc.ok)
+			}
+		})
+	}
+}
+
 func fixtureBundle(t *testing.T, source string) (string, string) {
 	t.Helper()
 	node, err := exec.LookPath("node.exe")

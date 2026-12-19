@@ -10,6 +10,8 @@ import (
 	"sync"
 	"syscall"
 	"unsafe"
+
+	win "golang.org/x/sys/windows"
 )
 
 const (
@@ -17,6 +19,7 @@ const (
 	iconID        = 1
 	wmClose       = 0x0010
 	wmCommand     = 0x0111
+	wmTimer       = 0x0113
 	wmContext     = 0x007b // WM_CONTEXTMENU
 	wmNull        = 0x0000
 	wmNotify      = 0x8001 // private WM_APP messages
@@ -29,6 +32,8 @@ const (
 	nimSetVersion = 4
 	openItem      = 1
 	quitItem      = 2
+	iconRetry     = 1
+	iconRetryMS   = 1500
 )
 
 var (
@@ -45,6 +50,8 @@ var (
 	translateMessage      = user32.NewProc("TranslateMessage")
 	dispatchMessage       = user32.NewProc("DispatchMessageW")
 	postMessage           = user32.NewProc("PostMessageW")
+	setTimer              = user32.NewProc("SetTimer")
+	killTimer             = user32.NewProc("KillTimer")
 	createIcon            = user32.NewProc("CreateIcon")
 	destroyIcon           = user32.NewProc("DestroyIcon")
 	createPopupMenu       = user32.NewProc("CreatePopupMenu")
@@ -106,7 +113,9 @@ type notificationIdentifier struct {
 
 type notificationArea struct {
 	ctx                               context.Context
-	url                               *uint16
+	openBrowser                       func(uintptr) error
+	attachIcon                        func(*notificationArea) error
+	service                           bool
 	requestStop                       func()
 	data                              notificationData
 	taskbarCreated                    uint32
@@ -122,13 +131,39 @@ func Run(ctx context.Context, browserURL string, requestStop func()) error {
 	if ctx.Err() != nil {
 		return nil
 	}
+	if _, err := browserAddress(browserURL); err != nil {
+		return err
+	}
+	return run(ctx, func(owner uintptr) error { return openURL(owner, browserURL) }, requestStop, false, false, (*notificationArea).add)
+}
+
+// RunService owns only the tray process; the caller's callback must never stop SCM.
+// openDashboard is shared by icon activation, the menu, and installer handoff.
+func RunService(ctx context.Context, openDashboard func(), quitTray func(), openOnStart bool) error {
+	if openDashboard == nil {
+		return errors.New("Roost tray requires a dashboard opener")
+	}
+	return run(ctx, func(uintptr) error { openDashboard(); return nil }, quitTray, true, openOnStart, (*notificationArea).add)
+}
+
+// OpenDashboard opens a resolved address using the interactive user's default browser.
+func OpenDashboard(browserURL string) error { return openURL(0, browserURL) }
+
+func browserAddress(browserURL string) (*uint16, error) {
 	parsed, err := url.Parse(browserURL)
 	if err != nil || parsed.Hostname() == "" || (parsed.Scheme != "http" && parsed.Scheme != "https") {
-		return errors.New("Roost tray requires an HTTP or HTTPS browser URL")
+		return nil, errors.New("Roost tray requires an HTTP or HTTPS browser URL")
 	}
 	address, err := syscall.UTF16PtrFromString(browserURL)
 	if err != nil {
-		return fmt.Errorf("encode Roost browser URL: %w", err)
+		return nil, errors.New("could not encode Roost browser address")
+	}
+	return address, nil
+}
+
+func run(ctx context.Context, openBrowser func(uintptr) error, requestStop func(), service, openOnStart bool, attachIcon func(*notificationArea) error) error {
+	if ctx.Err() != nil {
+		return nil
 	}
 	if requestStop == nil {
 		return errors.New("Roost tray requires a shutdown callback")
@@ -172,13 +207,13 @@ func Run(ctx context.Context, browserURL string, requestStop func()) error {
 		return err
 	}
 	defer destroyIcon.Call(icon)
-	menu, err := popupMenu()
+	menu, err := popupMenu(service)
 	if err != nil {
 		return err
 	}
 	defer destroyMenu.Call(menu)
 
-	s := &notificationArea{ctx: ctx, url: address, requestStop: requestStop, taskbarCreated: uint32(taskbarCreated), menu: menu}
+	s := &notificationArea{ctx: ctx, openBrowser: openBrowser, attachIcon: attachIcon, requestStop: requestStop, taskbarCreated: uint32(taskbarCreated), menu: menu, service: service}
 	s.data = notificationData{
 		size: uint32(unsafe.Sizeof(notificationData{})), window: hwnd, id: iconID,
 		flags:           0x01 | 0x02 | 0x04 | 0x80,        // NIF_MESSAGE | NIF_ICON | NIF_TIP | NIF_SHOWTIP
@@ -188,6 +223,7 @@ func Run(ctx context.Context, browserURL string, requestStop func()) error {
 	windows.Store(hwnd, s)
 	defer windows.Delete(hwnd)
 	defer func() {
+		killTimer.Call(hwnd, iconRetry)
 		if s.added {
 			s.notify(nimDelete)
 		}
@@ -195,8 +231,11 @@ func Run(ctx context.Context, browserURL string, requestStop func()) error {
 	if ctx.Err() != nil {
 		return nil
 	}
-	if err := s.add(); err != nil {
+	if err := s.refreshIcon(); err != nil {
 		return err
+	}
+	if openOnStart {
+		s.open()
 	}
 
 	posted := make(chan struct{})
@@ -239,7 +278,25 @@ func (s *notificationArea) add() error {
 		return errors.New("register Roost icon with Windows Explorer (Shell_NotifyIconW NIM_ADD failed)")
 	}
 	if !s.notify(nimSetVersion) {
+		s.notify(nimDelete)
+		s.added = false
 		return errors.New("enable keyboard notifications for Roost icon (Shell_NotifyIconW NIM_SETVERSION failed)")
+	}
+	return nil
+}
+
+func (s *notificationArea) refreshIcon() error {
+	hwnd := s.data.window
+	if err := s.attachIcon(s); err != nil {
+		if !s.service {
+			return err
+		}
+		// At sign-in the desktop can be present before Explorer accepts icons.
+		if id, _, callErr := setTimer.Call(hwnd, iconRetry, iconRetryMS, 0); id == 0 {
+			return winError("schedule Roost tray registration retry", callErr)
+		}
+	} else {
+		killTimer.Call(hwnd, iconRetry)
 	}
 	return nil
 }
@@ -267,12 +324,19 @@ func windowProc(hwnd uintptr, msg uint32, wParam, lParam uintptr) uintptr {
 			return 0
 		case s.taskbarCreated:
 			if s.ctx.Err() == nil && s.err == nil {
-				s.err = s.add()
+				s.err = s.refreshIcon()
 				if s.err != nil {
 					s.closePopup()
 				}
 			}
 			return 0
+		case wmTimer:
+			if wParam == iconRetry {
+				if !s.added && s.ctx.Err() == nil && s.err == nil {
+					s.err = s.refreshIcon()
+				}
+				return 0
+			}
 		}
 	}
 	r, _, _ := defWindowProc.Call(hwnd, uintptr(msg), wParam, lParam)
@@ -291,15 +355,19 @@ func (s *notificationArea) closePopup() {
 	}
 }
 
-func popupMenu() (uintptr, error) {
+func popupMenu(service bool) (uintptr, error) {
 	menu, _, e := createPopupMenu.Call()
 	if menu == 0 {
 		return 0, winError("create Roost popup menu", e)
 	}
+	openLabel, quitLabel := "Roost", "Quit Roost…"
+	if service {
+		openLabel, quitLabel = "Open Roost", "Quit tray"
+	}
 	for _, entry := range []struct {
 		id   uintptr
 		text string
-	}{{openItem, "Roost"}, {quitItem, "Quit Roost…"}} {
+	}{{openItem, openLabel}, {quitItem, quitLabel}} {
 		text := wide(entry.text)
 		if ok, _, e := appendMenu.Call(menu, 0 /* MF_STRING */, entry.id, uintptr(unsafe.Pointer(text))); ok == 0 {
 			destroyMenu.Call(menu)
@@ -339,6 +407,11 @@ func (s *notificationArea) showMenu(anchor uintptr) {
 	case openItem:
 		s.open()
 	case quitItem:
+		if s.service {
+			s.stopping = true
+			s.requestStop()
+			return
+		}
 		s.confirming = true
 		result, err := showMessage(hwnd, "Quit Roost?", 0x0001|0x0020|0x0100|0x10000) // OKCANCEL | ICONQUESTION | DEFBUTTON2 | SETFOREGROUND
 		s.confirming = false
@@ -357,11 +430,26 @@ func (s *notificationArea) showMenu(anchor uintptr) {
 }
 
 func (s *notificationArea) open() {
-	verb := wide("open")
-	r, _, _ := shellExecute.Call(s.data.window, uintptr(unsafe.Pointer(verb)), uintptr(unsafe.Pointer(s.url)), 0, 0, 1 /* SW_SHOWNORMAL */)
-	if r <= 32 {
-		s.err = fmt.Errorf("open Roost in the default browser: ShellExecuteW returned %d", r)
+	s.err = s.openBrowser(s.data.window)
+}
+
+func openURL(owner uintptr, browserURL string) error {
+	address, err := browserAddress(browserURL)
+	if err != nil {
+		return err
 	}
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+	if err := win.CoInitializeEx(0, win.COINIT_APARTMENTTHREADED|win.COINIT_DISABLE_OLE1DDE); err != nil && err != syscall.Errno(1) {
+		return errors.New("could not initialize the Windows browser launcher")
+	}
+	defer win.CoUninitialize()
+	verb := wide("open")
+	r, _, _ := shellExecute.Call(owner, uintptr(unsafe.Pointer(verb)), uintptr(unsafe.Pointer(address)), 0, 0, 1 /* SW_SHOWNORMAL */)
+	if r <= 32 {
+		return fmt.Errorf("open Roost in the default browser: ShellExecuteW returned %d", r)
+	}
+	return nil
 }
 
 // ReportError displays a native startup error when there is no tray yet.

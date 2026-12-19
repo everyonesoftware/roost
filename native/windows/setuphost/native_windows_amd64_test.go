@@ -78,13 +78,24 @@ func TestWindowsPowerShellInvocation(t *testing.T) {
 	if err := writeBootstrap(bootstrap); err != nil {
 		t.Fatal(err)
 	}
-	fixture := `param([switch] $Install, [switch] $Uninstall, [int] $Port)
+	fixture := `param([switch] $Install, [switch] $Uninstall, [int] $Port, [switch] $UseExplorerDesktop, [switch] $ShowFinish)
 if ($env:ROOST_UNTRUSTED_FIXTURE -or $env:PSModulePath -ne "$PSHOME\Modules" -or
     $env:TEMP -ne $env:TMP -or (Get-Location).Path -ne $env:TEMP -or
     -not [Environment]::Is64BitProcess -or $PSVersionTable.PSEdition -ne 'Desktop') { exit 90 }
 if ($Install -and -not $Uninstall -and $Port -eq 9971) {
+    if (-not $UseExplorerDesktop -or -not $ShowFinish) { exit 92 }
     if (-not [Environment]::GetFolderPath('ProgramFiles') -or -not [Environment]::GetFolderPath('CommonApplicationData')) { exit 91 }
     Add-Type -TypeDefinition 'public class SetupArgumentFixture {}' -ErrorAction Stop
+    Write-Host 'Roost is installed and running.'
+    exit 0
+}
+if ($Install -and $Port -eq 9973) {
+    if ($UseExplorerDesktop -or $ShowFinish) { exit 93 }
+    Write-Host 'Roost is installed and running.'
+    exit 0
+}
+if ($Install -and $Port -eq 9974) {
+    if (-not $UseExplorerDesktop -or $ShowFinish) { exit 94 }
     Write-Host 'Roost is installed and running.'
     exit 0
 }
@@ -101,6 +112,8 @@ exit 0
 		message string
 	}{
 		{options{port: "9971"}, 0, "installed and started"},
+		{options{port: "9973", quiet: true, currentDesktopOwner: true}, 0, "installed and started"},
+		{options{port: "9974", quiet: true}, 0, "installed and started"},
 		{options{uninstall: true}, 0, "not installed"},
 		{options{port: "9972"}, 17, "no raw PowerShell output"},
 		{options{}, exitWait, "without confirming"},

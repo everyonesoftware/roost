@@ -5,6 +5,7 @@ import (
 
 	"golang.org/x/sys/windows"
 	"golang.org/x/sys/windows/svc"
+	"roost.local/windows/handoff"
 )
 
 type failure struct {
@@ -44,6 +45,10 @@ func (h serviceHost) run(requests <-chan svc.ChangeRequest, stop <-chan struct{}
 	if h.options.failure != nil {
 		return h.options.failure
 	}
+	protectDesktop := !h.options.console && h.options.desktopOwnerSID != ""
+	if protectDesktop && h.options.name != "Roost" {
+		return &failure{windows.ERROR_INVALID_PARAMETER, "browser handoff requires the Roost service name"}
+	}
 
 	deadline := time.NewTimer(h.limits.startup)
 	defer deadline.Stop()
@@ -77,9 +82,19 @@ func (h serviceHost) run(requests <-chan svc.ChangeRequest, stop <-chan struct{}
 	var ready <-chan bool
 	var done <-chan struct{}
 	var result *failure
+	var broker *handoff.Broker
+	var brokerDone <-chan struct{}
+	closeBroker := func() {
+		if broker != nil {
+			broker.Close()
+			broker, brokerDone = nil, nil
+		}
+	}
+	defer closeBroker()
 	beginStop := func(cause *failure) {
 		result = cause
 		pending(svc.StopPending)
+		closeBroker()
 		deadline.Reset(h.limits.shutdown)
 		ready = nil
 		stop = nil
@@ -133,9 +148,20 @@ func (h serviceHost) run(requests <-chan svc.ChangeRequest, stop <-chan struct{}
 				return earlyExit
 			default:
 			}
+			if protectDesktop {
+				var err error
+				broker, err = handoff.Start(h.options.dataDir, h.options.desktopOwnerSID, proc.job, done)
+				if err != nil {
+					beginStop(launchFailure(windows.ERROR_GEN_FAILURE, "could not start the local browser handoff", err))
+					continue
+				}
+				brokerDone = broker.Done()
+			}
 			deadline.Stop()
 			status = svc.Status{State: svc.Running, Accepts: svc.AcceptStop | svc.AcceptShutdown}
 			report(status)
+		case <-brokerDone:
+			beginStop(&failure{windows.ERROR_GEN_FAILURE, "local browser handoff stopped unexpectedly"})
 		case <-done:
 			switch status.State {
 			case svc.StartPending:

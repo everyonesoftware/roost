@@ -102,60 +102,84 @@ test('installer settings can be read back and are never overwritten', { skip: !w
   assert.equal(result.status, 0, result.stdout + result.stderr);
 });
 
-test('open helper builds only a loopback URL and keeps malformed grants out of errors', { skip: !windows }, () => {
-  const open = script('service-open');
-  assert.ok(existsSync(open), 'the packaged Open-Roost helper must exist');
-  const result = run(`. ${quote(script('service-install'))}; . ${quote(open)};
-    $dir = [IO.Path]::Combine($env:ROOST_TEST_SCRATCH, 'roost-test-' + [Guid]::NewGuid());
-    [void][IO.Directory]::CreateDirectory($dir);
-    try {
-      $path = [IO.Path]::Combine($dir, 'pending-owner-setup');
-      if ((Get-RoostOpenUrl 8143 $path) -cne 'http://127.0.0.1:8143/') { throw 'bad normal URL' }
-      $token = 'a' * 64;
-      [IO.File]::WriteAllText($path, $token + [char]10);
-      if ((Get-RoostOpenUrl 8143 $path) -cne ('http://127.0.0.1:8143/#roost-setup=' + $token)) { throw 'bad setup URL' }
-      $invalid = 'sensitive-decoy';
-      [IO.File]::WriteAllText($path, $invalid);
-      try { [void](Get-RoostOpenUrl 8143 $path); throw 'accepted malformed grant' }
-      catch { if ($_.Exception.Message -notmatch 'invalid format' -or $_.Exception.Message.Contains($invalid)) { throw } }
-    } finally { [IO.Directory]::Delete($dir, $true) }`);
-  assert.equal(result.status, 0, result.stdout + result.stderr);
-  assert.equal(result.stdout.trim(), '');
-});
-
-test('normal browser launch refuses an unrelated loopback listener', { skip: !windows }, () => {
-  const result = run(`. ${quote(script('service-install'))}; . ${quote(script('service-open'))};
-    $ast = [Management.Automation.Language.Parser]::ParseFile(${quote(script('service-open'))}, [ref]$null, [ref]$null);
-    $entry = $ast.EndBlock.Statements[-1].Clauses[0].Item2.Statements;
-    function Assert-RoostAdministrator {}
-    function Get-RoostLayout { @{ Data = $env:ROOST_TEST_SCRATCH } }
-    function Get-RoostServiceRegistration {}
-    function Assert-RoostServiceRegistration {}
-    function Get-RoostServiceSid { 'fixture' }
-    function Get-RoostDirectorySddl {}
-    function Assert-RoostDirectoryAcl {}
-    function Assert-RoostPrivateFile {}
-    function Get-RoostSettingsPort { 8143 }
-    function Get-RoostOpenUrl { 'http://127.0.0.1:8143/' }
-    function Assert-RoostListener($layout, $port, $sid) {
-      if ($port -ne 8143 -or $sid -ne 'fixture') { throw 'wrong listener check arguments' }
-      throw 'unrelated listener';
+test('tray task definitions bind the exact user and fixed actions without consuming invocation parameters', { skip: !windows }, () => {
+  const result = run(`. ${quote(script('service-install'))};
+    $sid = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value;
+    $layout = Get-RoostLayout $sid;
+    if ($layout.Image -cnotlike "* --desktop-owner-sid $sid") { throw 'SCM owner is missing' }
+    $scheduler = New-Object -ComObject 'Schedule.Service';
+    $scheduler.Connect();
+    $folder = $scheduler.GetFolder('\\');
+    $validationName = 'Roost Validate ' + [Guid]::NewGuid().ToString('N');
+    foreach ($open in @($false, $true)) {
+      [xml]$xml = New-RoostTrayTaskXml $layout $open;
+      $task = $xml.DocumentElement;
+      if ($task.Principals.Principal.UserId -cne $sid -or $task.Principals.Principal.LogonType -cne 'InteractiveToken' -or
+          $task.Principals.Principal.RunLevel -cne 'LeastPrivilege') { throw 'unsafe task principal' }
+      if ($task.Actions.Exec.Command -cne $layout.Tray -or $task.Actions.Exec.WorkingDirectory -cne $layout.Code -or
+          $task.Actions.Exec.Arguments -cne $(if ($open) {'--open'} else {$null})) { throw 'wrong tray action' }
+      if ($open -and $task.Triggers) { throw 'Open Roost must never open at logon' }
+      if (-not $open -and $task.Triggers.LogonTrigger.UserId -cne $sid) { throw 'startup is not scoped to the selected user' }
+      if ($task.Settings.MultipleInstancesPolicy -cne 'Parallel') { throw 'one session can block another' }
+      if ($xml.OuterXml.Contains('$(' + 'Arg0)')) { throw 'the task accepts arbitrary action arguments' }
+      # TASK_VALIDATE_ONLY asks the real service to parse the XML without registering it.
+      [void]$folder.RegisterTask($validationName, $xml.OuterXml, 1, $sid, $null, 3, 'O:BAG:BAD:P(A;;FA;;;SY)(A;;FA;;;BA)');
+      $definition = $scheduler.NewTask(0);
+      $definition.XmlText = $xml.OuterXml;
+      $fixtureTask = [PSCustomObject]@{ Xml = $definition.XmlText };
+      $fixtureTask | Add-Member ScriptMethod GetSecurityDescriptor { 'O:BAG:BAD:P(A;;FA;;;SY)(A;;FA;;;BA)' };
+      Assert-RoostTrayTask $fixtureTask $layout $open;
+      $fixtureTask.Xml = $fixtureTask.Xml.Replace($layout.Tray, 'C:\\fixture.exe');
+      try { Assert-RoostTrayTask $fixtureTask $layout $open; throw 'foreign tray accepted' }
+      catch { if ($_.Exception.Message -cne 'The scheduled task does not belong to this Roost installation.') { throw } }
     }
-    # Exercise entry-point decisions without loading the helpers twice or launching a browser.
-    try {
-      & ([scriptblock]::Create(($entry[1..($entry.Count - 2)].Extent.Text -join [Environment]::NewLine)));
-      throw 'would launch browser without checking listener';
-    } catch { if ($_.Exception.Message -cne 'unrelated listener') { throw } }
+    try { $null = $folder.GetTask($validationName); throw 'validation registered a task' }
+    catch { if ($_.Exception.GetBaseException().HResult -ne -2147024894) { throw } }
     exit 0`);
   assert.equal(result.status, 0, result.stdout + result.stderr);
 });
 
-test('failed startup rolls back only settings created by this install after SCM rollback', { skip: !windows }, () => {
+test('installer uses the Explorer SID, never falls back when it is missing, and binds RunEx to its session', { skip: !windows }, () => {
+  const result = run(`. ${quote(script('service-install'))};
+    [void](Get-RoostExplorerDesktop); # Exercise the real read-only native selector when a desktop is available.
+    $caller = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value;
+    $script:observed = @{ Sid = 'S-1-5-21-11-22-33-1001'; Session = 4 };
+    function Get-RoostExplorerDesktop { $script:observed }
+    $desktop = Resolve-RoostDesktopOwner $true;
+    if ($desktop.Session -ne 4 -or $desktop.Sid -ceq $caller) { throw 'did not select Explorer owner' }
+    $layout = Get-RoostLayout $desktop.Sid;
+    function Assert-RoostLimitedTasks {}
+    function Get-RoostTaskFolder {}
+    function Assert-RoostTrayTask {}
+    function Get-RoostTrayTask($folder, $open) {
+      if (-not $open) { throw 'wrong task selected' }
+      $task = [PSCustomObject]@{ Enabled = $true };
+      $task | Add-Member ScriptMethod RunEx { param($arg, $flags, $session, $sid)
+        if ($null -ne $arg -or $flags -ne 12 -or $session -ne 4 -or $sid -cne 'S-1-5-21-11-22-33-1001') { throw 'unsafe RunEx handoff' }
+        $script:launched = $true;
+      };
+      $task;
+    }
+    Invoke-RoostTrayTask $layout $desktop $true;
+    if (-not $script:launched) { throw 'no RunEx handoff' }
+    $script:observed = $null;
+    try { Invoke-RoostTrayTask $layout $desktop $true; throw 'started without selected desktop' }
+    catch { if ($_.Exception.Message -cne 'The selected Explorer desktop is no longer available.') { throw } }
+    try { [void](Resolve-RoostDesktopOwner $true); throw 'accepted missing Explorer' }
+    catch { if ($_.Exception.Message -notmatch 'Could not identify one unprivileged Explorer desktop') { throw } }
+    $explicit = Resolve-RoostDesktopOwner $false;
+    if ($explicit.Sid -cne $caller -or $explicit.Session -ne 0) { throw 'unsafe quiet fallback' }
+    exit 0`);
+  assert.equal(result.status, 0, result.stdout + result.stderr);
+});
+
+test('failed startup or second task registration rolls back owned tasks, service, code and only new settings', { skip: !windows }, () => {
   const result = run(`. ${quote(script('service-install'))};
     # Replace the static SCM registration call; never execute any real SCM mutation.
     $body = (Get-Command Install-Roost).ScriptBlock.ToString();
     if (-not $body.Contains('[RoostInstallerNative]::RegisterDisabledService($Layout.Image)')) { throw 'missing registration fixture seam' }
-    Set-Item Function:\\Install-Roost ([scriptblock]::Create($body.Replace('[RoostInstallerNative]::RegisterDisabledService($Layout.Image)', '$script:registered = $true')));
+    if (-not $body.Contains('Microsoft.PowerShell.Management\\Get-Service -Name Roost')) { throw 'missing service fixture seam' }
+    Set-Item Function:\\Install-Roost ([scriptblock]::Create($body.Replace('[RoostInstallerNative]::RegisterDisabledService($Layout.Image)', '$script:registered = $true').Replace('Microsoft.PowerShell.Management\\Get-Service -Name Roost', 'Get-FixtureService')));
     function Initialize-RoostNative {}
     function Get-RoostServiceSid {}
     function New-RoostDirectory($path) { [void][IO.Directory]::CreateDirectory($path) }
@@ -163,16 +187,42 @@ test('failed startup rolls back only settings created by this install after SCM 
     function Assert-RoostDirectoryAcl {}
     function Assert-RoostCodeTree {}
     function Assert-RoostPrivateFile {}
-    function Get-RoostLayout { $layout }
+    function Assert-RoostLimitedTasks {}
+    $script:fixtureFolder = [PSCustomObject]@{};
+    $script:fixtureFolder | Add-Member ScriptMethod RegisterTask {
+      param($name, $xml, $flags, $owner, $password, $logon, $security)
+      if ($name -eq 'Roost Tray') { throw 'fixture second task failure' }
+      if ($name -ne 'Roost Open Dashboard' -or $flags -ne 18 -or $logon -ne 3 -or $null -ne $password -or
+          $owner -cne $script:fixtureOwned.DesktopOwnerSid) { throw 'wrong registration parameters' }
+      $task = [PSCustomObject]@{ Xml = $xml; Enabled = $true; Sddl = $security };
+      $task | Add-Member ScriptMethod GetSecurityDescriptor { $this.Sddl };
+      $task | Add-Member ScriptMethod Stop { if ($this.Enabled) { throw 'stop before disable' } };
+      $task | Add-Member ScriptMethod GetInstances { return @{ Count = 0 } };
+      $script:tasks[$name] = $task;
+    };
+    $script:fixtureFolder | Add-Member ScriptMethod DeleteTask { param($name) $script:tasks.Remove($name) };
+    function Get-RoostTaskFolder { $script:fixtureFolder }
+    function Get-RoostTrayTask($folder, $open) { $script:tasks[(Get-RoostTrayTaskName $open)] }
+    function Get-FixtureService {
+      $svc = [PSCustomObject]@{};
+      $svc | Add-Member ScriptMethod WaitForStatus {};
+      $svc | Add-Member ScriptMethod Dispose {};
+      $svc;
+    }
+    function Get-RoostLayout([string] $OwnerSid) { if ($OwnerSid) { $script:fixtureOwned } else { $legacy } }
     function Get-RoostServiceRegistration {
-      if ($script:registered) { @{ Image = 'fixture'; Account = 'NT SERVICE\\Roost'; Start = 2; Type = 0x10 } }
+      if ($script:registered) { @{ Image = $layout.Image; Account = 'NT SERVICE\\Roost'; Start = 2; Type = 0x10 } }
     }
     function Invoke-RoostSc($arguments) {
-      if ($arguments[0] -eq 'start') { throw 'fixture startup failure' }
+      if ($arguments[0] -eq 'start') {
+        if ($scenario -like 'task-*') { return }
+        throw 'fixture startup failure'
+      }
       if ($arguments[0] -ne 'config') { throw 'unexpected SCM command' }
     }
     function Remove-RoostService {
       if (-not [IO.File]::Exists($layout.Settings)) { throw 'settings removed before SCM rollback' }
+      if ($script:tasks.Count -ne 0) { throw 'tray task remained before SCM rollback' }
       if ($scenario -like 'blocked*') { throw 'fixture rollback blocked' }
       $script:registered = $false;
     }
@@ -180,30 +230,42 @@ test('failed startup rolls back only settings created by this install after SCM 
     try {
       $package = Join-Path $dir 'package';
       foreach ($name in 'runtime', 'backend') { [void][IO.Directory]::CreateDirectory((Join-Path $package $name)) }
-      foreach ($name in 'RoostService.exe', 'runtime\\node.exe', 'backend\\service.mjs', 'service-install.ps1', 'service-open.ps1') {
+      foreach ($name in 'RoostService.exe', 'RoostTray.exe', 'runtime\\node.exe', 'backend\\service.mjs', 'service-install.ps1') {
         [IO.File]::WriteAllText((Join-Path $package $name), 'fixture');
       }
-      foreach ($scenario in 'new', 'existing', 'blocked-new', 'blocked-existing') {
+      foreach ($scenario in 'new', 'existing', 'blocked-new', 'blocked-existing', 'task-new', 'task-existing') {
         $script:registered = $false;
+        $script:tasks = @{};
         $root = Join-Path $dir $scenario;
         $state = Join-Path $root 'state';
         $data = Join-Path $state 'data';
         [void][IO.Directory]::CreateDirectory($data);
-        $layout = @{ Code = (Join-Path $root 'code'); State = $state; Data = $data; Image = 'fixture';
+        $sid = 'S-1-5-21-11-22-33-1001';
+        $layout = @{ Code = (Join-Path $root 'code'); State = $state; Data = $data; Image = ('fixture --desktop-owner-sid ' + $sid); DesktopOwnerSid = $sid;
           Settings = (Join-Path $data 'settings.json'); Database = (Join-Path $data 'roost.sqlite') };
+        $layout.Tray = Join-Path $layout.Code 'RoostTray.exe';
+        $legacy = $layout.Clone(); $legacy.Image = 'fixture'; $legacy.DesktopOwnerSid = '';
+        $script:fixtureOwned = $layout;
         $databaseFiles = @($layout.Database, ($layout.Database + '-wal'), ($layout.Database + '-shm'), ($layout.Database + '-journal'));
         foreach ($file in $databaseFiles) { [IO.File]::WriteAllText($file, $file) }
         if ($scenario -like '*existing') { [IO.File]::WriteAllText($layout.Settings, '{"port":8143}') }
         try { Install-Roost $layout $package 8143 $true; throw 'startup unexpectedly succeeded' }
-        catch { if ($_.Exception.Message -cne 'fixture startup failure') { throw } }
+        catch {
+          if ($scenario -like 'task-*') {
+            if ($_.Exception.GetBaseException().Message -notmatch 'fixture second task failure') { throw }
+          } elseif ($_.Exception.Message -cne 'fixture startup failure') { throw }
+        }
         foreach ($file in $databaseFiles) { if ([IO.File]::ReadAllText($file) -cne $file) { throw 'database bytes changed' } }
-        if ($scenario -eq 'new' -and [IO.File]::Exists($layout.Settings)) { throw 'new settings stranded after rollback' }
-        if ($scenario -eq 'existing' -and [IO.File]::ReadAllText($layout.Settings) -cne '{"port":8143}') { throw 'preexisting settings changed' }
+        if ($scenario -notlike 'blocked*') {
+          if ($script:tasks.Count -ne 0 -or $script:registered -or [IO.Directory]::Exists($layout.Code)) { throw 'rollback left registrations or code' }
+          if ($scenario -like '*new' -and [IO.File]::Exists($layout.Settings)) { throw 'new settings stranded after rollback' }
+          if ($scenario -like '*existing' -and [IO.File]::ReadAllText($layout.Settings) -cne '{"port":8143}') { throw 'preexisting settings changed' }
+        }
         if ($scenario -like 'blocked*') {
           if (-not [IO.File]::Exists($layout.Settings)) { throw 'settings removed before SCM rollback completed' }
           # Another process releases its SCM handle before the operator retries.
           $script:registered = $false;
-          Uninstall-Roost $layout;
+          Uninstall-Roost $legacy;
           if ([IO.Directory]::Exists($layout.Code)) { throw 'program files stranded after delayed SCM rollback' }
           if ($scenario -eq 'blocked-new' -and [IO.File]::Exists($layout.Settings)) { throw 'new settings stranded after delayed SCM rollback' }
           if ($scenario -eq 'blocked-existing' -and [IO.File]::ReadAllText($layout.Settings) -cne '{"port":8143}') { throw 'preexisting settings changed on retry' }

@@ -2,7 +2,7 @@
 
 This package runs the same Roost server as the Docker deployment, with the same SQLite database format, web dashboard, and Kasa integration. The Windows Service Control Manager starts it at boot. Nothing depends on a browser, tray process, signed-in user, Docker, or a machine-wide Node.js installation.
 
-Use **`Roost-<version>-win-x64-Service-Setup.exe`** and its `.sha256` sidecar. The older `Service.zip` also installs the Windows service, but the older `win-x64-Setup.exe` (without `-Service-` in its name) installs the discontinued simulation-only preview. There is no automatic migration from the tray app. Quit it from its tray icon and optionally remove it using Windows **Installed apps**. Your service database is separate from preview data and from Docker until you explicitly import a snapshot.
+Use **`Roost-<version>-win-x64-Service-Setup.exe`** and its `.sha256` sidecar. It installs both the Windows service and its tray companion. The older `win-x64-Setup.exe` (without `-Service-` in its name) installs the discontinued simulation-only preview. If that preview is still running, quit it from its tray icon and optionally remove it using Windows **Installed apps**. Your service database is separate from preview data and from Docker until you explicitly import a snapshot.
 
 The service binds to IPv4 loopback only. It does not install a firewall rule, configure a private HTTPS proxy, or publish the dashboard to the internet.
 
@@ -19,13 +19,11 @@ The package is written to the new directory `native/windows/out/service`. Pass a
 
 ## Operate and verify
 
-Run the service setup executable and approve the Windows administrator prompt. No ZIP extraction or separate runtime installation is required. From an elevated **64-bit Windows PowerShell 5.1** session, use the installed owner setup helper:
+Run the service setup executable from the Windows account you want to use for first-time Roost setup, and approve the Windows administrator prompt. Click **Open Roost** on the finish screen or click the **Roost** tray icon. Either opens your default browser. On an unclaimed database, the tray requests an expiring, one-time setup grant for that Windows account and opens **Create owner account**. If you opened the dashboard directly before claiming it, open it again from the tray. There is no command or setup code to enter.
 
-```powershell
-& "$env:ProgramFiles\Roost Service\service-open.ps1"
-```
+The installer starts the `Roost` service immediately under the dedicated `NT SERVICE\Roost` account. The tray runs without administrator rights when the selected Windows user signs in. **Quit tray** hides the tray without stopping the service. After owner setup, you can use the tray or bookmark the dashboard and sign in normally. If you imported a database that already has an owner, sign in with that Roost account.
 
-The installer registers the automatic `Roost` service under the dedicated `NT SERVICE\Roost` account and starts it immediately. The default local dashboard is `http://127.0.0.1:8080/`. Run the setup executable with `--port 18080`, for example, if port 8080 is occupied. On an unclaimed database, `service-open.ps1` opens the dashboard with a one-time owner grant; you do not need to copy a setup code. While the database is unclaimed, the service replaces the grant at each start. A grant from the source server or an earlier service run will not work. If you imported a database that already has an owner, just sign in with your existing Roost account.
+The default local dashboard is `http://127.0.0.1:8080/`. Run setup with `--port 18080`, for example, if port 8080 is occupied.
 
 Program files live under `%ProgramFiles%\Roost Service`. The restricted database and `settings.json` live under `%ProgramData%\Roost Service\data`. To change the port or origins after installation, stop `Roost`, edit `settings.json` in place as an administrator without replacing the file, and restart `Roost`. To remove the service and program files without deleting the database, run the setup executable with `--uninstall`. An existing installation is not overwritten; uninstall first if replacing it, then run the new installer to reuse the retained data.
 

@@ -1,4 +1,5 @@
 import { argon2, createHash, randomBytes, timingSafeEqual } from 'node:crypto';
+import { lstatSync, readFileSync } from 'node:fs';
 import type { DatabaseSync } from 'node:sqlite';
 import { betterAuth } from 'better-auth';
 import { admin, bearer } from 'better-auth/plugins';
@@ -75,6 +76,22 @@ function bearerHeaders(req:Request) {
 function isSetupCode(value:unknown): value is string {
   return typeof value==='string' && value.length===64 && !/[^0-9a-f]/.test(value);
 }
+export type WindowsServiceOwnerSetup = { origin:string; grantFile:string; onClaim:()=>void };
+
+function desktopGrantCode(path:string) {
+  try {
+    const stat = lstatSync(path);
+    if (!stat.isFile() || stat.nlink!==1 || stat.size>256) return undefined;
+    const grant = JSON.parse(readFileSync(path,'utf8'));
+    if (!grant || typeof grant!=='object' || Object.keys(grant).length!==2 ||
+      !isSetupCode(grant.code) || !Number.isSafeInteger(grant.expiresAt) || grant.expiresAt<=Date.now()) return undefined;
+    return grant.code;
+  } catch {
+    // A missing or unreadable broker grant is never a reason to fall back.
+    return undefined;
+  }
+}
+
 export function pendingSetupCode(db: DatabaseSync) {
   const schema = db.prepare(`SELECT count(*) AS n FROM sqlite_master WHERE type='table' AND name IN ('roost_config','user')`).get();
   if (schema?.n!==2) return undefined;
@@ -82,11 +99,14 @@ export function pendingSetupCode(db: DatabaseSync) {
     AND NOT EXISTS (SELECT 1 FROM "user" WHERE role='admin')`).get();
   return isSetupCode(row?.value) ? row.value : undefined;
 }
-async function credentials(req:Request, create: boolean, remoteSetup?:{code?:string}) {
-  const data = await jsonBody(req, remoteSetup ? ['username', 'password', 'setup_code'] : ['username', 'password']);
-  if (remoteSetup && (!isSetupCode(remoteSetup.code) || !isSetupCode(data.setup_code) ||
-    !timingSafeEqual(Buffer.from(remoteSetup.code,'hex'),Buffer.from(data.setup_code,'hex')))) {
-    throw new Problem(403, 'A valid owner setup code is required');
+async function credentials(req:Request, create: boolean, setupCode?:()=>string|undefined) {
+  const data = await jsonBody(req, setupCode ? ['username', 'password', 'setup_code'] : ['username', 'password']);
+  if (setupCode) {
+    const expected = setupCode();
+    if (!isSetupCode(expected) || !isSetupCode(data.setup_code) ||
+      !timingSafeEqual(Buffer.from(expected,'hex'),Buffer.from(data.setup_code,'hex'))) {
+      throw new Problem(403, 'A valid owner setup code is required');
+    }
   }
   const username = typeof data.username === 'string' ? data.username.trim().toLowerCase() : '';
   const password = typeof data.password === 'string' ? data.password : '';
@@ -96,7 +116,7 @@ async function credentials(req:Request, create: boolean, remoteSetup?:{code?:str
   return { username, password };
 }
 
-export async function createLocalAuth(db: DatabaseSync, baseURL: string, reads: DatabaseSync, origins: readonly string[], rotateSetupCode = false) {
+export async function createLocalAuth(db: DatabaseSync, baseURL: string, reads: DatabaseSync, origins: readonly string[], windowsService?:WindowsServiceOwnerSetup) {
   const remote = origins.length > 0;
   const auth = betterAuth({
     database: db, secret: authSecret(db), baseURL, appName: 'Roost', telemetry: {enabled:false},
@@ -132,12 +152,13 @@ export async function createLocalAuth(db: DatabaseSync, baseURL: string, reads: 
   db.exec(`CREATE TRIGGER IF NOT EXISTS roost_clear_setup_code AFTER INSERT ON "user" WHEN NEW.role='admin' BEGIN
     DELETE FROM roost_config WHERE key='owner_setup_code';
   END;`);
-  if (remote && !ownerExists()) {
-    db.prepare(`INSERT OR ${rotateSetupCode ? 'REPLACE' : 'IGNORE'} INTO roost_config (key,value) SELECT 'owner_setup_code', ?
+  if (!windowsService && remote && !ownerExists()) {
+    db.prepare(`INSERT OR IGNORE INTO roost_config (key,value) SELECT 'owner_setup_code', ?
       WHERE NOT EXISTS (SELECT 1 FROM "user" WHERE role='admin')`).run(randomBytes(32).toString('hex'));
     if (!pendingSetupCode(reads) && !ownerExists()) throw new Error('Invalid owner setup code in database');
   }
-  const remoteSetup = remote ? {code:pendingSetupCode(reads)} : undefined;
+  const persistentCode = !windowsService && remote ? pendingSetupCode(reads) : undefined;
+  const setupCode = windowsService ? () => desktopGrantCode(windowsService.grantFile) : remote ? () => persistentCode : undefined;
   const browserRequest = (req:Request) => remote && req.url.startsWith('https://') && req.headers.get('x-roost-browser') === '1';
   const requireOrigin = (req:Request) => {
     if (req.headers.get('origin') !== new URL(req.url).origin) throw new Problem(403,'Cross-origin requests are not allowed');
@@ -198,17 +219,22 @@ export async function createLocalAuth(db: DatabaseSync, baseURL: string, reads: 
     const method=req.method;
     if (path === '/api/v1/auth/setup' && method === 'GET') {
       const needsSetup=!ownerExists();
-      return json({needs_setup:needsSetup,...(needsSetup && remoteSetup && {setup_code_required:true})});
+      return json({needs_setup:needsSetup,...(needsSetup && setupCode && {setup_code_required:true})});
     }
     if (path === '/api/v1/auth/setup' && method === 'POST') {
       const remember=browserRequest(req);
       if (remember) requireOrigin(req);
-      if (remoteSetup && ownerExists()) throw new Problem(409,'Owner is already set up');
-      const {username,password}=await credentials(req,true,remoteSetup);
+      if (windowsService && (peer!=='127.0.0.1' || new URL(req.url).origin!==windowsService.origin ||
+        req.headers.get('origin')!==windowsService.origin)) {
+        throw new Problem(403,'Windows service owner setup must be completed on this PC');
+      }
+      if (setupCode && ownerExists()) throw new Problem(409,'Owner is already set up');
+      const {username,password}=await credentials(req,true,setupCode);
       return passwordSlot(async()=>{
         if (ownerExists()) throw new Problem(409,'Owner is already set up');
         try { await auth.api.createUser({body:{email:emailFor(username),name:username,password,role:'admin'}}); }
         catch (e) { if (ownerExists()) throw new Problem(409,'Owner is already set up'); throw e; }
+        windowsService?.onClaim();
         return signIn(username,password,201,remember);
       });
     }
@@ -276,5 +302,5 @@ export async function createLocalAuth(db: DatabaseSync, baseURL: string, reads: 
     }
     return null;
   }
-  return {route, session};
+  return {route, session, needsOwnerSetup:()=>!ownerExists()};
 }

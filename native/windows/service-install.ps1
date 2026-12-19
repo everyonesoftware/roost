@@ -5,7 +5,9 @@ param(
     [Parameter(Mandatory, ParameterSetName = 'Uninstall')][switch] $Uninstall,
     [Parameter(ParameterSetName = 'Install')][ValidateRange(1, 65535)][int] $Port = 8080,
     [Parameter(ParameterSetName = 'Install')][ValidateNotNullOrEmpty()][string] $Snapshot,
-    [Parameter(ParameterSetName = 'Install')][string[]] $Origins = @()
+    [Parameter(ParameterSetName = 'Install')][string[]] $Origins = @(),
+    [Parameter(ParameterSetName = 'Install')][switch] $UseExplorerDesktop,
+    [Parameter(ParameterSetName = 'Install')][switch] $ShowFinish
 )
 
 $ErrorActionPreference = 'Stop'
@@ -93,22 +95,38 @@ function Get-RoostServiceSid {
     return 'S-1-5-80-2425682715-1072981093-2906792451-3910400017-925126350'
 }
 
-function Get-RoostLayout {
+function Assert-RoostDesktopSid([string] $Sid) {
+    if ($Sid -cnotmatch '\AS-1-(?:5-21|12-1)(?:-(?:0|[1-9][0-9]{0,9})){4}\z' -or
+        [Security.Principal.SecurityIdentifier]::new($Sid).Value -cne $Sid) {
+        throw 'Expected the SID of an individual Windows desktop account.'
+    }
+}
+
+function Get-RoostLayout([string] $DesktopOwnerSid) {
     $code = [IO.Path]::Combine([Environment]::GetFolderPath('ProgramFiles'), 'Roost Service')
     $state = [IO.Path]::Combine([Environment]::GetFolderPath('CommonApplicationData'), 'Roost Service')
     $data = [IO.Path]::Combine($state, 'data')
+    $image = '"{0}\RoostService.exe" --name Roost --data-dir "{1}"' -f $code, $data
+    if ($DesktopOwnerSid) {
+        Assert-RoostDesktopSid $DesktopOwnerSid
+        $image += ' --desktop-owner-sid ' + $DesktopOwnerSid
+    }
     return @{
         Code = $code; State = $state; Data = $data
         Settings = [IO.Path]::Combine($data, 'settings.json')
         Database = [IO.Path]::Combine($data, 'roost.sqlite')
-        Image = '"{0}\RoostService.exe" --name Roost --data-dir "{1}"' -f $code, $data
+        Image = $image; DesktopOwnerSid = $DesktopOwnerSid
+        Tray = [IO.Path]::Combine($code, 'RoostTray.exe')
     }
 }
 
-function Get-RoostDirectorySddl([string] $Role, [string] $Sid) {
+function Get-RoostDirectorySddl([string] $Role, [string] $Sid, [string] $DesktopOwnerSid) {
     $admin = '(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)'
     switch ($Role) {
-        Code  { return "O:BAD:P$admin(A;OICI;FRFX;;;$Sid)" }
+        Code  {
+            $desktopRead = if ($DesktopOwnerSid) { "(A;OICI;FRFX;;;$DesktopOwnerSid)" } else { '' }
+            return "O:BAD:P$admin(A;OICI;FRFX;;;$Sid)$desktopRead"
+        }
         State { return "O:BAD:P$admin(A;;FRFX;;;$Sid)" }
         Data  { return "O:${Sid}D:P$admin(A;OICI;FA;;;$Sid)" }
         Removal { return "O:BAD:P$admin" }
@@ -147,6 +165,8 @@ using System;
 using System.ComponentModel;
 using System.Runtime.InteropServices;
 using System.Security.Principal;
+using System.Diagnostics;
+using System.Text;
 
 public static class RoostInstallerNative {
     [StructLayout(LayoutKind.Sequential)]
@@ -187,6 +207,77 @@ public static class RoostInstallerNative {
     private static extern bool ControlService(IntPtr service, uint control, out ServiceStatus status);
     [DllImport("advapi32.dll", SetLastError = true)]
     private static extern bool DeleteService(IntPtr service);
+    [DllImport("user32.dll")]
+    private static extern IntPtr GetShellWindow();
+    [DllImport("user32.dll")]
+    private static extern uint GetWindowThreadProcessId(IntPtr window, out uint process);
+    [DllImport("user32.dll")]
+    private static extern IntPtr GetProcessWindowStation();
+    [DllImport("user32.dll")]
+    private static extern IntPtr GetThreadDesktop(uint thread);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+    private static extern bool GetUserObjectInformation(IntPtr handle, int index, StringBuilder data, int size, out int needed);
+    [DllImport("kernel32.dll")]
+    private static extern uint GetCurrentThreadId();
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern IntPtr OpenProcess(uint access, bool inherit, uint process);
+    [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+    private static extern bool QueryFullProcessImageName(IntPtr process, int flags, StringBuilder name, ref int size);
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern bool CloseHandle(IntPtr handle);
+    [DllImport("advapi32.dll", SetLastError = true)]
+    private static extern bool OpenProcessToken(IntPtr process, uint access, out IntPtr token);
+    [DllImport("advapi32.dll", SetLastError = true)]
+    private static extern bool GetTokenInformation(IntPtr token, int kind, out uint value, int size, out int needed);
+
+    public sealed class DesktopOwner {
+        public string Sid;
+        public uint Session;
+    }
+
+    private static bool HasObjectName(IntPtr handle, string expected) {
+        var name = new StringBuilder(256);
+        int needed;
+        return handle != IntPtr.Zero && GetUserObjectInformation(handle, 2, name, name.Capacity * 2, out needed) &&
+            String.Equals(name.ToString(), expected, StringComparison.OrdinalIgnoreCase);
+    }
+
+    public static DesktopOwner ReadExplorerDesktop() {
+        // The Shell desktop window selects the taskbar-owning Explorer. Extra
+        // File Explorer windows/processes and other sessions are irrelevant.
+        if (!HasObjectName(GetProcessWindowStation(), "WinSta0") ||
+            !HasObjectName(GetThreadDesktop(GetCurrentThreadId()), "Default")) return null;
+        var shell = GetShellWindow();
+        uint pid, confirmed;
+        if (shell == IntPtr.Zero || GetWindowThreadProcessId(shell, out pid) == 0 || pid == 0) return null;
+        var process = OpenProcess(0x1000, false, pid); // PROCESS_QUERY_LIMITED_INFORMATION
+        if (process == IntPtr.Zero) return null;
+        try {
+            var image = new StringBuilder(32768);
+            int size = image.Capacity;
+            string expected = System.IO.Path.Combine(System.IO.Path.GetDirectoryName(Environment.SystemDirectory), "explorer.exe");
+            if (!QueryFullProcessImageName(process, 0, image, ref size) ||
+                !String.Equals(image.ToString(), expected, StringComparison.OrdinalIgnoreCase)) return null;
+            IntPtr token;
+            if (!OpenProcessToken(process, 8, out token)) return null; // TOKEN_QUERY
+            try {
+                uint session, elevated;
+                int needed;
+                if (!GetTokenInformation(token, 12, out session, 4, out needed) || // TokenSessionId
+                    !GetTokenInformation(token, 20, out elevated, 4, out needed) || // TokenElevation
+                    session == 0 || elevated != 0) return null;
+                using (var self = Process.GetCurrentProcess()) {
+                    if (session != self.SessionId) return null;
+                }
+                using (var identity = new WindowsIdentity(token)) {
+                    var sid = identity.User;
+                    if (sid == null || shell != GetShellWindow() ||
+                        GetWindowThreadProcessId(shell, out confirmed) == 0 || confirmed != pid) return null;
+                    return new DesktopOwner { Sid = sid.Value, Session = session };
+                }
+            } finally { CloseHandle(token); }
+        } finally { CloseHandle(process); }
+    }
 
     public static void CreatePrivateDirectory(string path, byte[] descriptor, bool assignVirtualOwner) {
         using (var identity = WindowsIdentity.GetCurrent(TokenAccessLevels.Query | TokenAccessLevels.AdjustPrivileges)) {
@@ -439,18 +530,205 @@ function Remove-RoostService([string] $Image) {
     throw 'Roost is marked for deletion but still registered. Close Services Manager and retry after Windows releases it; code and data were not deleted.'
 }
 
+function Get-RoostExplorerDesktop {
+    Initialize-RoostNative
+    return [RoostInstallerNative]::ReadExplorerDesktop()
+}
+
+function Resolve-RoostDesktopOwner([bool] $UseExplorer) {
+    if ($UseExplorer) {
+        $desktop = Get-RoostExplorerDesktop
+        if (-not $desktop) { throw 'Could not identify one unprivileged Explorer desktop in this Windows session.' }
+        Assert-RoostDesktopSid $desktop.Sid
+        return $desktop
+    }
+    # The advanced script is quiet by default. The native setup can only take
+    # this path if its already-elevated operator explicitly selects it.
+    $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
+    try { $sid = $identity.User.Value } finally { $identity.Dispose() }
+    Assert-RoostDesktopSid $sid
+    return @{ Sid = $sid; Session = 0 }
+}
+
+function Assert-RoostLimitedTasks([string] $Sid) {
+    # Task Scheduler ignores LeastPrivilege with UAC off or for built-in Administrator.
+    $enabled = [Microsoft.Win32.Registry]::LocalMachine.OpenSubKey('SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System')
+    try {
+        if ($null -eq $enabled -or $enabled.GetValue('EnableLUA', 1) -ne 1 -or $Sid -match '^S-1-5-21-.*-500$') {
+            throw 'Roost requires UAC and an account that supports limited scheduled tasks.'
+        }
+    } finally { if ($enabled) { $enabled.Dispose() } }
+}
+
+function Get-RoostTrayTaskName([bool] $Open) {
+    if ($Open) { return 'Roost Open Dashboard' }
+    return 'Roost Tray'
+}
+
+function New-RoostTrayTaskXml($Layout, [bool] $Open) {
+    $sid = $Layout.DesktopOwnerSid
+    Assert-RoostDesktopSid $sid
+    $name = Get-RoostTrayTaskName $Open
+    $trigger = if (-not $Open) { "<Triggers><LogonTrigger><UserId>$sid</UserId></LogonTrigger></Triggers>" } else { '' }
+    $arguments = if ($Open) { '<Arguments>--open</Arguments>' } else { '' }
+    $exe = [Security.SecurityElement]::Escape($Layout.Tray)
+    $working = [Security.SecurityElement]::Escape($Layout.Code)
+    # Task Scheduler recognizes expansions inside Exec fields, even when no
+    # argument is being passed to RunEx. Do not register a path with one.
+    if ($exe -match '\$\(' -or $working -match '\$\(' -or $exe.Contains('%') -or $working.Contains('%')) {
+        throw 'Roost tray requires a literal executable path without expansion markers.'
+    }
+    return @"
+<Task xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task" version="1.2">
+  <RegistrationInfo><Description>Roost Service desktop companion</Description><URI>\$name</URI></RegistrationInfo>
+  $trigger
+  <Principals><Principal id="DesktopOwner"><UserId>$sid</UserId><LogonType>InteractiveToken</LogonType><RunLevel>LeastPrivilege</RunLevel></Principal></Principals>
+  <Settings><MultipleInstancesPolicy>Parallel</MultipleInstancesPolicy><DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries><StopIfGoingOnBatteries>false</StopIfGoingOnBatteries><AllowStartOnDemand>true</AllowStartOnDemand><ExecutionTimeLimit>PT0S</ExecutionTimeLimit></Settings>
+  <Actions Context="DesktopOwner"><Exec><Command>$exe</Command>$arguments<WorkingDirectory>$working</WorkingDirectory></Exec></Actions>
+</Task>
+"@
+}
+
+function Get-RoostTaskFolder {
+    $scheduler = New-Object -ComObject 'Schedule.Service'
+    $scheduler.Connect()
+    return $scheduler.GetFolder('\')
+}
+
+function Get-RoostTrayTask($Folder, [bool] $Open) {
+    try { return $Folder.GetTask((Get-RoostTrayTaskName $Open)) }
+    catch { if ($_.Exception.GetBaseException().HResult -ne -2147024894) { throw } } # ERROR_FILE_NOT_FOUND
+}
+
+function ConvertTo-RoostTaskSid([string] $Identity) {
+    # Readback can normalize the SID into a DOMAIN\name, or vice versa.
+    if ($Identity -cmatch '^S-1-') { return [Security.Principal.SecurityIdentifier]::new($Identity).Value }
+    return [Security.Principal.NTAccount]::new($Identity).Translate([Security.Principal.SecurityIdentifier]).Value
+}
+
+function Assert-RoostTrayTask($Task, $Layout, [bool] $Open) {
+    $sddl = [Security.AccessControl.RawSecurityDescriptor]::new($Task.GetSecurityDescriptor(5)) # OWNER|DACL
+    $trusted = @('S-1-5-18', 'S-1-5-32-544')
+    if ($sddl.Owner.Value -notin $trusted -or $null -eq $sddl.DiscretionaryAcl -or $sddl.DiscretionaryAcl.Count -eq 0) {
+        throw 'Refusing unexpected owner or ACL on a Roost tray task.'
+    }
+    foreach ($ace in $sddl.DiscretionaryAcl) {
+        if ($ace -isnot [Security.AccessControl.CommonAce] -or $ace.AceType -ne 'AccessAllowed' -or $ace.SecurityIdentifier.Value -notin $trusted) {
+            throw 'Refusing unexpected owner or ACL on a Roost tray task.'
+        }
+    }
+    $spec = ([xml]$Task.Xml).DocumentElement
+    $exec = $spec.Actions.Exec
+    $principal = $spec.Principals.Principal
+    $expectedArgs = if ($Open) { '--open' } else { '' }
+    if ($spec.RegistrationInfo.Description -cne 'Roost Service desktop companion' -or
+        $spec.RegistrationInfo.URI -cne ('\' + (Get-RoostTrayTaskName $Open)) -or
+        $spec.Principals.SelectNodes('*').Count -ne 1 -or $principal.LogonType -cne 'InteractiveToken' -or
+        [string]$principal.RunLevel -cnotin @('', 'LeastPrivilege') -or
+        (ConvertTo-RoostTaskSid $principal.UserId) -cne $Layout.DesktopOwnerSid -or
+        $spec.Actions.SelectNodes('*').Count -ne 1 -or $exec.Command -cne $Layout.Tray -or
+        [string]$exec.Arguments -cne $expectedArgs -or $exec.WorkingDirectory -cne $Layout.Code -or
+        $spec.Settings.MultipleInstancesPolicy -cne 'Parallel' -or $spec.Settings.ExecutionTimeLimit -cne 'PT0S' -or
+        ($Open -and $spec.Triggers -and $spec.Triggers.SelectNodes('*').Count -ne 0) -or
+        (-not $Open -and (-not $spec.Triggers -or $spec.Triggers.SelectNodes('*').Count -ne 1 -or
+            $spec.Triggers.LogonTrigger.Enabled -ceq 'false' -or
+            (ConvertTo-RoostTaskSid $spec.Triggers.LogonTrigger.UserId) -cne $Layout.DesktopOwnerSid))) {
+        throw 'The scheduled task does not belong to this Roost installation.'
+    }
+}
+
+function Remove-RoostTrayTasks($Folder, $Layout, [bool[]] $Modes) {
+    $owned = @(foreach ($open in $Modes) {
+        $task = Get-RoostTrayTask $Folder $open
+        if ($task) {
+            Assert-RoostTrayTask $task $Layout $open
+            @{ Task = $task; Open = $open }
+        }
+    })
+    # Disable both before stopping, so neither a simultaneous logon nor the
+    # finish screen can start another instance during removal.
+    foreach ($entry in $owned) { $entry.Task.Enabled = $false }
+    foreach ($entry in $owned) {
+        try { $entry.Task.Stop(0) }
+        catch { if ($_.Exception.GetBaseException().HResult -ne -2147216629) { throw } } # SCHED_E_TASK_NOT_RUNNING
+        for ($i = 0; $i -lt 20 -and $entry.Task.GetInstances(0).Count -ne 0; $i++) { Start-Sleep -Milliseconds 250 }
+        if ($entry.Task.GetInstances(0).Count -ne 0) { throw 'The Roost tray did not stop; retry uninstallation.' }
+        $Folder.DeleteTask((Get-RoostTrayTaskName $entry.Open), 0)
+        if (Get-RoostTrayTask $Folder $entry.Open) { throw 'The Roost tray task was not removed.' }
+    }
+}
+
+function Invoke-RoostTrayTask($Layout, $Desktop, [bool] $Open) {
+    if ($Desktop.Session -eq 0) { return }
+    $current = Get-RoostExplorerDesktop
+    if (-not $current -or $current.Session -ne $Desktop.Session -or $current.Sid -cne $Desktop.Sid) {
+        throw 'The selected Explorer desktop is no longer available.'
+    }
+    Assert-RoostLimitedTasks $Desktop.Sid
+    $task = Get-RoostTrayTask (Get-RoostTaskFolder) $Open
+    Assert-RoostTrayTask $task $Layout $Open
+    if (-not $task.Enabled) { throw 'The Roost tray task is disabled.' }
+    # TASK_RUN_USE_SESSION_ID | TASK_RUN_USER_SID: do not run as the caller,
+    # or as whichever user happens to occupy a reused session ID.
+    [void]$task.RunEx($null, 12, [int]$Desktop.Session, $Desktop.Sid)
+}
+
+function Show-RoostFinish($Layout, $Desktop) {
+    Add-Type -AssemblyName 'System.Windows.Forms, Version=4.0.0.0, Culture=neutral, PublicKeyToken=b77a5c561934e089'
+    $form = [Windows.Forms.Form]::new()
+    try {
+        $form.Text = 'Roost Service Setup'
+        $form.StartPosition = 'CenterScreen'
+        $form.FormBorderStyle = 'FixedDialog'
+        $form.AutoSize = $true
+        $form.AutoSizeMode = 'GrowAndShrink'
+        $form.MaximizeBox = $false
+        $form.MinimizeBox = $false
+        $form.TopMost = $true
+        $layoutPanel = [Windows.Forms.FlowLayoutPanel]::new()
+        $layoutPanel.AutoSize = $true
+        $layoutPanel.FlowDirection = 'TopDown'
+        $layoutPanel.Padding = [Windows.Forms.Padding]::new(16)
+        $label = [Windows.Forms.Label]::new()
+        $label.AutoSize = $true
+        $label.Text = 'Roost is installed. Open the dashboard now, or use the Roost tray icon later.'
+        $buttons = [Windows.Forms.FlowLayoutPanel]::new()
+        $buttons.AutoSize = $true
+        $open = [Windows.Forms.Button]::new()
+        $open.AutoSize = $true
+        $open.Text = 'Open Roost'
+        $open.DialogResult = 'Yes'
+        $close = [Windows.Forms.Button]::new()
+        $close.AutoSize = $true
+        $close.Text = 'Close'
+        $close.DialogResult = 'Cancel'
+        $buttons.Controls.Add($open)
+        $buttons.Controls.Add($close)
+        $layoutPanel.Controls.Add($label)
+        $layoutPanel.Controls.Add($buttons)
+        $form.Controls.Add($layoutPanel)
+        $form.AcceptButton = $close
+        $form.CancelButton = $close
+        $form.ActiveControl = $close
+        if ($form.ShowDialog() -eq 'Yes') {
+            try { Invoke-RoostTrayTask $Layout $Desktop $true }
+            catch { [void][Windows.Forms.MessageBox]::Show('Could not open Roost on this desktop. Use the Roost tray icon after signing in again.', 'Roost Service Setup', 'OK', 'Warning') }
+        }
+    } finally { $form.Dispose() }
+}
+
 function Install-Roost($Layout, [string] $Package, [int] $Port, [bool] $PortSpecified, [string] $Snapshot, [string[]] $Origins, [bool] $OriginsSpecified) {
     if ($null -ne (Get-RoostServiceRegistration)) { throw 'Roost is already registered. This is a fresh installer, not an upgrade.' }
     foreach ($parent in @([IO.Path]::GetDirectoryName($Layout.Code), [IO.Path]::GetDirectoryName($Layout.State))) { Assert-RoostPath $parent $true }
     if ((Get-RoostAttributes $Layout.Code) -ne -1) { throw 'The fixed Roost Service program directory already exists; refusing to replace it.' }
     Assert-RoostPath $Package $true
-    foreach ($file in 'RoostService.exe', 'runtime\node.exe', 'backend\service.mjs', 'service-install.ps1', 'service-open.ps1') {
+    foreach ($file in 'RoostService.exe', 'RoostTray.exe', 'runtime\node.exe', 'backend\service.mjs', 'service-install.ps1') {
         Assert-RoostPath ([IO.Path]::Combine($Package, $file)) $false
     }
     foreach ($directory in 'runtime', 'backend') { Assert-RoostTree ([IO.Path]::Combine($Package, $directory)) }
 
     $sid = Get-RoostServiceSid
-    $codeAcl = Get-RoostDirectorySddl Code $sid
+    $codeAcl = Get-RoostDirectorySddl Code $sid $Layout.DesktopOwnerSid
     $stateAcl = Get-RoostDirectorySddl State $sid
     $dataAcl = Get-RoostDirectorySddl Data $sid
     $stateExists = (Get-RoostAttributes $Layout.State) -ne -1
@@ -468,6 +746,14 @@ function Install-Roost($Layout, [string] $Package, [int] $Port, [bool] $PortSpec
         if ($OriginsSpecified) { throw 'Existing settings.json was retained. Edit it explicitly while Roost is stopped to change its origins.' }
     }
     $validatedOrigins = @(Resolve-RoostOrigins $Port $Origins)
+    Assert-RoostDesktopSid $Layout.DesktopOwnerSid
+    Assert-RoostLimitedTasks $Layout.DesktopOwnerSid
+    $taskFolder = Get-RoostTaskFolder
+    $taskModes = @($true, $false) # Register on-demand first; the logon task is last.
+    foreach ($open in $taskModes) {
+        if (Get-RoostTrayTask $taskFolder $open) { throw 'A Roost tray task name is already in use.' }
+    }
+    $registeredTasks = @()
 
     $source = $null
     $codeCreated = $false
@@ -492,7 +778,7 @@ function Install-Roost($Layout, [string] $Package, [int] $Port, [bool] $PortSpec
             Set-RoostProgramOwner $target $true
             Copy-RoostTree ([IO.Path]::Combine($Package, $directory)) $target
         }
-        foreach ($file in 'RoostService.exe', 'service-install.ps1', 'service-open.ps1') {
+        foreach ($file in 'RoostService.exe', 'RoostTray.exe', 'service-install.ps1') {
             Copy-RoostFile ([IO.Path]::Combine($Package, $file)) ([IO.Path]::Combine($Layout.Code, $file))
         }
         Assert-RoostCodeTree $Layout.Code $codeAcl
@@ -517,10 +803,22 @@ function Install-Roost($Layout, [string] $Package, [int] $Port, [bool] $PortSpec
         [void](Invoke-RoostSc @('start', 'Roost'))
         $service = Microsoft.PowerShell.Management\Get-Service -Name Roost
         try { $service.WaitForStatus('Running', [TimeSpan]::FromSeconds(45)) } finally { $service.Dispose() }
+        foreach ($open in $taskModes) {
+            $xml = New-RoostTrayTaskXml $Layout $open
+            # TASK_CREATE | TASK_DONT_ADD_PRINCIPAL_ACE, TASK_LOGON_INTERACTIVE_TOKEN.
+            # No principal ACE, no credentials, no replacement of an existing task.
+            [void]$taskFolder.RegisterTask((Get-RoostTrayTaskName $open), $xml, 18,
+                $Layout.DesktopOwnerSid, $null, 3, 'O:BAG:BAD:P(A;;FA;;;SY)(A;;FA;;;BA)')
+            $registeredTasks += $open
+            $persistedTask = Get-RoostTrayTask $taskFolder $open
+            Assert-RoostTrayTask $persistedTask $Layout $open
+            if (-not $persistedTask.Enabled) { throw 'The Roost tray task is disabled after registration.' }
+        }
     } catch {
         if ($registered) {
             try {
                 $removal = Start-RoostRemoval $Layout $sid $settingsCreated
+                Remove-RoostTrayTasks $taskFolder $Layout $registeredTasks
                 Remove-RoostService $Layout.Image
                 $registered = $false
             } catch { $codeCreated = $false; Write-Warning 'Could not finish rolling back Roost registration. Retry with -Uninstall. Program files and settings were retained.' }
@@ -538,24 +836,35 @@ function Install-Roost($Layout, [string] $Package, [int] $Port, [bool] $PortSpec
         }
         throw
     } finally { if ($source) { $source.Dispose() } }
-    Write-Host 'Roost is installed and running. Run service-open.ps1 from an elevated Windows PowerShell session to open Roost.'
+    Write-Host 'Roost is installed and running.'
 }
 
 function Get-RoostRemovalMarker($Layout, [bool] $RemoveSettings) {
     $name = if ($RemoveSettings) { '.rollback-settings-pending' } else { '.uninstall-pending' }
+    if ($Layout.DesktopOwnerSid) { $name += '-' + $Layout.DesktopOwnerSid }
     return [IO.Path]::Combine($Layout.State, $name)
 }
 
 function Get-RoostPendingRemoval($Layout) {
     $markers = @(foreach ($removeSettings in @($false, $true)) {
-        $marker = Get-RoostRemovalMarker $Layout $removeSettings
-        if ((Get-RoostAttributes $marker) -ne -1) { @{ Marker = $marker; RemoveSettings = $removeSettings } }
+        $name = if ($removeSettings) { '.rollback-settings-pending' } else { '.uninstall-pending' }
+        foreach ($marker in [IO.Directory]::EnumerateFileSystemEntries($Layout.State, "$name*")) {
+            $leaf = [IO.Path]::GetFileName($marker)
+            if ($leaf -ceq $name) { $owner = '' }
+            elseif ($leaf.StartsWith($name + '-', [StringComparison]::Ordinal)) {
+                $owner = $leaf.Substring($name.Length + 1)
+                Assert-RoostDesktopSid $owner
+            } else { throw 'Unexpected Roost removal marker name.' }
+            @{ Marker = $marker; RemoveSettings = $removeSettings; DesktopOwnerSid = $owner }
+        }
     })
     if ($markers.Count -gt 1) { throw 'Conflicting Roost removal markers; no files were removed.' }
     if ($markers.Count -eq 1) { return $markers[0] }
 }
 
 function Assert-RoostRemoval($Layout, [string] $Sid, $Removal) {
+    if ([string]$Removal.DesktopOwnerSid -cne [string]$Layout.DesktopOwnerSid -or
+        $Removal.Marker -cne (Get-RoostRemovalMarker $Layout $Removal.RemoveSettings)) { throw 'Unexpected Roost removal owner.' }
     Assert-RoostDirectoryAcl $Layout.State (Get-RoostDirectorySddl State $Sid)
     Assert-RoostDirectoryAcl $Removal.Marker (Get-RoostDirectorySddl Removal $Sid)
     if ([IO.Directory]::GetFileSystemEntries($Removal.Marker).Length -ne 0) { throw 'Unexpected contents in the Roost uninstall marker.' }
@@ -563,13 +872,13 @@ function Assert-RoostRemoval($Layout, [string] $Sid, $Removal) {
 
 function Start-RoostRemoval($Layout, [string] $Sid, [bool] $RemoveSettings) {
     Assert-RoostServiceRegistration (Get-RoostServiceRegistration) $Layout.Image
-    Assert-RoostCodeTree $Layout.Code (Get-RoostDirectorySddl Code $Sid)
+    Assert-RoostCodeTree $Layout.Code (Get-RoostDirectorySddl Code $Sid $Layout.DesktopOwnerSid)
     Assert-RoostDirectoryAcl $Layout.State (Get-RoostDirectorySddl State $Sid)
     if (Get-RoostPendingRemoval $Layout) { throw 'Roost removal was already recorded.' }
     $marker = Get-RoostRemovalMarker $Layout $RemoveSettings
     Initialize-RoostNative
     New-RoostDirectory $marker (Get-RoostDirectorySddl Removal $Sid) $false
-    $removal = @{ Marker = $marker; RemoveSettings = $RemoveSettings }
+    $removal = @{ Marker = $marker; RemoveSettings = $RemoveSettings; DesktopOwnerSid = $Layout.DesktopOwnerSid }
     Assert-RoostRemoval $Layout $Sid $removal
     return $removal
 }
@@ -578,7 +887,7 @@ function Complete-RoostRemoval($Layout, [string] $Sid, $Removal) {
     Assert-RoostRemoval $Layout $Sid $Removal
     if ($null -ne (Get-RoostServiceRegistration)) { throw 'Roost is still registered; no program files were removed.' }
     $codeExists = (Get-RoostAttributes $Layout.Code) -ne -1
-    if ($codeExists) { Assert-RoostCodeTree $Layout.Code (Get-RoostDirectorySddl Code $Sid) }
+    if ($codeExists) { Assert-RoostCodeTree $Layout.Code (Get-RoostDirectorySddl Code $Sid $Layout.DesktopOwnerSid) }
     if ($Removal.RemoveSettings -and (Get-RoostAttributes $Layout.Settings) -ne -1) {
         Assert-RoostDirectoryAcl $Layout.Data (Get-RoostDirectorySddl Data $Sid)
         Assert-RoostPrivateFile $Layout.Settings $Sid
@@ -610,12 +919,19 @@ function Uninstall-Roost($Layout) {
     }
 
     if ($null -ne $registration) {
+        # Legacy packages have the exact unsuffixed ImagePath and no tray tasks.
+        if ($registration.Image -cmatch ('\A' + [regex]::Escape($fixed.Image) + ' --desktop-owner-sid (S-[0-9-]+)\z')) {
+            $Layout = Get-RoostLayout $Matches[1]
+        }
         Assert-RoostServiceRegistration $registration $Layout.Image
         if (-not $codeExists) { throw 'Roost program directory is missing; refusing to remove the registration.' }
-        Assert-RoostCodeTree $Layout.Code (Get-RoostDirectorySddl Code $sid)
+        Assert-RoostCodeTree $Layout.Code (Get-RoostDirectorySddl Code $sid $Layout.DesktopOwnerSid)
         if (-not $removal) { $removal = Start-RoostRemoval $Layout $sid $false }
         Assert-RoostRemoval $Layout $sid $removal
+        if ($Layout.DesktopOwnerSid) { Remove-RoostTrayTasks (Get-RoostTaskFolder) $Layout @($false, $true) }
         Remove-RoostService $Layout.Image
+    } elseif ($removal.DesktopOwnerSid) {
+        $Layout = Get-RoostLayout $removal.DesktopOwnerSid
     }
     Complete-RoostRemoval $Layout $sid $removal
     Write-Host 'Roost service and program files were removed. The household database was retained.'
@@ -625,5 +941,16 @@ if ($MyInvocation.InvocationName -ne '.') {
     Assert-RoostAdministrator
     $layout = Get-RoostLayout
     if ($Uninstall) { Uninstall-Roost $layout }
-    else { Install-Roost $layout $PSScriptRoot $Port ($PSBoundParameters.ContainsKey('Port')) $Snapshot $Origins ($PSBoundParameters.ContainsKey('Origins')) }
+    else {
+        if ($ShowFinish -and -not $UseExplorerDesktop) { throw 'The finish screen requires the Explorer desktop.' }
+        $desktop = Resolve-RoostDesktopOwner ([bool]$UseExplorerDesktop)
+        $layout = Get-RoostLayout $desktop.Sid
+        Install-Roost $layout $PSScriptRoot $Port ($PSBoundParameters.ContainsKey('Port')) $Snapshot $Origins ($PSBoundParameters.ContainsKey('Origins'))
+        try { Invoke-RoostTrayTask $layout $desktop $false }
+        catch { Write-Host 'Roost tray will start at the next sign-in.' }
+        if ($ShowFinish) {
+            try { Show-RoostFinish $layout $desktop }
+            catch { Write-Host 'Roost finish screen was unavailable.' }
+        }
+    }
 }

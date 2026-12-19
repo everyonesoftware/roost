@@ -5,7 +5,8 @@ param(
     [Parameter(Mandatory)] [string] $Version,
     [Parameter(Mandatory)] [string] $SetupHash,
     [Parameter(Mandatory)] [string] $ArchiveHash,
-    [Parameter(Mandatory)] [string] $Node
+    [Parameter(Mandatory)] [string] $Node,
+    [Parameter(Mandatory)] [string] $HandoffProbe
 )
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
@@ -17,6 +18,7 @@ if (-not $IsWindows -or -not [Environment]::Is64BitProcess -or
 }
 $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
 try {
+    $desktopOwner = $identity.User.Value
     $principal = [Security.Principal.WindowsPrincipal]::new($identity)
     if (-not $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
         throw 'The hosted SCM lifecycle requires an already elevated runner; no UAC fallback.'
@@ -42,9 +44,11 @@ $data = Join-Path $state 'data'
 $database = Join-Path $data 'roost.sqlite'
 $settings = Join-Path $data 'settings.json'
 $pending = Join-Path $data 'pending-owner-setup'
+$desktopGrant = Join-Path $data 'desktop-owner-grant.json'
 $hostExe = Join-Path $program 'RoostService.exe'
+$trayExe = Join-Path $program 'RoostTray.exe'
 $nodeExe = Join-Path $program 'runtime/node.exe'
-$image = '"{0}" --name Roost --data-dir "{1}"' -f $hostExe, $data
+$image = '"{0}" --name Roost --data-dir "{1}" --desktop-owner-sid {2}' -f $hostExe, $data, $desktopOwner
 $extract = Join-Path $Work 'install-input'
 # Do not rely on Test-Path alone: reject reparse entries even when the target is unavailable.
 foreach ($path in @($program, $state, $extract)) {
@@ -54,6 +58,10 @@ foreach ($path in @($program, $state, $extract)) {
 }
 if ((Test-Path -LiteralPath $servicePath) -or (Get-Service -Name Roost -ErrorAction SilentlyContinue)) {
     throw 'Refusing pre-existing Roost service registration.'
+}
+$taskNames = @('Roost Tray', 'Roost Open Dashboard')
+if (@(Get-ScheduledTask -TaskPath '\' | Where-Object TaskName -In $taskNames).Count) {
+    throw 'Refusing pre-existing Roost tasks.'
 }
 
 $browser = @(
@@ -102,6 +110,48 @@ function Invoke-Installer([string] $Operation, [string[]] $Arguments) {
 function Get-Listeners {
     # Enumerate first so no match is distinct from a failed provider query.
     Get-NetTCPConnection -State Listen -ErrorAction Stop
+}
+function Invoke-DesktopHandoff {
+    $start = [Diagnostics.ProcessStartInfo]::new($HandoffProbe)
+    $start.UseShellExecute = $false
+    $start.RedirectStandardOutput = $true
+    $start.RedirectStandardError = $true
+    $start.Environment['ROOST_TEST_INSTALLED_HANDOFF'] = '1'
+    $start.ArgumentList.Add('-test.run=^TestInstalledBrowserHandoff$')
+    $process = [Diagnostics.Process]::Start($start)
+    try {
+        $stdout = $process.StandardOutput.ReadToEndAsync()
+        $stderr = $process.StandardError.ReadToEndAsync()
+        if (-not $process.WaitForExit(15000)) { $process.Kill($true); throw 'The installed service handoff timed out.' }
+        if ($process.ExitCode -ne 0) { throw 'The installed service did not authorize the configured desktop account.' }
+        $output = $stdout.GetAwaiter().GetResult()
+        [void]$stderr.GetAwaiter().GetResult()
+        $matches = [regex]::Matches($output, '(?m)^ROOST_BROWSER_HANDOFF=(http://127\.0\.0\.1:[1-9][0-9]{0,4}/(?:#roost-setup=[0-9a-f]{64})?)\r?$')
+        if ($matches.Count -ne 1) { throw 'The desktop handoff did not return one valid local URL.' }
+        return $matches[0].Groups[1].Value
+    } finally { $process.Dispose() }
+}
+function Assert-TrayTasks {
+    foreach ($name in $taskNames) {
+        $task = Get-ScheduledTask -TaskName $name -TaskPath '\' -ErrorAction Stop
+        $taskXml = ([xml](Export-ScheduledTask -TaskName $name -TaskPath '\' -ErrorAction Stop)).DocumentElement
+        $principal = $taskXml.Principals.Principal
+        $user = if ($principal.UserId -like 'S-1-*') { $principal.UserId } else {
+            [Security.Principal.NTAccount]::new($principal.UserId).Translate([Security.Principal.SecurityIdentifier]).Value
+        }
+        $actions = @($task.Actions)
+        $triggerCount = $taskXml.SelectNodes("*[local-name()='Triggers']/*").Count
+        $logonTriggerCount = $taskXml.SelectNodes("*[local-name()='Triggers']/*[local-name()='LogonTrigger']").Count
+        $runLevel = $principal.SelectSingleNode("*[local-name()='RunLevel']")
+        $isOpen = $name -eq 'Roost Open Dashboard'
+        if ($user -cne $desktopOwner -or $principal.LogonType -cne 'InteractiveToken' -or
+            ($runLevel -and $runLevel.InnerText -cne 'LeastPrivilege') -or $actions.Count -ne 1 -or
+            $actions[0].Execute -ine $trayExe -or $task.State -eq 'Disabled' -or
+            ($isOpen -and ($actions[0].Arguments -cne '--open' -or $triggerCount -ne 0)) -or
+            (-not $isOpen -and ($actions[0].Arguments -or $triggerCount -ne 1 -or $logonTriggerCount -ne 1))) {
+            throw 'The installed tray tasks do not target the selected interactive account and executable.'
+        }
+    }
 }
 function Assert-RunningService {
     $configuration = Get-ItemProperty -LiteralPath $servicePath
@@ -178,14 +228,15 @@ try {
     Record "Candidate Setup EXE SHA-256: $SetupHash"
     Record "Verified canonical embedded service ZIP SHA-256: $ArchiveHash"
     $attempted = $true
-    Invoke-Installer 'install' @('--port', [string]$port)
+    Invoke-Installer 'install' @('--desktop-owner-current-user', '--port', [string]$port)
     $sid = $sid.Translate([Security.Principal.SecurityIdentifier]).Value
     $first = Assert-RunningService
-    foreach ($file in @('RoostService.exe', 'service-install.ps1', 'service-open.ps1', 'runtime/node.exe', 'backend/service.mjs', 'backend/web/accounts.js', 'backend/web/accounts.html')) {
+    Assert-TrayTasks
+    foreach ($file in @('RoostService.exe', 'RoostTray.exe', 'service-install.ps1', 'runtime/node.exe', 'backend/service.mjs', 'backend/web/accounts.js', 'backend/web/accounts.html')) {
         if ((Get-FileHash -LiteralPath (Join-Path $program $file) -Algorithm SHA256).Hash -cne
             (Get-FileHash -LiteralPath (Join-Path $extract $file) -Algorithm SHA256).Hash) { throw "Installed file differs from tested ZIP: $file" }
     }
-    Record 'Installed and running: automatic SCM startup, NT SERVICE\Roost process identity, packaged binaries and IPv4 loopback verified.'
+    Record 'Installed and running: automatic SCM startup, service identity, packaged binaries, IPv4 loopback and limited tray tasks verified.'
 
     $health = (Invoke-Api '/healthz' 200).Content | ConvertFrom-Json
     $page = (Invoke-Api '/' 200).Content
@@ -197,16 +248,20 @@ try {
     [void](Invoke-Api '/healthz' 403 $null @{ Host = 'not-roost.invalid'; 'X-Forwarded-Host' = "127.0.0.1:$port" })
     [void](Invoke-Api '/healthz' 403 $null @{ Origin = 'https://not-roost.invalid' })
     [void](Invoke-Api '/api/v1/dashboard' 401 $null @{ 'X-Forwarded-User' = $credentials.username })
-    [void](Invoke-Api '/api/v1/auth/setup' 403 $credentials)
-    [void](Invoke-Api '/api/v1/auth/setup' 403 ($credentials + @{ setup_code = '0' * 64 }))
-    $grant = [IO.File]::ReadAllText($pending)
-    if ($grant -cnotmatch '\A[0-9a-f]{64}\n\z') { throw 'The private owner grant did not have the expected format.' }
-    # Exercise the browser flow with the same fragment the elevated opener uses.
-    # Send the grant and synthetic password via stdin, not the process command line or evidence.
+    $localOrigin = @{ Origin = $baseUrl }
+    [void](Invoke-Api '/api/v1/auth/setup' 403 $credentials $localOrigin)
+    [void](Invoke-Api '/api/v1/auth/setup' 403 ($credentials + @{ setup_code = '0' * 64 }) $localOrigin)
+    $open = Invoke-DesktopHandoff
+    $prefix = $baseUrl + '/#roost-setup='
+    if (-not $open.StartsWith($prefix, [StringComparison]::Ordinal)) { throw 'The installed desktop handoff did not open owner setup on the configured port.' }
+    $grant = $open.Substring($prefix.Length)
+    [void](Invoke-Api '/api/v1/auth/setup' 403 ($credentials + @{ setup_code = $grant }))
+    # Exercise the browser flow using the same local pipe client as RoostTray.exe.
+    # Pass the grant and synthetic password in memory and via stdin, never in evidence.
     $fixture = @{
         helper = (Join-Path $PSScriptRoot 'browser-smoke.mjs'); browser = $browser;
         profile = (Join-Path $Work 'service-browser'); origin = $baseUrl;
-        grant = $grant.TrimEnd("`n"); credentials = $credentials
+        grant = $grant; credentials = $credentials
     } | ConvertTo-Json -Compress
     $browserCheck = @'
 import { pathToFileURL } from 'node:url';
@@ -214,12 +269,13 @@ const chunks = [];
 for await (const chunk of process.stdin) chunks.push(chunk);
 const f = JSON.parse(Buffer.concat(chunks).toString('utf8'));
 const { createOwnerInBrowser } = await import(pathToFileURL(f.helper));
-await createOwnerInBrowser(f.browser, f.profile, f.origin, f.grant, f.credentials, 'Windows service setup helper');
+await createOwnerInBrowser(f.browser, f.profile, f.origin, f.grant, f.credentials, 'Windows tray');
 '@
     $fixture | & $Node --input-type=module -e $browserCheck
     if ($LASTEXITCODE -ne 0) { throw "Installed browser setup failed ($LASTEXITCODE)." }
-    if (Test-Path -LiteralPath $pending) { throw 'Consumed owner grant was not removed.' }
-    [void](Invoke-Api '/api/v1/auth/setup' 409 ($credentials + @{ setup_code = $grant.TrimEnd("`n") }))
+    if ((Test-Path -LiteralPath $pending) -or (Test-Path -LiteralPath $desktopGrant)) { throw 'Consumed owner grant was not removed.' }
+    if ((Invoke-DesktopHandoff) -cne ($baseUrl + '/')) { throw 'Claimed Roost should open at the plain dashboard address.' }
+    [void](Invoke-Api '/api/v1/auth/setup' 409 ($credentials + @{ setup_code = $grant }) $localOrigin)
     $ownerId = Assert-OwnerSession $credentials
     if (-not $ownerId) { throw 'The initialized owner has no stable public ID.' }
     Record 'Installed browser owner setup, unauthorized and spoofed request rejection, one-time grant, and bearer sign-in verified.'
@@ -229,7 +285,8 @@ await createOwnerInBrowser(f.browser, f.profile, f.origin, f.grant, f.credential
     Start-Service -Name Roost
     $second = Assert-RunningService
     if ($second.HostId -eq $first.HostId -or $second.WorkerId -eq $first.WorkerId -or
-        (Test-Path -LiteralPath $pending) -or (Assert-OwnerSession $credentials) -ne $ownerId) {
+        (Test-Path -LiteralPath $pending) -or (Assert-OwnerSession $credentials) -ne $ownerId -or
+        (Invoke-DesktopHandoff) -cne ($baseUrl + '/')) {
         throw 'SCM restart did not preserve the original owner with a fresh process tree.'
     }
     $afterRestart = (Invoke-Api '/api/v1/auth/setup' 200).Content | ConvertFrom-Json
@@ -246,6 +303,7 @@ await createOwnerInBrowser(f.browser, f.profile, f.origin, f.grant, f.credential
     $removed = $true
     if ((Test-Path -LiteralPath $servicePath) -or (Get-Service -Name Roost -ErrorAction SilentlyContinue) -or
         (Test-Path -LiteralPath $program)) { throw 'Uninstall retained the service registration or program files.' }
+    if (@(Get-ScheduledTask -TaskPath '\' | Where-Object TaskName -In $taskNames).Count) { throw 'Uninstall retained the tray tasks.' }
     Assert-ListenerGone $second
     if ((Get-FileHash -LiteralPath $settings -Algorithm SHA256).Hash -cne $settingsHash) { throw 'Uninstall changed the retained settings.' }
     $dbCheck = @'

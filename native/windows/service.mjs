@@ -1,5 +1,5 @@
 // The service build places this file next to the compiled production backend.
-import { readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { readFileSync } from 'node:fs';
 import { isAbsolute, join } from 'node:path';
 import { startServer } from './main.js';
 import { configuredOrigins } from './origins.js';
@@ -24,20 +24,10 @@ async function run() {
   });
   // Ensure early input errors don't become unhandled during database startup.
   void stopped.catch(() => {});
-  const pendingFile = join(dir, 'pending-owner-setup');
-  const clearPending = () => rmSync(pendingFile, { force: true });
   const server = await startServer({
-    dbPath: join(dir, 'roost.sqlite'), port, origins, rotateSetupCode: true,
-    onOwnerSetup: () => {
-      try { clearPending(); }
-      catch { console.error('Roost could not remove the consumed owner setup grant'); }
-    },
+    dbPath: join(dir, 'roost.sqlite'), port, origins, windowsServiceOwnerSetup: true,
   });
   try {
-    // The production database initializer verified the private data directory.
-    // Remove before creating to avoid following stale links or replacing a hard link.
-    clearPending();
-    if (server.setupCode) writeFileSync(pendingFile, `${server.setupCode}\n`, { flag: 'wx', mode: 0o600 });
     process.stdout.write('ROOST_READY\n');
     await stopped;
   } finally {

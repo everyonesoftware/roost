@@ -28,16 +28,21 @@ const (
 
 const usage = `Roost Service Setup (Windows x64)
 
-  RoostSetup.exe [--quiet] [--port 1-65535]  Install a fresh service.
+  RoostSetup.exe [--quiet [--desktop-owner-current-user]] [--port 1-65535]
+                                            Install the service and tray.
   RoostSetup.exe --uninstall [--quiet]       Remove the service, keep its data.
   RoostSetup.exe --check-archive             Check the embedded ZIP; do not install.
   RoostSetup.exe --help                      Show this help.
 
 --quiet requires an already elevated terminal and shows no dialogs.
+--desktop-owner-current-user binds a quiet install to the elevated caller instead
+of the Explorer desktop. Use it only when that account should own Roost.
 `
 
 var shellExecuteEx = windows.NewLazySystemDLL("shell32.dll").NewProc("ShellExecuteExW")
 var messageBox = windows.NewLazySystemDLL("user32.dll").NewProc("MessageBoxW")
+
+const finishUnavailable = "Roost Service was installed and started. Open Roost from its tray icon."
 
 func main() { os.Exit(run(os.Args[1:])) }
 
@@ -93,7 +98,7 @@ func run(args []string) int {
 	} else {
 		fmt.Println("Roost Setup: " + message)
 	}
-	if !opts.quiet {
+	if !opts.quiet && (code != 0 || opts.uninstall || message == finishUnavailable) {
 		icon := uintptr(0x40) // MB_ICONINFORMATION
 		if code != 0 {
 			icon = 0x10
@@ -274,14 +279,19 @@ func trustedPowerShell(pins *pathPins) (root, system, powershell string, err err
 
 // Windows PowerShell can reconstruct PSModulePath at startup. Reset it before
 // executing any cmdlets from the package (or module lookups on its behalf).
-const powerShellBootstrap = `param([string] $Script, [string] $ModulePath, [switch] $Install, [switch] $Uninstall, [int] $Port)
+const powerShellBootstrap = `param([string] $Script, [string] $ModulePath, [switch] $Uninstall, [switch] $Quiet, [switch] $CurrentDesktopOwner, [int] $Port)
 $ErrorActionPreference = 'Stop'
 [Environment]::SetEnvironmentVariable('PSModulePath', $ModulePath, 'Process')
 $global:LASTEXITCODE = 0
 try {
   if ($Uninstall) { & $Script -Uninstall }
-  elseif ($PSBoundParameters.ContainsKey('Port')) { & $Script -Install -Port $Port }
-  else { & $Script -Install }
+  else {
+    $options = @{ Install = $true }
+    if (-not $Quiet) { $options.ShowFinish = $true }
+    if (-not $CurrentDesktopOwner) { $options.UseExplorerDesktop = $true }
+    if ($PSBoundParameters.ContainsKey('Port')) { $options.Port = $Port }
+    & $Script @options
+  }
 } catch {
   [Console]::Error.WriteLine(('ROOST_SETUP_DIAGNOSTIC:{0}:{1}' -f $_.Exception.GetType().Name, [int]$_.InvocationInfo.ScriptLineNumber))
   throw
@@ -300,9 +310,15 @@ func writeBootstrap(path string) error {
 
 func invokePowerShell(powershell, system, windowsRoot, temp, bootstrap, script string, opts options) (int, string) {
 	modules := filepath.Join(system, "WindowsPowerShell", "v1.0", "Modules")
-	args := []string{"-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "RemoteSigned", "-File", bootstrap, "-Script", script, "-ModulePath", modules, "-Install"}
+	args := []string{"-NoLogo", "-NoProfile", "-NonInteractive", "-STA", "-ExecutionPolicy", "RemoteSigned", "-File", bootstrap, "-Script", script, "-ModulePath", modules}
 	if opts.uninstall {
-		args[len(args)-1] = "-Uninstall"
+		args = append(args, "-Uninstall")
+	}
+	if opts.quiet {
+		args = append(args, "-Quiet")
+	}
+	if opts.currentDesktopOwner {
+		args = append(args, "-CurrentDesktopOwner")
 	}
 	if opts.port != "" {
 		args = append(args, "-Port", opts.port)
@@ -346,7 +362,10 @@ func invokePowerShell(powershell, system, windowsRoot, temp, bootstrap, script s
 			return 0, "Roost Service was uninstalled. Household data was retained."
 		}
 		if !opts.uninstall && bytes.Contains(output.data, []byte("Roost is installed and running.")) {
-			return 0, "Roost Service was installed and started. Run the installed service-open.ps1 as administrator to open Roost."
+			if bytes.Contains(output.data, []byte("Roost finish screen was unavailable.")) {
+				return 0, finishUnavailable
+			}
+			return 0, "Roost Service was installed and started."
 		}
 		return exitWait, "service-install.ps1 exited without confirming the operation"
 	case errors.As(err, &failure):
@@ -367,6 +386,9 @@ func summarizePowerShellFailure(output []byte) string {
 		{"Refusing unexpected owner or ACL", "the service script refused an unsafe owner or ACL"},
 		{"is marked for deletion but still registered", "Roost is marked for deletion; close Services Manager and retry"},
 		{"SCM operation '", "an operation against Windows Service Control Manager failed"},
+		{"Could not identify one unprivileged Explorer desktop", "could not identify one unprivileged Explorer desktop in this Windows session"},
+		{"A Roost tray task name is already in use", "a Roost tray task name is already in use; no task was replaced"},
+		{"Roost requires UAC and an account", "Roost requires UAC and an account that supports limited scheduled tasks"},
 	} {
 		if bytes.Contains(output, []byte(known.text)) {
 			return "service-install.ps1: " + known.report

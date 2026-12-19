@@ -2,6 +2,7 @@ package tray
 
 import (
 	"context"
+	"errors"
 	"os"
 	"syscall"
 	"testing"
@@ -20,6 +21,22 @@ func TestRunDoesNotStartAfterCancellation(t *testing.T) {
 func TestRunRejectsNonBrowserURL(t *testing.T) {
 	if err := Run(context.Background(), "file:///example", func() { t.Error("requested stop") }); err == nil {
 		t.Fatal("Run accepted a file URL")
+	}
+}
+
+func TestServiceMenuNamesIndependentTrayQuit(t *testing.T) {
+	menu, err := popupMenu(true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer destroyMenu.Call(menu)
+	getString := user32.NewProc("GetMenuStringW")
+	for command, want := range map[uintptr]string{openItem: "Open Roost", quitItem: "Quit tray"} {
+		var text [64]uint16
+		getString.Call(menu, command, uintptr(unsafe.Pointer(&text[0])), uintptr(len(text)), 0)
+		if got := syscall.UTF16ToString(text[:]); got != want {
+			t.Errorf("menu command %d = %q, want %q", command, got, want)
+		}
 	}
 }
 
@@ -68,6 +85,8 @@ func TestExplorerIconLifecycle(t *testing.T) {
 	for _, exit := range []string{"menu-open", "dialog-open", "quit-confirmed"} {
 		t.Run(exit, func(t *testing.T) { exerciseExplorerIcon(t, exit) })
 	}
+	t.Run("service-opens-and-quits-tray-only", func(t *testing.T) { exerciseExplorerIcon(t, "service") })
+	t.Run("service-waits-for-explorer-at-logon", func(t *testing.T) { exerciseExplorerIcon(t, "service-retry") })
 }
 
 func exerciseExplorerIcon(t *testing.T, exit string) {
@@ -75,14 +94,31 @@ func exerciseExplorerIcon(t *testing.T, exit string) {
 	defer cancel()
 	done := make(chan error, 1)
 	requested := make(chan struct{}, 1)
+	opened := make(chan struct{}, 3)
+	request := func() {
+		select {
+		case requested <- struct{}{}:
+		default:
+			t.Error("duplicate request to stop")
+		}
+	}
 	go func() {
-		done <- Run(ctx, "http://127.0.0.1:12345/", func() {
-			select {
-			case requested <- struct{}{}:
-			default:
-				t.Error("duplicate request to stop")
+		switch exit {
+		case "service":
+			done <- RunService(ctx, func() { opened <- struct{}{} }, request, true)
+		case "service-retry":
+			attempt := 0
+			attach := func(s *notificationArea) error {
+				attempt++
+				if attempt == 1 {
+					return errors.New("Explorer not ready yet at logon")
+				}
+				return s.add()
 			}
-		})
+			done <- run(ctx, func(uintptr) error { return nil }, request, true, false, attach)
+		default:
+			done <- Run(ctx, "http://127.0.0.1:12345/", request)
+		}
 	}()
 
 	user := syscall.NewLazyDLL("user32.dll")
@@ -138,6 +174,35 @@ func exerciseExplorerIcon(t *testing.T, exit string) {
 	}
 	post := user.NewProc("PostMessageW")
 	thread, _, _ := getThread.Call(id.Window, 0)
+	assertOpened := func() {
+		t.Helper()
+		select {
+		case <-opened:
+		case <-time.After(3 * time.Second):
+			t.Fatal("tray did not request the dashboard handoff")
+		}
+	}
+	if exit == "service" {
+		assertOpened() // installer --open
+		if ok, _, err := post.Call(id.Window, wmNotify, 0, 1<<16|ninKeySelect); ok == 0 {
+			t.Fatalf("post keyboard activation: %v", err)
+		}
+		assertOpened()
+	}
+	if exit == "service-retry" {
+		// A valid Explorer rectangle after the forced initial failure proves
+		// that the still-running process retried and installed the icon.
+		cancel()
+		select {
+		case err := <-done:
+			if err != nil || owner() != 0 {
+				t.Fatalf("retrying tray did not stop cleanly: %v", err)
+			}
+		case <-time.After(3 * time.Second):
+			t.Fatal("retrying tray did not stop")
+		}
+		return
+	}
 	openMenu := func() uintptr {
 		t.Helper()
 		if ok, _, e := post.Call(id.Window, 0x8001, 0, (1<<16)|0x007b); ok == 0 {
@@ -155,27 +220,44 @@ func exerciseExplorerIcon(t *testing.T, exit string) {
 		t.Fatalf("native menu item count = %d, want 2", count)
 	}
 	getString := user.NewProc("GetMenuStringW")
-	for i, want := range []string{"Roost", "Quit Roost…"} {
+	labels := []string{"Roost", "Quit Roost…"}
+	if exit == "service" {
+		labels = []string{"Open Roost", "Quit tray"}
+	}
+	for i, want := range labels {
 		var text [64]uint16
 		getString.Call(menu, uintptr(i), uintptr(unsafe.Pointer(&text[0])), uintptr(len(text)), 0x400 /* MF_BYPOSITION */)
 		if got := syscall.UTF16ToString(text[:]); got != want {
 			t.Errorf("native menu item %d = %q, want %q", i, got, want)
 		}
 	}
-	quitFromMenu := func(popup uintptr) uintptr {
+	choose := func(popup uintptr, keys ...uintptr) {
 		t.Helper()
-		for _, key := range []uintptr{0x28, 0x28, 0x0d} { // Down, Down, Enter
+		for _, key := range keys {
 			if ok, _, err := post.Call(popup, 0x0100 /* WM_KEYDOWN */, key, 1); ok == 0 {
 				t.Fatalf("post key %#x: %v", key, err)
 			}
 		}
+	}
+	quitFromMenu := func(popup uintptr) uintptr {
+		t.Helper()
+		choose(popup, 0x28, 0x28, 0x0d) // Down, Down, Enter
 		confirm := findThreadWindow(t, thread, "#32770")
 		if focused, _, _ := send.Call(confirm, 0x0400 /* DM_GETDEFID */, 0, 0); uint16(focused) != 2 {
 			t.Fatalf("confirmation default ID = %d, want Cancel", uint16(focused))
 		}
 		return confirm
 	}
-	if exit != "menu-open" {
+	if exit == "service" {
+		choose(threadMenu, 0x28, 0x0d)
+		assertOpened()
+		choose(openMenu(), 0x28, 0x28, 0x0d)
+		select {
+		case <-requested:
+		case <-time.After(3 * time.Second):
+			t.Fatal("Quit tray did not request companion shutdown")
+		}
+	} else if exit != "menu-open" {
 		confirm := quitFromMenu(threadMenu)
 		if exit == "quit-confirmed" {
 			send.Call(confirm, 0x0111 /* WM_COMMAND */, 2 /* IDCANCEL */, 0)

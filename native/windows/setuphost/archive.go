@@ -23,7 +23,7 @@ const (
 	installer    = "service-install.ps1"
 )
 
-var requiredFiles = [...]string{installer, "service-open.ps1", "RoostService.exe", "runtime/node.exe", "backend/service.mjs"}
+var requiredFiles = [...]string{installer, "RoostTray.exe", "RoostService.exe", "runtime/node.exe", "backend/service.mjs"}
 
 func setupArchive(r io.ReaderAt, size int64) (*zip.Reader, error) {
 	bad := errors.New("invalid or missing service ZIP overlay")
@@ -178,6 +178,7 @@ func unpackFile(f *zip.File, root *os.Root) error {
 
 type options struct {
 	help, check, uninstall, quiet bool
+	currentDesktopOwner           bool
 	port                          string
 }
 
@@ -200,6 +201,8 @@ func parseOptions(args []string) (options, error) {
 			opts.uninstall = true
 		case "--quiet":
 			opts.quiet = true
+		case "--desktop-owner-current-user":
+			opts.currentDesktopOwner = true
 		case "--port":
 			i++
 			if i >= len(args) {
@@ -214,7 +217,8 @@ func parseOptions(args []string) (options, error) {
 			return options{}, bad
 		}
 	}
-	if ((opts.help || opts.check) && len(seen) != 1) || (opts.uninstall && opts.port != "") {
+	if ((opts.help || opts.check) && len(seen) != 1) || (opts.uninstall && opts.port != "") ||
+		(opts.currentDesktopOwner && (!opts.quiet || opts.uninstall)) {
 		return options{}, bad
 	}
 	return opts, nil

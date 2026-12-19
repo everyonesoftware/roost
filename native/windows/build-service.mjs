@@ -50,11 +50,12 @@ try {
   await copyFile(join(windows, 'service.mjs'), join(backend, 'service.mjs'), constants.COPYFILE_EXCL);
   await copyFile(process.execPath, join(runtime, 'node.exe'), constants.COPYFILE_EXCL);
   await copyFile(join(dirname(process.execPath), 'LICENSE'), join(runtime, 'LICENSE'), constants.COPYFILE_EXCL);
-  for (const file of ['service-install.ps1', 'service-open.ps1', 'SERVICE.md']) {
+  for (const file of ['service-install.ps1', 'SERVICE.md']) {
     await copyFile(join(windows, file), join(staging, file), constants.COPYFILE_EXCL);
   }
-  run(go, ['build', '-trimpath', '-o', join(staging, 'RoostService.exe'), './servicehost'], windows,
-    { ...process.env, GOOS: 'windows', GOARCH: 'amd64', CGO_ENABLED: '0' });
+  const target = { ...process.env, GOOS: 'windows', GOARCH: 'amd64', CGO_ENABLED: '0' };
+  run(go, ['build', '-trimpath', '-o', join(staging, 'RoostService.exe'), './servicehost'], windows, target);
+  run(go, ['build', '-trimpath', '-ldflags=-H=windowsgui', '-o', join(staging, 'RoostTray.exe'), './trayapp'], windows, target);
   await rename(staging, output);
 } finally {
   await rm(staging, { recursive: true, force: true });

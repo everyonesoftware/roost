@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { randomBytes } from 'node:crypto';
 import { createServer } from 'node:net';
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
@@ -6,13 +7,50 @@ import { request } from 'node:http';
 import { copyFile, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import test from 'node:test';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
+import { runInNewContext } from 'node:vm';
 import { createOwnerInBrowser } from './browser-smoke.mjs';
+import { serviceAccountScript } from './setup-bridge.mjs';
 
 const source = new URL('./service.mjs', import.meta.url);
-const output = fileURLToPath(new URL('../../dist/roost-service.mjs', import.meta.url));
+const dist = process.env.ROOST_SERVICE_TEST_DIST ?? fileURLToPath(new URL('../../dist', import.meta.url));
+const output = join(dist, 'roost-service.mjs');
 const packaged = process.env.ROOST_SERVICE_PACKAGE;
 const owner = { username: 'service-owner', password: 'disposable service owner password' };
+
+test('service browser offers local tray setup but tells remote visitors to finish on the service host', async () => {
+  const source = await readFile(new URL('../../services/server/web/accounts.js', import.meta.url), 'utf8');
+  const script = serviceAccountScript(source);
+  const setupCode = randomBytes(32).toString('hex');
+  const local = 'http://127.0.0.1:8080';
+  const remote = 'https://roost.test:8443';
+  for (const [url, needsSetup, formHidden, copy] of [
+    [local, true, true, /Open Roost from its Windows tray icon/],
+    [`${local}/#roost-setup=${setupCode}`, true, false, /Choose a local username/],
+    [`${remote}/#roost-setup=${setupCode}`, true, true, /Finish owner setup on the Windows service host/],
+    [remote, false, false, /Use your local Roost account/],
+  ]) {
+    const nodes = new Map();
+    const getElementById = id => {
+      if (!nodes.has(id)) nodes.set(id, { addEventListener() {}, reset() {}, replaceChildren() {} });
+      return nodes.get(id);
+    };
+    const elements = { password: {}, setup_code: { remove() { delete elements.setup_code; } } };
+    getElementById('auth-form').elements = elements;
+    const location = new URL(url);
+    await runInNewContext(script, {
+      document: { getElementById, addEventListener() {}, querySelector() {} }, window: { addEventListener() {} },
+      location, TextEncoder, setInterval() {},
+      history: { replaceState(_state, _title, next) { location.href = new URL(next, location); } },
+      fetch: async path => path.endsWith('/setup') ? Response.json({ needs_setup: needsSetup, setup_code_required: needsSetup }) :
+        Response.json({}, { status: 401 }),
+    });
+    assert.equal(getElementById('auth-form').hidden, formHidden);
+    assert.match(getElementById('access-copy').textContent, copy);
+    assert.equal(location.hash, '');
+    assert.equal(elements.setup_code, undefined);
+  }
+});
 
 async function freePort() {
   const listener = createServer().listen(0, '127.0.0.1');
@@ -41,9 +79,9 @@ async function launch(children, dir, port) {
   }
   assert.equal(stdout, 'ROOST_READY\n', stderr || 'service did not signal readiness');
   const base = `http://127.0.0.1:${port}`;
-  const call = (path, data, token) => fetch(base + path, {
+  const call = (path, data, token, origin = base) => fetch(base + path, {
     method: data === undefined ? 'GET' : 'POST',
-    headers: { ...(data === undefined ? {} : { 'Content-Type': 'application/json' }),
+    headers: { ...(data === undefined ? {} : { 'Content-Type': 'application/json', ...(origin && { Origin: origin }) }),
       ...(token ? { Authorization: `Bearer ${token}` } : {}) },
     body: data === undefined ? undefined : JSON.stringify(data), signal: AbortSignal.timeout(5_000),
   });
@@ -55,13 +93,13 @@ async function launch(children, dir, port) {
   } };
 }
 
-function probe(port, headers) {
+function probe(port, headers, path = '/healthz', body) {
   return new Promise((resolve, reject) => {
-    const req = request({ hostname: '127.0.0.1', port, path: '/healthz', headers, timeout: 3000 }, res => {
+    const req = request({ hostname: '127.0.0.1', port, path, headers, method: body ? 'POST' : 'GET', timeout: 3000 }, res => {
       res.resume();
       resolve(res.statusCode);
     });
-    req.once('timeout', () => req.destroy(new Error('Probe timed out'))).once('error', reject).end();
+    req.once('timeout', () => req.destroy(new Error('Probe timed out'))).once('error', reject).end(body);
   });
 }
 
@@ -78,13 +116,13 @@ test('service starts the production listener, protects owner setup and preserves
   const dir = join(root, 'data');
   const port = await freePort();
   const snapshot = join(root, 'backup', 'roost.sqlite');
-  const { startServer } = await import('../../dist/main.js');
+  const { startServer } = await import(pathToFileURL(join(dist, 'main.js')).href);
   const sourceServer = await startServer({ dbPath: snapshot, port: 0, origins: [new URL('https://old-roost.test')] });
   await sourceServer.close();
   const oldGrant = sourceServer.setupCode;
   assert.ok(oldGrant, 'unclaimed source must have an existing setup grant');
   const originalSnapshot = await readFile(snapshot);
-  const { prepareDatabase } = await import('../../dist/storage.js');
+  const { prepareDatabase } = await import(pathToFileURL(join(dist, 'storage.js')).href);
   const destination = prepareDatabase(join(dir, 'roost.sqlite'));
   await writeFile(destination, originalSnapshot);
   const settings = join(dir, 'settings.json');
@@ -92,45 +130,74 @@ test('service starts the production listener, protects owner setup and preserves
   // Staging step mirrors the service package's colocated, compiled backend.
   if (!packaged) {
     await copyFile(source, output);
+    if (process.env.ROOST_TEST_BROWSER) {
+      assert.ok(process.env.ROOST_SERVICE_TEST_DIST, 'browser staging requires a separate compiled backend');
+      const script = new URL('../../services/server/web/accounts.js', import.meta.url);
+      await writeFile(join(dist, 'web', 'accounts.js'), serviceAccountScript(await readFile(script, 'utf8')));
+    }
   }
+  const setupPath = '/api/v1/auth/setup';
+  const pendingFile = join(dir, 'pending-owner-setup');
+  const grantFile = join(dir, 'desktop-owner-grant.json');
+  const local = `http://127.0.0.1:${port}`;
+  const writeGrant = (code, expiresAt) => writeFile(grantFile, JSON.stringify({ code, expiresAt }), { mode: 0o600 });
   let first = await launch(children, dir, port);
   assert.equal((await first.call('/healthz')).status, 200);
   assert.equal(await probe(port, { Host: 'roost.test:8443' }), 200);
   assert.equal(await probe(port, { Host: 'roost.test:8443', Origin: `http://127.0.0.1:${port}` }), 403);
   assert.equal(await probe(port, { Host: 'unexpected.test', 'X-Forwarded-Host': 'roost.test:8443' }), 403);
   assert.equal((await first.call('/api/v1/integrations/kasa/discover', {})).status, 401);
-  assert.equal((await first.call('/api/v1/auth/setup', owner)).status, 403);
-  const firstGrant = (await readFile(join(dir, 'pending-owner-setup'), 'utf8')).trim();
-  assert.match(firstGrant, /^[0-9a-f]{64}$/);
-  assert.equal(firstGrant === oldGrant, false, 'import must not reuse a setup grant from the previous server');
-  assert.equal((await first.call('/api/v1/auth/setup', { ...owner, setup_code: oldGrant })).status, 403);
+  assert.equal((await first.call(setupPath, owner)).status, 403);
+  assert.ok(await readFile(pendingFile, 'utf8') === 'pending\n', 'pending marker must not contain a credential');
+  await assert.rejects(readFile(grantFile), { code: 'ENOENT' });
+  assert.deepEqual(await (await first.call(setupPath)).json(), { needs_setup: true, setup_code_required: true });
+  assert.equal((await first.call(setupPath, { ...owner, setup_code: oldGrant })).status, 403);
   assert.ok(originalSnapshot.equals(await readFile(snapshot)), 'the source snapshot must stay unchanged');
+  const firstGrant = randomBytes(32).toString('hex');
+  await writeGrant(firstGrant, Date.now() + 60_000);
   await first.stop();
   first = await launch(children, dir, port);
-  const setup = (await readFile(join(dir, 'pending-owner-setup'), 'utf8')).trim();
-  assert.match(setup, /^[0-9a-f]{64}$/);
-  assert.equal(setup === firstGrant, false, 'a service restart must retire the previous grant');
-  assert.equal((await first.call('/api/v1/auth/setup', { ...owner, setup_code: firstGrant })).status, 403);
+  assert.equal(await readFile(pendingFile, 'utf8'), 'pending\n');
+  await assert.rejects(readFile(grantFile), { code: 'ENOENT' });
+  assert.equal((await first.call(setupPath, { ...owner, setup_code: firstGrant })).status, 403);
+  const setup = randomBytes(32).toString('hex');
+  const claim = { ...owner, setup_code: setup };
+  await writeGrant(setup, Date.now() - 1);
+  assert.equal((await first.call(setupPath, claim)).status, 403);
+  await writeFile(grantFile, '{');
+  assert.equal((await first.call(setupPath, claim)).status, 403);
+  await writeGrant(setup, Date.now() + 60_000);
+  assert.equal((await first.call(setupPath, { ...owner, setup_code: firstGrant })).status, 403);
+  assert.equal((await first.call(setupPath, claim, undefined, null)).status, 403);
+  const remoteBody = JSON.stringify(claim);
+  assert.equal(await probe(port, {
+    Host: 'roost.test:8443', Origin: 'https://roost.test:8443', Authorization: `Bearer ${setup}`,
+    'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(remoteBody),
+    'X-Forwarded-Host': new URL(local).host, 'X-Forwarded-Proto': 'http',
+  }, setupPath, remoteBody), 403);
   let result;
-  if (packaged && process.env.ROOST_TEST_BROWSER) {
-    await createOwnerInBrowser(process.env.ROOST_TEST_BROWSER, join(root, 'browser'), `http://127.0.0.1:${port}`,
-      setup, owner, 'Windows service setup helper');
+  if (process.env.ROOST_TEST_BROWSER) {
+    await createOwnerInBrowser(process.env.ROOST_TEST_BROWSER, join(root, 'browser'), local,
+      setup, owner, 'Windows tray icon');
     result = await first.call('/api/v1/auth/sign-in', owner);
     assert.equal(result.status, 200);
   } else {
-    result = await first.call('/api/v1/auth/setup', { ...owner, setup_code: setup });
+    result = await first.call(setupPath, claim);
     assert.equal(result.status, 201);
   }
   const token = result.headers.get('x-roost-session');
   assert.ok(token);
-  await assert.rejects(readFile(join(dir, 'pending-owner-setup')), { code: 'ENOENT' });
+  await assert.rejects(readFile(pendingFile), { code: 'ENOENT' });
+  await assert.rejects(readFile(grantFile), { code: 'ENOENT' });
+  assert.equal((await first.call(setupPath, claim)).status, 409);
   // A deliberately invalid address can't trigger physical network activity. A
   // 422 proves we reached the live Kasa input gate rather than preview's 501.
   assert.equal((await first.call('/api/v1/integrations/kasa/discover', { address: '127.0.0.1' }, token)).status, 422);
   await first.stop();
   const second = await launch(children, dir, port);
-  assert.deepEqual(await (await second.call('/api/v1/auth/setup')).json(), { needs_setup: false });
-  await assert.rejects(readFile(join(dir, 'pending-owner-setup')), { code: 'ENOENT' });
+  assert.deepEqual(await (await second.call(setupPath)).json(), { needs_setup: false });
+  await assert.rejects(readFile(pendingFile), { code: 'ENOENT' });
+  await assert.rejects(readFile(grantFile), { code: 'ENOENT' });
   assert.equal((await second.call('/api/v1/auth/sign-in', owner)).status, 200);
   await second.stop();
 });

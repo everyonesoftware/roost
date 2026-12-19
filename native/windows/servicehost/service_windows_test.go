@@ -203,7 +203,7 @@ func TestDataDirRequiredAndAbsolute(t *testing.T) {
 		}
 	}
 	abs := t.TempDir()
-	if o := parseOptions([]string{"--name", "Roost Fixture", "--data-dir", abs}); o.failure != nil || o.name != "Roost Fixture" || o.dataDir != abs {
+	if o := parseOptions([]string{"--name", "Roost Fixture", "--data-dir", abs, "--desktop-owner-sid", "S-1-5-21-100-200-300-1001"}); o.failure != nil || o.name != "Roost Fixture" || o.dataDir != abs {
 		t.Fatal("valid options were rejected or changed")
 	}
 }

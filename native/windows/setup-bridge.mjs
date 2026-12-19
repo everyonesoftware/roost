@@ -50,21 +50,30 @@ if (location.hash.startsWith('#roost-setup=')) {
 }
 
 // Service mode uses the production auth UI, including remembered HTTPS sign-in.
-// Only first-owner bootstrapping changes: the elevated launcher supplies a grant.
+// Only first-owner bootstrapping changes: the local Windows tray supplies a grant.
 export function serviceAccountScript(source) {
   source = source.replaceAll('\r\n', '\n');
-  source = replaceOnce(source, 'const setupCode = authForm.elements.setup_code;', `let ownerSetupGrant = '';
+  source = replaceOnce(source, 'const setupCode = authForm.elements.setup_code;', `authForm.elements.setup_code.remove();
+const desktopSetupOrigin = location.protocol === 'http:' && location.hostname === '127.0.0.1';
+let ownerSetupGrant = '';
 if (location.hash.startsWith('#roost-setup=')) {
-  if (location.protocol === 'http:' && location.hostname === '127.0.0.1') {
+  if (desktopSetupOrigin) {
     ownerSetupGrant = /^#roost-setup=([0-9a-f]{64})$/.exec(location.hash)?.[1] || '';
   }
   history.replaceState(null, '', location.pathname + location.search);
 }`);
+  // Keep the document's no-referrer default. The same-origin claim must still
+  // send its local Origin; make that request's policy explicit across browsers.
+  source = replaceOnce(source, '    ...(body && {body: JSON.stringify(body)}),', `    ...(body && {body: JSON.stringify(body)}),
+    ...(path === 'auth/setup' && method === 'POST' && {referrerPolicy: 'same-origin'}),`);
+  source = replaceOnce(source, '    const remoteSetup = setup && status.setup_code_required === true;\n', '');
   source = replaceOnce(source, `    el('setup-code').hidden = setupCode.disabled = !remoteSetup;
     setupCode.required = remoteSetup;
     if (!remoteSetup) setupCode.value = '';`, `    if (!setup) ownerSetupGrant = '';
-    authForm.hidden = remoteSetup && !ownerSetupGrant;
-    if (authForm.hidden) text('access-copy', 'Open Roost from the Windows service setup helper to create the owner account.');`);
+    authForm.hidden = setup && !ownerSetupGrant;
+    if (authForm.hidden) text('access-copy', desktopSetupOrigin
+      ? 'Open Roost from its Windows tray icon to create the owner account.'
+      : 'Finish owner setup on the Windows service host before signing in here.');`);
   source = replaceOnce(source, `    if (setup && !setupCode.disabled) {
       credentials.setup_code = setupCode.value.trim();
       setupCode.value = '';

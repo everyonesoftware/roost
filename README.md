@@ -4,7 +4,7 @@ Roost is a local-first smart-home server with a browser dashboard and a versione
 
 ## Windows service
 
-For a Windows host, use the [Windows service instructions](native/windows/SERVICE.md). The service starts before sign-in, supports real Kasa devices, and does not require Docker. The old simulation-only tray installer is not the Windows service.
+For a Windows host, use the [Windows service instructions](native/windows/SERVICE.md). The service starts before sign-in, supports real Kasa devices, and does not require Docker. Its tray companion opens the dashboard in your browser.
 
 ## Run locally
 

@@ -19,7 +19,7 @@ type fixtureEntry struct {
 
 var serviceFixture = []fixtureEntry{
 	{"service-install.ps1", 0, "script fixture, not executed"},
-	{"service-open.ps1", 0, "open"},
+	{"RoostTray.exe", 0, "tray"},
 	{"RoostService.exe", 0, "fake PE"},
 	{"runtime/node.exe", 0, "fake node"},
 	{"backend/service.mjs", 0, "fixture"},
@@ -141,20 +141,28 @@ func TestArchiveRejectsBadFramingAndCRC(t *testing.T) {
 	}
 }
 
-func TestArchiveRequiresInstaller(t *testing.T) {
-	z, err := fixtureArchive(t, makeFixture(t, serviceFixture[1:]))
-	if err == nil && unpack(z, nil) == nil {
-		t.Fatal("accepted package without installer")
+func TestArchiveRequiresInstallerAndTray(t *testing.T) {
+	for _, missing := range []string{"service-install.ps1", "RoostTray.exe"} {
+		entries := []fixtureEntry{{"service-open.ps1", 0, "retired open helper"}}
+		for _, file := range serviceFixture {
+			if file.name != missing {
+				entries = append(entries, file)
+			}
+		}
+		z, err := fixtureArchive(t, makeFixture(t, entries))
+		if err == nil && unpack(z, nil) == nil {
+			t.Errorf("accepted package without %s", missing)
+		}
 	}
 }
 
 func TestSetupOptions(t *testing.T) {
-	for _, args := range [][]string{{"--port", "0"}, {"--port", "65536"}, {"--port", "+8080"}, {"--port", "8080", "--uninstall"}, {"--check-archive", "--uninstall"}, {"--quiet", "--quiet"}, {"--bogus"}, {"--port"}} {
+	for _, args := range [][]string{{"--port", "0"}, {"--port", "65536"}, {"--port", "+8080"}, {"--port", "8080", "--uninstall"}, {"--check-archive", "--uninstall"}, {"--quiet", "--quiet"}, {"--bogus"}, {"--port"}, {"--desktop-owner-current-user"}, {"--quiet", "--uninstall", "--desktop-owner-current-user"}} {
 		if _, err := parseOptions(args); err == nil {
 			t.Errorf("accepted %q", args)
 		}
 	}
-	for _, args := range [][]string{nil, {"--help"}, {"--uninstall", "--quiet"}, {"--check-archive"}, {"--quiet", "--port", "9999"}} {
+	for _, args := range [][]string{nil, {"--help"}, {"--uninstall", "--quiet"}, {"--check-archive"}, {"--quiet", "--port", "9999"}, {"--quiet", "--desktop-owner-current-user"}} {
 		if _, err := parseOptions(args); err != nil {
 			t.Errorf("rejected %q: %v", args, err)
 		}

@@ -14,7 +14,7 @@ const maxStub = 16 * 1024 * 1024;
 const setupMagic = Buffer.from('ROOSTSERVICEZIP1', 'ascii');
 const footerSize = 8 + setupMagic.length;
 const required = new Set([
-  'RoostService.exe', 'SERVICE.md', 'service-install.ps1', 'service-open.ps1',
+  'RoostService.exe', 'RoostTray.exe', 'SERVICE.md', 'service-install.ps1',
   'runtime/node.exe', 'runtime/LICENSE',
   'backend/service.mjs', 'backend/package.json', 'backend/package-lock.json',
   'backend/main.js', 'backend/home.js', 'backend/http.js', 'backend/kasa-home.js', 'backend/kasa.js',
@@ -170,7 +170,10 @@ function inspectZip(zip, version) {
   for (const [index, entry] of members.entries()) {
     const bytes = readMember(zip, entry, members[index + 1]?.offset ?? start);
     if (required.has(entry.name)) assert.ok(bytes.length > 0, `Empty required service ZIP entry: ${entry.name}`);
-    if (entry.name === 'RoostService.exe' || entry.name === 'runtime/node.exe') checkExecutable(bytes, entry.name);
+    if (entry.name === 'RoostService.exe' || entry.name === 'runtime/node.exe' || entry.name === 'RoostTray.exe') {
+      const { pe } = checkExecutable(bytes, entry.name);
+      if (entry.name === 'RoostTray.exe') assert.equal(bytes.readUInt16LE(pe + 24 + 68), 2, 'RoostTray.exe must be a Windows GUI executable');
+    }
     if (entry.name === 'backend/web/accounts.html') {
       const versions = [...bytes.toString().matchAll(/<meta name="roost-version" content="([^"<>]*)">/g)].map(match => match[1]);
       assert.deepEqual(versions, [version], 'Incorrect embedded release version in service dashboard');

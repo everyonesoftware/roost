@@ -2,7 +2,7 @@ import { createServer } from 'node:http';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { once } from 'node:events';
-import { existsSync, mkdirSync, readFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join, resolve, dirname } from 'node:path';
 import { pathToFileURL } from 'node:url';
@@ -79,7 +79,7 @@ async function send(out:ServerResponse, method:string|undefined, response:Respon
   out.end(method==='HEAD'?undefined:body);
 }
 
-export async function startServer({dbPath,port,origins=[],kasaAdapter=createKasaAdapter(),onOwnerSetup,rotateSetupCode=false}: {dbPath:string;port:number;origins?:readonly URL[];kasaAdapter?:KasaAdapter;onOwnerSetup?:()=>void;rotateSetupCode?:boolean}) {
+export async function startServer({dbPath,port,origins=[],kasaAdapter=createKasaAdapter(),windowsServiceOwnerSetup=false}: {dbPath:string;port:number;origins?:readonly URL[];kasaAdapter?:KasaAdapter;windowsServiceOwnerSetup?:boolean}) {
   const allowed=new Map(origins.map(origin=>[origin.host,origin]));
   const files=assets();
   // Better Auth can hold an asynchronous transaction on its connection. Never
@@ -115,13 +115,36 @@ export async function startServer({dbPath,port,origins=[],kasaAdapter=createKasa
     if(db.isOpen)db.close();
   };
   try {
+    const desktopSetup = windowsServiceOwnerSetup ? {
+      grantFile:join(dirname(path),'desktop-owner-grant.json'),
+      pendingFile:join(dirname(path),'pending-owner-setup'),
+    } : undefined;
+    if (desktopSetup) {
+      // The data directory was verified by prepareDatabase. Retire any broker
+      // grant left by the previous process before accepting HTTP requests.
+      for (const file of [desktopSetup.grantFile,desktopSetup.pendingFile]) rmSync(file,{force:true});
+    }
     const listening=once(server,'listening'); server.listen(port,loopback); await listening;
     actualPort=(server.address() as AddressInfo).port;
+    const localOrigin=new URL(`http://${loopback}:${actualPort}`);
     const url=origins[0]?.origin ?? `http://${loopback}:${actualPort}`;
+    if (desktopSetup && allowed.get(localOrigin.host)?.origin!==localOrigin.origin) {
+      throw new Error('Windows service owner setup requires the exact HTTP listener origin');
+    }
     db.exec(`PRAGMA busy_timeout=3000; PRAGMA secure_delete=ON; CREATE TABLE IF NOT EXISTS records(kind TEXT NOT NULL,id TEXT NOT NULL,body BLOB NOT NULL,PRIMARY KEY(kind,id)) WITHOUT ROWID;`);
     authDb=new DatabaseSync(path);
     authDb.exec('PRAGMA busy_timeout=3000; PRAGMA secure_delete=ON');
-    const auth=await createLocalAuth(authDb,url,db,origins.map(origin=>origin.origin),rotateSetupCode);
+    const auth=await createLocalAuth(authDb,url,db,origins.map(origin=>origin.origin),desktopSetup && {
+      origin:localOrigin.origin, grantFile:desktopSetup.grantFile,
+      onClaim:()=>{
+        // Retire the marker first so the broker stops issuing new grants.
+        for (const file of [desktopSetup.pendingFile,desktopSetup.grantFile]) {
+          try { rmSync(file,{force:true}); }
+          catch { console.error('Roost could not clear a desktop owner setup file'); }
+        }
+      },
+    });
+    if (desktopSetup && auth.needsOwnerSetup()) writeFileSync(desktopSetup.pendingFile,'pending\n',{flag:'wx',mode:0o600});
     const localKasa=kasa=kasaHome(db,kasaAdapter);
     handle=async(req,peer)=>{
       const path=new URL(req.url).pathname, read=req.method==='GET'||req.method==='HEAD';
@@ -129,17 +152,14 @@ export async function startServer({dbPath,port,origins=[],kasaAdapter=createKasa
       const asset=files.get(path);
       if(asset&&read)return new Response(asset.body,{headers:{'Content-Type':`${asset.kind}; charset=utf-8`,'Content-Security-Policy':csp,'Referrer-Policy':'no-referrer'}});
       const authResponse=await auth.route(req,path,peer);
-      if(authResponse){
-        if(path==='/api/v1/auth/setup'&&req.method==='POST'&&authResponse.status===201)onOwnerSetup?.();
-        return authResponse;
-      }
+      if(authResponse)return authResponse;
       if(!path.startsWith('/api/v1/'))return json({error:'Not found'},404);
       const session=await auth.session(req);
       const kasaResponse=await localKasa.route(req,path,session,()=>auth.session(req));
       if(kasaResponse)return kasaResponse;
       return await routeHome(db,req)??json({error:'Not found'},404);
     };
-    return {url, port:actualPort, close:shutdown, setupCode:origins.length ? pendingSetupCode(db) : undefined};
+    return {url, port:actualPort, close:shutdown, setupCode:!desktopSetup && origins.length ? pendingSetupCode(db) : undefined};
   } catch(error) {await shutdown();throw error;}
 }
 

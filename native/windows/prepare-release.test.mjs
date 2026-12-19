@@ -34,7 +34,7 @@ function refused(result, message) {
   assert.match(result.stderr, message);
 }
 
-function pe(machine = 0x8664) {
+function pe(machine = 0x8664, subsystem = 3) {
   const bytes = Buffer.alloc(1024);
   bytes.write('MZ');
   bytes.writeUInt32LE(64, 60);
@@ -45,6 +45,7 @@ function pe(machine = 0x8664) {
   bytes.writeUInt16LE(2, 86);
   bytes.writeUInt16LE(0x20b, 88);
   bytes.writeUInt32LE(512, 148); // SizeOfHeaders
+  bytes.writeUInt16LE(subsystem, 156);
   bytes.writeUInt32LE(512, 344); // first section SizeOfRawData
   bytes.writeUInt32LE(512, 348); // first section PointerToRawData
   return bytes;
@@ -54,7 +55,7 @@ function payload() {
   return [
     ['RoostService.exe', pe()], ['runtime/node.exe', pe()], ['runtime/LICENSE', 'Node license'],
     ['SERVICE.md', '# Roost Windows Service'], ['service-install.ps1', 'param([switch]$Install, [switch]$Uninstall)'],
-    ['service-open.ps1', 'Write-Output Roost'],
+    ['RoostTray.exe', pe(0x8664, 2)],
     ...['service.mjs', 'main.js', 'home.js', 'http.js', 'kasa-home.js', 'kasa.js', 'local-auth.js', 'origins.js', 'port.js', 'storage.js', 'web/accounts.js', 'web/accounts.css'].map(name => [`backend/${name}`, 'fixture']),
     ['backend/package.json', '{"name":"roost","type":"module","dependencies":{"better-auth":"1.0.0"}}'],
     ['backend/package-lock.json', '{}'],

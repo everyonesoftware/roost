@@ -117,11 +117,11 @@ try {
         $env:TEMP = $env:TMP = $testTemp
         # Run packages serially; the SCM fixtures have short child startup
         # deadlines, and other packages also spawn native processes.
-        & $env:ROOST_GO -C $PSScriptRoot test -p 1 -count=1 ./servicehost ./setuphost
+        & $env:ROOST_GO -C $PSScriptRoot test -p 1 -count=1 ./servicehost ./setuphost ./handoff ./tray ./trayapp
     } finally {
         $env:TEMP, $env:TMP = $oldTemp, $oldTmp
     }
-    & $env:ROOST_GO -C $PSScriptRoot vet ./servicehost ./setuphost
+    & $env:ROOST_GO -C $PSScriptRoot vet ./servicehost ./setuphost ./handoff ./tray ./trayapp
 
     $candidateDir = Join-Path $work 'candidate'
     New-Item -ItemType Directory $candidateDir | Out-Null
@@ -183,11 +183,13 @@ try {
 
     $lifecycle = 'local-pack-only'
     if ($hosted) {
+        $handoffProbe = Join-Path $work 'tray-handoff.test.exe'
+        & $env:ROOST_GO -C $PSScriptRoot test -c -o $handoffProbe ./trayapp
         # A separate process gives the entire disposable native lifecycle a hard time limit.
         $pwsh = [Diagnostics.ProcessStartInfo]::new((Join-Path $PSHOME 'pwsh.exe'))
         $pwsh.UseShellExecute = $false
         foreach ($arg in @('-NoProfile', '-NonInteractive', '-File', (Join-Path $PSScriptRoot 'service-installer-smoke.ps1'),
-                $candidate, $work, $evidence, $version, $candidateHash, $archiveHash, $node)) {
+                $candidate, $work, $evidence, $version, $candidateHash, $archiveHash, $node, $handoffProbe)) {
             $pwsh.ArgumentList.Add($arg)
         }
         $smoke = [Diagnostics.Process]::Start($pwsh)
