@@ -278,9 +278,14 @@ const powerShellBootstrap = `param([string] $Script, [string] $ModulePath, [swit
 $ErrorActionPreference = 'Stop'
 [Environment]::SetEnvironmentVariable('PSModulePath', $ModulePath, 'Process')
 $global:LASTEXITCODE = 0
-if ($Uninstall) { & $Script -Uninstall }
-elseif ($PSBoundParameters.ContainsKey('Port')) { & $Script -Install -Port $Port }
-else { & $Script -Install }
+try {
+  if ($Uninstall) { & $Script -Uninstall }
+  elseif ($PSBoundParameters.ContainsKey('Port')) { & $Script -Install -Port $Port }
+  else { & $Script -Install }
+} catch {
+  [Console]::Error.WriteLine(('ROOST_SETUP_DIAGNOSTIC:{0}:{1}' -f $_.Exception.GetType().Name, [int]$_.InvocationInfo.ScriptLineNumber))
+  throw
+}
 exit $LASTEXITCODE
 `
 
@@ -309,6 +314,23 @@ func invokePowerShell(powershell, system, windowsRoot, temp, bootstrap, script s
 		"ComSpec=" + filepath.Join(system, "cmd.exe"), "PATH=" + system + ";" + windowsRoot,
 		"PSModulePath=" + temp,
 		"TEMP=" + temp, "TMP=" + temp, "OS=Windows_NT", "PROCESSOR_ARCHITECTURE=AMD64",
+	}
+	for _, folder := range []struct {
+		key string
+		id  *windows.KNOWNFOLDERID
+	}{
+		{"ProgramFiles", windows.FOLDERID_ProgramFilesX64},
+		{"ProgramData", windows.FOLDERID_ProgramData},
+		{"ALLUSERSPROFILE", windows.FOLDERID_ProgramData},
+		{"USERPROFILE", windows.FOLDERID_Profile},
+		{"LOCALAPPDATA", windows.FOLDERID_LocalAppData},
+		{"APPDATA", windows.FOLDERID_RoamingAppData},
+	} {
+		path, err := windows.KnownFolderPath(folder.id, windows.KF_FLAG_DONT_VERIFY)
+		if err != nil {
+			return exitStart, "could not resolve trusted Windows folder " + folder.key + winErrorNumber(err)
+		}
+		cmd.Env = append(cmd.Env, folder.key+"="+path)
 	}
 	cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true, CreationFlags: windows.CREATE_NO_WINDOW}
 	var output limitedOutput
@@ -349,6 +371,16 @@ func summarizePowerShellFailure(output []byte) string {
 	} {
 		if bytes.Contains(output, []byte(known.text)) {
 			return "service-install.ps1: " + known.report
+		}
+	}
+	for _, line := range bytes.Split(output, []byte{'\n'}) {
+		detail, ok := strings.CutPrefix(strings.TrimSpace(string(line)), "ROOST_SETUP_DIAGNOSTIC:")
+		kind, number, colon := strings.Cut(detail, ":")
+		if ok && colon && len(number) > 0 && len(number) <= 4 && strings.IndexFunc(number, func(r rune) bool { return r < '0' || r > '9' }) < 0 {
+			switch kind {
+			case "RuntimeException", "InvalidOperationException", "MethodInvocationException", "CommandNotFoundException", "UnauthorizedAccessException", "IOException", "ParameterBindingException", "ArgumentException", "Win32Exception":
+				return "service-install.ps1 failed: " + kind + " at line " + number
+			}
 		}
 	}
 	return "service-install.ps1 failed; no raw PowerShell output was emitted"
