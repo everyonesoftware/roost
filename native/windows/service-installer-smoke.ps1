@@ -1,8 +1,9 @@
 param(
-    [Parameter(Mandatory)] [string] $Archive,
+    [Parameter(Mandatory)] [string] $Setup,
     [Parameter(Mandatory)] [string] $Work,
     [Parameter(Mandatory)] [string] $Evidence,
     [Parameter(Mandatory)] [string] $Version,
+    [Parameter(Mandatory)] [string] $SetupHash,
     [Parameter(Mandatory)] [string] $ArchiveHash,
     [Parameter(Mandatory)] [string] $Node
 )
@@ -23,14 +24,15 @@ try {
 } finally { $identity.Dispose() }
 
 $Work = (Resolve-Path -LiteralPath $Work).Path
-$Archive = (Resolve-Path -LiteralPath $Archive).Path
+$Setup = (Resolve-Path -LiteralPath $Setup).Path
 $Evidence = (Resolve-Path -LiteralPath $Evidence).Path
 $temp = (Resolve-Path -LiteralPath $env:RUNNER_TEMP).Path.TrimEnd('\')
 if ((Split-Path $Work -Parent) -ine $temp -or (Split-Path $Work -Leaf) -cnotmatch '\Aroost-package-[0-9a-f]{32}\z' -or
     $Version -cnotmatch '\A0\.1\.[1-9][0-9]{0,4}\z' -or
-    $Archive -ine (Join-Path $Work "candidate/Roost-$Version-win-x64-Service.zip") -or
-    $ArchiveHash -cnotmatch '\A[0-9a-f]{64}\z' -or (Get-FileHash -LiteralPath $Archive -Algorithm SHA256).Hash -ine $ArchiveHash) {
-    throw 'Installer smoke requires an owned scratch directory and the exact candidate ZIP.'
+    $Setup -ine (Join-Path $Work "candidate/Roost-$Version-win-x64-Service-Setup.exe") -or
+    $ArchiveHash -cnotmatch '\A[0-9a-f]{64}\z' -or $SetupHash -cnotmatch '\A[0-9a-f]{64}\z' -or
+    (Get-FileHash -LiteralPath $Setup -Algorithm SHA256).Hash -ine $SetupHash) {
+    throw 'Installer smoke requires an owned scratch directory and the exact candidate Setup EXE.'
 }
 
 $servicePath = 'HKLM:\SYSTEM\CurrentControlSet\Services\Roost'
@@ -43,7 +45,6 @@ $pending = Join-Path $data 'pending-owner-setup'
 $hostExe = Join-Path $program 'RoostService.exe'
 $nodeExe = Join-Path $program 'runtime/node.exe'
 $image = '"{0}" --name Roost --data-dir "{1}"' -f $hostExe, $data
-$desktop = Join-Path ([Environment]::SystemDirectory) 'WindowsPowerShell/v1.0/powershell.exe'
 $extract = Join-Path $Work 'install-input'
 # Do not rely on Test-Path alone: reject reparse entries even when the target is unavailable.
 foreach ($path in @($program, $state, $extract)) {
@@ -60,16 +61,43 @@ $browser = @(
     (Join-Path $env:ProgramFiles 'Google/Chrome/Application/chrome.exe')
 ) | Where-Object { Test-Path -LiteralPath $_ -PathType Leaf } | Select-Object -First 1
 if (-not $browser) { throw 'A native Chromium browser is required for installed owner setup.' }
-[IO.Compression.ZipFile]::ExtractToDirectory($Archive, $extract)
-$installer = Join-Path $extract 'service-install.ps1'
+# Read the actual EXE overlay independently; this tree is only a comparison
+# reference. Lifecycle operations must never run the extracted script directly.
+$embedded = Join-Path $Work 'smoke-embedded.zip'
+& $Node (Join-Path $PSScriptRoot 'service-release.mjs') --extract-embedded-zip $Setup $Version $embedded
+if ((Get-FileHash -LiteralPath $embedded -Algorithm SHA256).Hash -ine $ArchiveHash) {
+    throw 'Setup EXE did not contain the exact canonical service ZIP.'
+}
+[IO.Compression.ZipFile]::ExtractToDirectory($embedded, $extract)
 $log = Join-Path $Evidence 'service-installer-lifecycle.txt'
 function Record([string] $Message) {
     Write-Host $Message
     Add-Content -LiteralPath $log -Value $Message -Encoding utf8
 }
-function Invoke-Installer([string[]] $Arguments) {
-    & $desktop -NoProfile -NonInteractive -ExecutionPolicy Bypass -File $installer @Arguments
-    if ($LASTEXITCODE -ne 0) { throw "Service installer failed ($LASTEXITCODE)." }
+function Invoke-Installer([string] $Operation, [string[]] $Arguments) {
+    if ((Get-FileHash -LiteralPath $Setup -Algorithm SHA256).Hash -ine $SetupHash) {
+        throw 'Candidate Setup EXE changed before invocation.'
+    }
+    $start = [Diagnostics.ProcessStartInfo]::new($Setup)
+    $start.UseShellExecute = $false
+    $start.RedirectStandardOutput = $true
+    $start.RedirectStandardError = $true
+    $start.ArgumentList.Add('--quiet')
+    foreach ($arg in $Arguments) { $start.ArgumentList.Add($arg) }
+    Record "Running exact Setup EXE for $Operation (--quiet $($Arguments -join ' '))."
+    $process = [Diagnostics.Process]::Start($start)
+    try {
+        $stdout = $process.StandardOutput.ReadToEndAsync()
+        $stderr = $process.StandardError.ReadToEndAsync()
+        if (-not $process.WaitForExit(90000)) { $process.Kill($true); throw "Setup EXE $Operation timed out." }
+        $exitCode = $process.ExitCode
+        $report = "Exit: $exitCode`nstdout:`n$($stdout.GetAwaiter().GetResult())`nstderr:`n$($stderr.GetAwaiter().GetResult())"
+        Set-Content -LiteralPath (Join-Path $Evidence "setup-$Operation.log") -Value $report -Encoding utf8
+        if ($exitCode -ne 0) { throw "Setup EXE $Operation failed ($exitCode). See setup-$Operation.log." }
+    } finally { $process.Dispose() }
+    if ((Get-FileHash -LiteralPath $Setup -Algorithm SHA256).Hash -ine $SetupHash) {
+        throw 'Candidate Setup EXE changed during invocation.'
+    }
 }
 function Get-Listeners {
     # Enumerate first so no match is distinct from a failed provider query.
@@ -147,12 +175,13 @@ $sid = [Security.Principal.NTAccount]::new('NT SERVICE', 'Roost')
 $attempted = $false
 $removed = $false
 try {
-    Record "Candidate SHA-256: $ArchiveHash"
+    Record "Candidate Setup EXE SHA-256: $SetupHash"
+    Record "Verified canonical embedded service ZIP SHA-256: $ArchiveHash"
     $attempted = $true
-    Invoke-Installer @('-Install', '-Port', [string]$port)
+    Invoke-Installer 'install' @('--port', [string]$port)
     $sid = $sid.Translate([Security.Principal.SecurityIdentifier]).Value
     $first = Assert-RunningService
-    foreach ($file in @('RoostService.exe', 'runtime/node.exe', 'backend/service.mjs', 'backend/web/accounts.js', 'backend/web/accounts.html')) {
+    foreach ($file in @('RoostService.exe', 'service-install.ps1', 'service-open.ps1', 'runtime/node.exe', 'backend/service.mjs', 'backend/web/accounts.js', 'backend/web/accounts.html')) {
         if ((Get-FileHash -LiteralPath (Join-Path $program $file) -Algorithm SHA256).Hash -cne
             (Get-FileHash -LiteralPath (Join-Path $extract $file) -Algorithm SHA256).Hash) { throw "Installed file differs from tested ZIP: $file" }
     }
@@ -213,7 +242,7 @@ await createOwnerInBrowser(f.browser, f.profile, f.origin, f.grant, f.credential
     $dbLink = Get-Item -LiteralPath $database
     if (($dbLink.Attributes -band [IO.FileAttributes]::ReparsePoint)) { throw 'Unexpected database reparse point.' }
     $settingsHash = (Get-FileHash -LiteralPath $settings -Algorithm SHA256).Hash
-    Invoke-Installer @('-Uninstall')
+    Invoke-Installer 'uninstall' @('--uninstall')
     $removed = $true
     if ((Test-Path -LiteralPath $servicePath) -or (Get-Service -Name Roost -ErrorAction SilentlyContinue) -or
         (Test-Path -LiteralPath $program)) { throw 'Uninstall retained the service registration or program files.' }
@@ -233,7 +262,7 @@ try {
 } finally {
     # Do not attempt cleanup before the actual readbacks, or ever delete the data tree.
     if ($attempted -and -not $removed) {
-        try { Invoke-Installer @('-Uninstall') }
+        try { Invoke-Installer 'cleanup' @('--uninstall') }
         catch { Write-Warning 'Service cleanup did not complete; the disposable hosted runner will be destroyed.' }
     }
 }

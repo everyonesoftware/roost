@@ -117,20 +117,65 @@ try {
         $env:TEMP = $env:TMP = $testTemp
         # Run packages serially; the SCM fixtures have short child startup
         # deadlines, and other packages also spawn native processes.
-        & $env:ROOST_GO -C $PSScriptRoot test -p 1 -count=1 ./servicehost
+        & $env:ROOST_GO -C $PSScriptRoot test -p 1 -count=1 ./servicehost ./setuphost
     } finally {
         $env:TEMP, $env:TMP = $oldTemp, $oldTmp
     }
-    & $env:ROOST_GO -C $PSScriptRoot vet ./servicehost
+    & $env:ROOST_GO -C $PSScriptRoot vet ./servicehost ./setuphost
 
     $candidateDir = Join-Path $work 'candidate'
     New-Item -ItemType Directory $candidateDir | Out-Null
-    $archive = Join-Path $candidateDir "Roost-$version-win-x64-Service.zip"
-    # Zip the complete payload, including hidden dependency files.
+    $archive = Join-Path $work 'service.zip'
+    $stub = Join-Path $work 'setuphost.exe'
+    $candidate = Join-Path $candidateDir "Roost-$version-win-x64-Service-Setup.exe"
+    $oldGoOS, $oldGoArch, $oldCgo = $env:GOOS, $env:GOARCH, $env:CGO_ENABLED
+    try {
+        $env:GOOS = 'windows'; $env:GOARCH = 'amd64'; $env:CGO_ENABLED = '0'
+        & $env:ROOST_GO -C $PSScriptRoot build -trimpath -ldflags '-H=windowsgui' -o $stub ./setuphost
+    } finally {
+        $env:GOOS, $env:GOARCH, $env:CGO_ENABLED = $oldGoOS, $oldGoArch, $oldCgo
+    }
+    # Preserve the canonical ZIP byte-for-byte, including hidden dependencies.
     [IO.Compression.ZipFile]::CreateFromDirectory($payload, $archive)
     $archiveHash = (Get-FileHash -LiteralPath $archive -Algorithm SHA256).Hash.ToLowerInvariant()
+    $output = [IO.File]::Open($candidate, [IO.FileMode]::CreateNew, [IO.FileAccess]::Write, [IO.FileShare]::None)
+    try {
+        foreach ($part in @($stub, $archive)) {
+            $inputFile = [IO.File]::OpenRead($part)
+            try { $inputFile.CopyTo($output) } finally { $inputFile.Dispose() }
+        }
+        # BinaryWriter emits UInt64 in little endian on every platform.
+        $footer = [IO.BinaryWriter]::new($output, [Text.Encoding]::ASCII, $true)
+        try {
+            $footer.Write([uint64](Get-Item -LiteralPath $archive).Length)
+            $footer.Write([Text.Encoding]::ASCII.GetBytes('ROOSTSERVICEZIP1'))
+        } finally { $footer.Dispose() }
+    } finally { $output.Dispose() }
+    $candidateHash = (Get-FileHash -LiteralPath $candidate -Algorithm SHA256).Hash.ToLowerInvariant()
+    $embedded = Join-Path $work 'embedded-service.zip'
+    $validator = Join-Path $PSScriptRoot 'service-release.mjs'
+    & $node $validator --extract-embedded-zip $candidate $version $embedded
+    if ((Get-FileHash -LiteralPath $embedded -Algorithm SHA256).Hash -ine $archiveHash) {
+        throw 'The embedded service ZIP differs from the canonical package.'
+    }
+    # Exercise the actual setuphost parser on the real release bytes without modifying SCM.
+    $check = [Diagnostics.ProcessStartInfo]::new($candidate)
+    $check.UseShellExecute = $false
+    $check.RedirectStandardOutput = $true
+    $check.RedirectStandardError = $true
+    $check.ArgumentList.Add('--check-archive')
+    $checkProcess = [Diagnostics.Process]::Start($check)
+    try {
+        $stdout = $checkProcess.StandardOutput.ReadToEndAsync()
+        $stderr = $checkProcess.StandardError.ReadToEndAsync()
+        if (-not $checkProcess.WaitForExit(60000)) { $checkProcess.Kill($true); throw 'Setup archive check exceeded one minute.' }
+        $checkExit = $checkProcess.ExitCode
+        "Candidate SHA-256: $candidateHash`nEmbedded ZIP SHA-256: $archiveHash`nExit: $checkExit`nstdout:`n$($stdout.GetAwaiter().GetResult())`nstderr:`n$($stderr.GetAwaiter().GetResult())" |
+            Set-Content -LiteralPath (Join-Path $evidence 'setup-archive-check.log') -Encoding utf8
+        if ($checkExit -ne 0) { throw "Setup archive check failed ($checkExit). See setup-archive-check.log." }
+    } finally { $checkProcess.Dispose() }
     $extracted = Join-Path $work 'extracted'
-    [IO.Compression.ZipFile]::ExtractToDirectory($archive, $extracted)
+    [IO.Compression.ZipFile]::ExtractToDirectory($embedded, $extracted)
     $env:ROOST_SERVICE_PACKAGE = $extracted
     $env:ROOST_TEST_TEMP = $testTemp
     & $node --test (Join-Path $PSScriptRoot 'service.test.mjs') |
@@ -142,7 +187,7 @@ try {
         $pwsh = [Diagnostics.ProcessStartInfo]::new((Join-Path $PSHOME 'pwsh.exe'))
         $pwsh.UseShellExecute = $false
         foreach ($arg in @('-NoProfile', '-NonInteractive', '-File', (Join-Path $PSScriptRoot 'service-installer-smoke.ps1'),
-                $archive, $work, $evidence, $version, $archiveHash, $node)) {
+                $candidate, $work, $evidence, $version, $candidateHash, $archiveHash, $node)) {
             $pwsh.ArgumentList.Add($arg)
         }
         $smoke = [Diagnostics.Process]::Start($pwsh)
@@ -150,12 +195,12 @@ try {
             if (-not $smoke.WaitForExit(300000)) { $smoke.Kill($true); throw 'Hosted service lifecycle exceeded five minutes.' }
             if ($smoke.ExitCode -ne 0) { throw "Hosted service lifecycle failed ($($smoke.ExitCode))." }
         } finally { $smoke.Dispose() }
-        $lifecycle = 'github-hosted-windows-service-install-use-uninstall'
+        $lifecycle = 'github-hosted-windows-service-setup-exe-install-use-uninstall'
     } else {
         Write-Warning 'Local packaging only: the SCM service was not installed or removed; these artifacts cannot be published.'
     }
-    if ((Get-FileHash -LiteralPath $archive -Algorithm SHA256).Hash -ine $archiveHash) { throw 'Candidate ZIP changed after validation.' }
-    & $node (Join-Path $PSScriptRoot 'service-release.mjs') $candidateDir $version $sha $lifecycle
+    if ((Get-FileHash -LiteralPath $candidate -Algorithm SHA256).Hash -ine $candidateHash) { throw 'Candidate Setup EXE changed after validation.' }
+    & $node $validator $candidateDir $version $sha $lifecycle
     Copy-Item -LiteralPath $candidateDir -Destination $artifacts -Recurse
 } finally {
     Remove-Item -LiteralPath $work -Recurse -Force

@@ -7,12 +7,13 @@ import { join } from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { crc32, deflateRawSync } from 'node:zlib';
+import { verifyBuild } from './service-release.mjs';
 
 const version = '0.1.17';
 const sha = 'a'.repeat(40);
-const hosted = 'github-hosted-windows-service-install-use-uninstall';
+const hosted = 'github-hosted-windows-service-setup-exe-install-use-uninstall';
 const local = 'local-pack-only';
-const download = `Roost-${version}-win-x64-Service.zip`;
+const download = `Roost-${version}-win-x64-Service-Setup.exe`;
 const checksum = `${download}.sha256`;
 const metadata = 'build.windows.json';
 const hook = fileURLToPath(new URL('./prepare-release.mjs', import.meta.url));
@@ -34,7 +35,7 @@ function refused(result, message) {
 }
 
 function pe(machine = 0x8664) {
-  const bytes = Buffer.alloc(512);
+  const bytes = Buffer.alloc(1024);
   bytes.write('MZ');
   bytes.writeUInt32LE(64, 60);
   bytes.write('PE\0\0', 64);
@@ -43,6 +44,9 @@ function pe(machine = 0x8664) {
   bytes.writeUInt16LE(240, 84);
   bytes.writeUInt16LE(2, 86);
   bytes.writeUInt16LE(0x20b, 88);
+  bytes.writeUInt32LE(512, 148); // SizeOfHeaders
+  bytes.writeUInt32LE(512, 344); // first section SizeOfRawData
+  bytes.writeUInt32LE(512, 348); // first section PointerToRawData
   return bytes;
 }
 
@@ -113,18 +117,26 @@ function zip(files) {
   return Buffer.concat([...locals, ...directory, end]);
 }
 
+function setup(archive, stub = pe()) {
+  const footer = Buffer.alloc(24);
+  footer.writeBigUInt64LE(BigInt(archive.length));
+  footer.write('ROOSTSERVICEZIP1', 8, 'ascii');
+  return Buffer.concat([stub, archive, footer]);
+}
+
 async function fixture(t, entries = payload()) {
   const root = await mkdtemp(join(process.env.ROOST_TEST_RELEASE_TMP ?? process.env.TMPDIR ?? tmpdir(), 'roost-release-'));
   t.after(() => rm(root, { recursive: true, force: true }));
   const input = join(root, 'input');
   await mkdir(input);
   const archive = zip(entries);
-  await writeFile(join(input, download), archive);
-  return { input, stage: join(root, 'stage'), archive };
+  const executable = setup(archive);
+  await writeFile(join(input, download), executable);
+  return { input, stage: join(root, 'stage'), executable, archive };
 }
 
 test('recorder and publish hook stage only the exact hosted service inventory', async t => {
-  const { input, stage, archive } = await fixture(t, [
+  const { input, stage, executable } = await fixture(t, [
     ...payload(), ['backend/node_modules/', ''], ['backend/node_modules/.package-lock.json', '{}', { descriptor: true }],
   ]);
   succeeded(run(recorder, input, version, sha, hosted));
@@ -132,10 +144,10 @@ test('recorder and publish hook stage only the exact hosted service inventory', 
   succeeded(result);
   assert.deepEqual(JSON.parse(result.stdout), { download, checksum });
   assert.deepEqual((await readdir(stage)).sort(), [download, checksum, metadata].sort());
-  assert.equal(await readFile(join(stage, checksum), 'utf8'), `${sha256(archive)}  ${download}\n`);
+  assert.equal(await readFile(join(stage, checksum), 'utf8'), `${sha256(executable)}  ${download}\n`);
   const manifest = JSON.parse(await readFile(join(stage, metadata), 'utf8'));
   assert.equal(manifest.lifecycle, hosted);
-  assert.deepEqual(manifest.assets[download], { size: archive.length, sha256: sha256(archive) });
+  assert.deepEqual(manifest.assets[download], { size: executable.length, sha256: sha256(executable) });
   for (const file of [download, checksum, metadata]) assert.deepEqual(await readFile(join(stage, file)), await readFile(join(input, file)));
   refused(prepare(input, stage), /inventory/);
 });
@@ -145,18 +157,21 @@ test('local builds record but cannot stage for publication', async t => {
   succeeded(run(recorder, input, version, sha, local));
   assert.equal(JSON.parse(await readFile(join(input, metadata), 'utf8')).lifecycle, local);
   refused(prepare(input, stage), /lifecycle/);
-  const legacy = 'github-hosted-windows-install-use-uninstall';
-  refused(run(recorder, input, version, sha, legacy), /lifecycle/);
+  const previous = 'github-hosted-windows-service-install-use-uninstall';
+  const manifest = JSON.parse(await readFile(join(input, metadata), 'utf8'));
+  await writeFile(join(input, metadata), JSON.stringify({ ...manifest, lifecycle: previous }));
+  refused(prepare(input, stage), /lifecycle/);
+  refused(run(recorder, input, version, sha, previous), /lifecycle/);
 });
 
-test('recorder rejects a hard-linked candidate ZIP', async t => {
+test('recorder rejects a hard-linked candidate EXE', async t => {
   const { input, stage } = await fixture(t);
   await link(join(input, download), stage);
   refused(run(recorder, input, version, sha, hosted), /independent regular release file/);
 });
 
 test('publisher rejects wrong tag, source, version, checksums, and extra release files', async t => {
-  const { input, stage, archive } = await fixture(t);
+  const { input, stage, executable } = await fixture(t);
   succeeded(run(recorder, input, version, sha, hosted));
   refused(prepare(input, stage, { tag: `v${version}-wrong` }), /release tag/);
   refused(prepare(input, stage, { source: 'b'.repeat(40) }), /identity/);
@@ -165,14 +180,44 @@ test('publisher rejects wrong tag, source, version, checksums, and extra release
   await writeFile(legacyName, 'old preview');
   refused(prepare(input, stage), /inventory/);
   await rm(legacyName);
+  const previousName = join(input, `Roost-${version}-win-x64-Service.zip`);
+  await writeFile(previousName, 'old service zip');
+  refused(prepare(input, stage), /inventory/);
+  await rm(previousName);
   await writeFile(join(input, checksum), `${'0'.repeat(64)}  ${download}\n`);
   refused(prepare(input, stage), /checksum/);
-  const modified = zip([...payload(), ['backend/node_modules/.package-lock.json', '{}']]);
-  assert.notEqual(sha256(modified), sha256(archive));
+  const modified = setup(zip([...payload(), ['backend/node_modules/.package-lock.json', '{}']]));
+  assert.notEqual(sha256(modified), sha256(executable));
   await writeFile(join(input, download), modified);
   await writeFile(join(input, checksum), `${sha256(modified)}  ${download}\n`);
   refused(prepare(input, stage), /byte inventory/);
 });
+
+test('independent extraction writes the exact embedded ZIP bytes without overwriting a file', async t => {
+  const { input, stage, archive } = await fixture(t);
+  succeeded(run(recorder, '--extract-embedded-zip', join(input, download), version, stage));
+  assert.deepEqual(await readFile(stage), archive);
+  refused(run(recorder, '--extract-embedded-zip', join(input, download), version, stage), /EEXIST/);
+});
+
+for (const [title, change, error] of [
+  ['bare ZIP', (exe, archive) => archive, /setup footer/i],
+  ['bytes after the footer', exe => Buffer.concat([exe, Buffer.from([0])]), /setup footer/i],
+  ['wrong magic', exe => { exe[exe.length - 1] ^= 1; return exe; }, /setup footer/i],
+  ['zero ZIP length', exe => { exe.writeBigUInt64LE(0n, exe.length - 24); return exe; }, /embedded ZIP length/i],
+  ['oversized ZIP length', exe => { exe.writeBigUInt64LE(1n << 60n, exe.length - 24); return exe; }, /embedded ZIP length/i],
+  ['ZIP length off by one', (exe, archive) => { exe.writeBigUInt64LE(BigInt(archive.length + 1), exe.length - 24); return exe; }, /PE section|ZIP central directory/i],
+  ['wrong setup PE machine', (exe, archive) => setup(archive, pe(0x14c)), /setup.*AMD64/i],
+  ['missing setup PE signature', (exe, archive) => setup(archive, Buffer.alloc(1024)), /setup.*invalid PE/i],
+  ['section extending into the ZIP', exe => { exe.writeUInt32LE(513, 344); return exe; }, /setup.*PE section/i],
+]) {
+  test(`recorder rejects ${title}`, async t => {
+    const { input, executable, archive } = await fixture(t);
+    await writeFile(join(input, download), change(executable, archive));
+    refused(run(recorder, input, version, sha, hosted), error);
+    assert.deepEqual(await readdir(input), [download]);
+  });
+}
 
 for (const [title, change, error] of [
   ['missing installer', files => files.filter(([name]) => name !== 'service-install.ps1'), /missing.*service-install/i],
@@ -207,14 +252,15 @@ test('recording a real package matches the prepare hook without changing provena
   await rm(input, { recursive: true });
   await cp(process.env.ROOST_TEST_RELEASE_ARTIFACTS, input, { recursive: true });
   const manifest = JSON.parse(await readFile(join(input, metadata), 'utf8'));
+  await verifyBuild(input, manifest.version, manifest.sourceSha, { localCheck: manifest.lifecycle === local });
   const result = prepare(input, stage, { requestedVersion: manifest.version, source: manifest.sourceSha });
   if (manifest.lifecycle === local) refused(result, /lifecycle/);
   else {
     assert.equal(manifest.lifecycle, hosted);
     succeeded(result);
     assert.deepEqual(JSON.parse(result.stdout), {
-      download: `Roost-${manifest.version}-win-x64-Service.zip`,
-      checksum: `Roost-${manifest.version}-win-x64-Service.zip.sha256`,
+      download: `Roost-${manifest.version}-win-x64-Service-Setup.exe`,
+      checksum: `Roost-${manifest.version}-win-x64-Service-Setup.exe.sha256`,
     });
   }
 });

@@ -1,0 +1,365 @@
+//go:build windows && amd64
+
+package main
+
+import (
+	"archive/zip"
+	"bytes"
+	"errors"
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"runtime"
+	"strings"
+	"syscall"
+	"unsafe"
+
+	"golang.org/x/sys/windows"
+)
+
+const (
+	exitUsage     = 2
+	exitArchive   = 3
+	exitWorkspace = 4
+	exitStart     = 5
+	exitWait      = 6
+)
+
+const usage = `Roost Service Setup (Windows x64)
+
+  RoostSetup.exe [--quiet] [--port 1-65535]  Install a fresh service.
+  RoostSetup.exe --uninstall [--quiet]       Remove the service, keep its data.
+  RoostSetup.exe --check-archive             Check the embedded ZIP; do not install.
+  RoostSetup.exe --help                      Show this help.
+
+--quiet requires an already elevated terminal and shows no dialogs.
+`
+
+var shellExecuteEx = windows.NewLazySystemDLL("shell32.dll").NewProc("ShellExecuteExW")
+var messageBox = windows.NewLazySystemDLL("user32.dll").NewProc("MessageBoxW")
+
+func main() { os.Exit(run(os.Args[1:])) }
+
+func run(args []string) int {
+	opts, err := parseOptions(args)
+	if err != nil {
+		return setupFailure(exitUsage, err.Error())
+	}
+	if opts.help {
+		fmt.Print(usage)
+		return 0
+	}
+	windows.SetErrorMode(windows.SEM_FAILCRITICALERRORS | windows.SEM_NOGPFAULTERRORBOX | windows.SEM_NOOPENFILEERRORBOX)
+	if err := windows.SetDefaultDllDirectories(windows.LOAD_LIBRARY_SEARCH_SYSTEM32); err != nil {
+		return setupFailure(exitStart, "could not restrict the DLL search path")
+	}
+	var pins pathPins
+	defer pins.close()
+	file, image, err := openSetupExecutable(&pins)
+	if err != nil {
+		return setupFailure(exitArchive, "could not securely open the setup executable"+winErrorNumber(err))
+	}
+	defer file.Close()
+	stat, err := file.Stat()
+	if err != nil {
+		return setupFailure(exitArchive, "could not stat the setup executable"+winErrorNumber(err))
+	}
+	z, err := setupArchive(file, stat.Size())
+	if err != nil {
+		return setupFailure(exitArchive, err.Error())
+	}
+	if opts.check {
+		if err := unpack(z, nil); err != nil {
+			return setupFailure(exitArchive, err.Error())
+		}
+		fmt.Println("Roost Setup: embedded service ZIP passed validation.")
+		return 0
+	}
+	if !windows.GetCurrentProcessToken().IsElevated() {
+		if opts.quiet {
+			return setupFailure(int(windows.ERROR_ELEVATION_REQUIRED), "--quiet requires an already elevated process")
+		}
+		if err := validateMembers(z); err != nil {
+			return setupFailure(exitArchive, err.Error())
+		}
+		// Keep the original image and its path pinned while AppInfo launches
+		// the selected executable and until the elevated child terminates.
+		return promptForElevation(image, args)
+	}
+	code, message := setupElevated(z, opts)
+	if code != 0 {
+		setupFailure(code, message)
+	} else {
+		fmt.Println("Roost Setup: " + message)
+	}
+	if !opts.quiet {
+		icon := uintptr(0x40) // MB_ICONINFORMATION
+		if code != 0 {
+			icon = 0x10
+		}
+		messageBox.Call(0, uintptr(unsafe.Pointer(windows.StringToUTF16Ptr(message))), uintptr(unsafe.Pointer(windows.StringToUTF16Ptr("Roost Service Setup"))), icon)
+	}
+	return code
+}
+
+func setupFailure(code int, message string) int {
+	fmt.Fprintf(os.Stderr, "Roost Setup: %s (exit %d).\n", message, code)
+	return code
+}
+
+func winErrorNumber(err error) string {
+	var errno syscall.Errno
+	if errors.As(err, &errno) {
+		return fmt.Sprintf(" (Windows error %d)", uint32(errno))
+	}
+	return ""
+}
+
+// SHELLEXECUTEINFOW layout on Windows AMD64, including compiler alignment.
+type shellExecuteInfo struct {
+	size, mask                        uint32
+	window                            windows.Handle
+	verb, file, parameters, directory *uint16
+	show                              int32
+	instance                          windows.Handle
+	idList                            uintptr
+	class                             *uint16
+	classKey                          windows.Handle
+	hotKey                            uint32
+	iconOrMonitor, process            windows.Handle
+}
+
+func promptForElevation(image string, args []string) int {
+	system, err := windows.GetSystemDirectory()
+	if err != nil {
+		return setupFailure(exitStart, "could not locate the Windows system directory"+winErrorNumber(err))
+	}
+	var pins pathPins
+	defer pins.close()
+	if _, err := pins.add(system, true, 0, windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE); err != nil {
+		return setupFailure(exitStart, "unsafe Windows system directory"+winErrorNumber(err))
+	}
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+	if err := windows.CoInitializeEx(0, windows.COINIT_APARTMENTTHREADED|windows.COINIT_DISABLE_OLE1DDE); err != nil && err != syscall.Errno(1) {
+		return setupFailure(exitStart, "could not initialize the Windows elevation request"+winErrorNumber(err))
+	}
+	defer windows.CoUninitialize()
+	info := shellExecuteInfo{
+		size: uint32(unsafe.Sizeof(shellExecuteInfo{})),
+		mask: 0x00004000 | 0x00000400 | 0x00000100 | 0x00000040, // UNICODE, NO_UI, NOASYNC, NOCLOSEPROCESS
+		verb: windows.StringToUTF16Ptr("runas"), file: windows.StringToUTF16Ptr(image),
+		parameters: windows.StringToUTF16Ptr(windows.ComposeCommandLine(args)),
+		directory:  windows.StringToUTF16Ptr(system), show: 1,
+	}
+	ok, _, last := shellExecuteEx.Call(uintptr(unsafe.Pointer(&info)))
+	if ok == 0 {
+		if errors.Is(last, windows.ERROR_CANCELLED) {
+			return setupFailure(int(windows.ERROR_CANCELLED), "elevation was canceled")
+		}
+		return setupFailure(exitStart, "could not request Windows elevation"+winErrorNumber(last))
+	}
+	if info.process == 0 {
+		return setupFailure(exitWait, "Windows returned no handle for elevated Setup")
+	}
+	defer windows.CloseHandle(info.process)
+	if result, err := windows.WaitForSingleObject(info.process, windows.INFINITE); err != nil || result != windows.WAIT_OBJECT_0 {
+		return setupFailure(exitWait, "could not wait for elevated Setup"+winErrorNumber(err))
+	}
+	var status uint32
+	if err := windows.GetExitCodeProcess(info.process, &status); err != nil {
+		return setupFailure(exitWait, "could not read the elevated Setup result"+winErrorNumber(err))
+	}
+	if status != 0 {
+		return setupFailure(int(status), "elevated Setup failed")
+	}
+	return 0
+}
+
+func setupElevated(z *zip.Reader, opts options) (code int, message string) {
+	var systemPins, workPins pathPins
+	defer systemPins.close()
+	windowsRoot, system, powershell, err := trustedPowerShell(&systemPins)
+	if err != nil {
+		return exitStart, "could not locate trusted 64-bit Windows PowerShell" + winErrorNumber(err)
+	}
+	if err := validateMembers(z); err != nil {
+		return exitArchive, err.Error()
+	}
+	programFiles, err := windows.KnownFolderPath(windows.FOLDERID_ProgramFilesX64, 0)
+	if err != nil {
+		return exitWorkspace, "could not locate Program Files" + winErrorNumber(err)
+	}
+	h, err := systemPins.add(programFiles, true, windows.READ_CONTROL, windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE)
+	if err != nil {
+		return exitWorkspace, "unsafe Program Files path" + winErrorNumber(err)
+	}
+	if err := assertProgramFiles(h); err != nil {
+		return exitWorkspace, err.Error()
+	}
+	work, err := createPrivateWorkspace(programFiles)
+	if err != nil {
+		return exitWorkspace, "could not create private setup workspace" + winErrorNumber(err)
+	}
+	defer func() {
+		workPins.close()
+		if err := os.RemoveAll(work); err != nil {
+			if code == 0 {
+				code, message = exitWorkspace, "service operation succeeded, but private setup workspace cleanup failed"+winErrorNumber(err)
+			} else {
+				message += "; private setup workspace cleanup also failed" + winErrorNumber(err)
+			}
+		}
+	}()
+	h, err = workPins.add(work, true, windows.READ_CONTROL, windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE)
+	if err != nil {
+		return exitWorkspace, "unsafe setup workspace path" + winErrorNumber(err)
+	}
+	if err := assertPrivateWorkspace(h); err != nil {
+		return exitWorkspace, err.Error()
+	}
+	pkg, temp := filepath.Join(work, "package"), filepath.Join(work, "temp")
+	for _, name := range []string{pkg, temp} {
+		if err := os.Mkdir(name, 0700); err != nil {
+			return exitWorkspace, "could not create private setup subdirectory" + winErrorNumber(err)
+		}
+	}
+	root, err := os.OpenRoot(pkg)
+	if err != nil {
+		return exitWorkspace, "could not open package directory" + winErrorNumber(err)
+	}
+	err = unpack(z, root)
+	closeErr := root.Close()
+	if err != nil {
+		return exitArchive, err.Error()
+	}
+	if closeErr != nil {
+		return exitWorkspace, "could not close package directory" + winErrorNumber(closeErr)
+	}
+	script := filepath.Join(pkg, installer)
+	if _, err := workPins.add(script, false, windows.GENERIC_READ, windows.FILE_SHARE_READ); err != nil {
+		return exitWorkspace, "could not pin extracted installer script" + winErrorNumber(err)
+	}
+	bootstrap := filepath.Join(work, "invoke-service-install.ps1")
+	if err := writeBootstrap(bootstrap); err != nil {
+		return exitWorkspace, "could not create private PowerShell bootstrap" + winErrorNumber(err)
+	}
+	return invokePowerShell(powershell, system, windowsRoot, temp, bootstrap, script, opts)
+}
+
+func trustedPowerShell(pins *pathPins) (root, system, powershell string, err error) {
+	root, err = windows.GetSystemWindowsDirectory()
+	if err != nil {
+		return
+	}
+	system, err = windows.GetSystemDirectory()
+	if err != nil {
+		return
+	}
+	if !strings.EqualFold(system, filepath.Join(root, "System32")) {
+		err = errors.New("unexpected system directory")
+		return
+	}
+	powershell = filepath.Join(system, "WindowsPowerShell", "v1.0", "powershell.exe")
+	// Serviced Windows binaries can have NTFS hard links into WinSxS. This
+	// exception is only for the OS-located binary, never the setup or archive.
+	var handle windows.Handle
+	handle, err = pins.addPath(powershell, false, windows.GENERIC_READ|windows.READ_CONTROL, windows.FILE_SHARE_READ, true)
+	if err == nil {
+		err = assertProgramFiles(handle)
+	}
+	return
+}
+
+// Windows PowerShell can reconstruct PSModulePath at startup. Reset it before
+// executing any cmdlets from the package (or module lookups on its behalf).
+const powerShellBootstrap = `param([string] $Script, [string] $ModulePath, [switch] $Install, [switch] $Uninstall, [int] $Port)
+$ErrorActionPreference = 'Stop'
+[Environment]::SetEnvironmentVariable('PSModulePath', $ModulePath, 'Process')
+$global:LASTEXITCODE = 0
+if ($Uninstall) { & $Script -Uninstall }
+elseif ($PSBoundParameters.ContainsKey('Port')) { & $Script -Install -Port $Port }
+else { & $Script -Install }
+exit $LASTEXITCODE
+`
+
+func writeBootstrap(path string) error {
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
+	if err != nil {
+		return err
+	}
+	_, writeErr := f.WriteString(powerShellBootstrap)
+	return errors.Join(writeErr, f.Close())
+}
+
+func invokePowerShell(powershell, system, windowsRoot, temp, bootstrap, script string, opts options) (int, string) {
+	modules := filepath.Join(system, "WindowsPowerShell", "v1.0", "Modules")
+	args := []string{"-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "RemoteSigned", "-File", bootstrap, "-Script", script, "-ModulePath", modules, "-Install"}
+	if opts.uninstall {
+		args[len(args)-1] = "-Uninstall"
+	}
+	if opts.port != "" {
+		args = append(args, "-Port", opts.port)
+	}
+	cmd := exec.Command(powershell, args...)
+	cmd.Dir = temp
+	cmd.Env = []string{
+		"SystemRoot=" + windowsRoot, "WINDIR=" + windowsRoot, "SystemDrive=" + filepath.VolumeName(windowsRoot),
+		"ComSpec=" + filepath.Join(system, "cmd.exe"), "PATH=" + system + ";" + windowsRoot,
+		"PSModulePath=" + temp,
+		"TEMP=" + temp, "TMP=" + temp, "OS=Windows_NT", "PROCESSOR_ARCHITECTURE=AMD64",
+	}
+	cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true, CreationFlags: windows.CREATE_NO_WINDOW}
+	var output limitedOutput
+	cmd.Stdout, cmd.Stderr = &output, &output
+	err := cmd.Run()
+	var failure *exec.ExitError
+	switch {
+	case err == nil:
+		if opts.uninstall && bytes.Contains(output.data, []byte("Roost is not installed. Data was retained.")) {
+			return 0, "Roost is not installed. Data was retained."
+		}
+		if opts.uninstall && bytes.Contains(output.data, []byte("Roost service and program files were removed.")) {
+			return 0, "Roost Service was uninstalled. Household data was retained."
+		}
+		if !opts.uninstall && bytes.Contains(output.data, []byte("Roost is installed and running.")) {
+			return 0, "Roost Service was installed and started. Run the installed service-open.ps1 as administrator to open Roost."
+		}
+		return exitWait, "service-install.ps1 exited without confirming the operation"
+	case errors.As(err, &failure):
+		return failure.ExitCode(), summarizePowerShellFailure(output.data)
+	default:
+		return exitStart, "could not start Windows PowerShell" + winErrorNumber(err)
+	}
+}
+
+// Do not print exception lines, stack traces, arbitrary archive paths, child
+// environment, or PowerShell's command echo. Recognize fixed messages only.
+func summarizePowerShellFailure(output []byte) string {
+	for _, known := range [...]struct{ text, report string }{
+		{"Roost is already registered.", "Roost is already registered; this installer supports fresh installation only"},
+		{"The fixed Roost Service program directory already exists", "the Roost program directory already exists; it was not replaced"},
+		{"Existing settings.json has a different port", "retained Roost settings use a different port"},
+		{"is not this distribution", "the SCM registration does not belong to this Roost distribution"},
+		{"Refusing unexpected owner or ACL", "the service script refused an unsafe owner or ACL"},
+		{"is marked for deletion but still registered", "Roost is marked for deletion; close Services Manager and retry"},
+		{"Could not finish rolling back Roost registration", "registration rollback did not finish; retry with --uninstall"},
+		{"SCM operation '", "an operation against Windows Service Control Manager failed"},
+	} {
+		if bytes.Contains(output, []byte(known.text)) {
+			return "service-install.ps1: " + known.report
+		}
+	}
+	return "service-install.ps1 failed; no raw PowerShell output was emitted"
+}
+
+type limitedOutput struct{ data []byte }
+
+func (w *limitedOutput) Write(p []byte) (int, error) {
+	const capBytes = 256 << 10
+	if available := capBytes - len(w.data); available > 0 {
+		w.data = append(w.data, p[:min(available, len(p))]...)
+	}
+	return len(p), nil
+}

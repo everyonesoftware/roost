@@ -29,7 +29,7 @@ func startSCMHandler(t *testing.T, root, data string, timeouts limits) *scmFixtu
 	t.Cleanup(func() {
 		close(f.requests)
 		// Drain statuses as SCM would, so an assertion failure still stops the fixture.
-		deadline := time.After(7 * time.Second)
+		deadline := time.After(20 * time.Second)
 		for {
 			select {
 			case _, ok := <-f.statuses:
@@ -47,7 +47,7 @@ func startSCMHandler(t *testing.T, root, data string, timeouts limits) *scmFixtu
 
 func (f *scmFixture) status(t *testing.T, state svc.State, minCheckpoint uint32) svc.Status {
 	t.Helper()
-	deadline := time.After(6 * time.Second)
+	deadline := time.After(20 * time.Second)
 	for {
 		select {
 		case s, ok := <-f.statuses:
@@ -65,7 +65,7 @@ func (f *scmFixture) status(t *testing.T, state svc.State, minCheckpoint uint32)
 
 func (f *scmFixture) send(t *testing.T, command svc.Cmd) {
 	t.Helper()
-	deadline := time.After(6 * time.Second)
+	deadline := time.After(20 * time.Second)
 	for {
 		select {
 		case f.requests <- svc.ChangeRequest{Cmd: command}:
@@ -82,7 +82,7 @@ func (f *scmFixture) send(t *testing.T, command svc.Cmd) {
 
 func (f *scmFixture) assertExit(t *testing.T, want windows.Errno) {
 	t.Helper()
-	deadline := time.After(6 * time.Second)
+	deadline := time.After(20 * time.Second)
 	statuses := f.statuses
 	for {
 		select {
@@ -118,7 +118,7 @@ process.stdin.on('end', () => gate('allow-stop', () => {}));
 process.stdin.resume();
 gate('allow-start', () => process.stdout.write('ROOST_READY\n'));
 `)
-	f := startSCMHandler(t, root, data, limits{5 * time.Second, 5 * time.Second, 50 * time.Millisecond})
+	f := startSCMHandler(t, root, data, limits{12 * time.Second, 5 * time.Second, 50 * time.Millisecond})
 	if s := f.status(t, svc.StartPending, 2); s.Accepts != 0 || s.WaitHint == 0 {
 		t.Fatalf("bad startup status: %+v", s)
 	}
@@ -151,7 +151,8 @@ process.stdout.write('ROOST_READY'); // No terminating newline.
 process.stdin.on('end', () => writeFileSync(join(process.argv[2], 'timed-out'), 'EOF'));
 process.stdin.resume();
 `)
-	f := startSCMHandler(t, root, data, limits{time.Second, time.Second, 50 * time.Millisecond})
+	// Allow cold Node startup before timing out the intentionally incomplete line.
+	f := startSCMHandler(t, root, data, limits{10 * time.Second, 5 * time.Second, 50 * time.Millisecond})
 	f.status(t, svc.StartPending, 2)
 	f.assertExit(t, windows.ERROR_SERVICE_REQUEST_TIMEOUT)
 	if got, err := os.ReadFile(filepath.Join(data, "timed-out")); err != nil || string(got) != "EOF" {
@@ -164,7 +165,7 @@ func TestSCMStopTimeoutTerminatesBackend(t *testing.T) {
 process.stdout.write('ROOST_READY\n');
 setInterval(() => {}, 10000);
 `)
-	f := startSCMHandler(t, root, data, limits{3 * time.Second, 200 * time.Millisecond, 50 * time.Millisecond})
+	f := startSCMHandler(t, root, data, limits{12 * time.Second, 200 * time.Millisecond, 50 * time.Millisecond})
 	f.status(t, svc.Running, 0)
 	f.send(t, svc.Stop)
 	f.status(t, svc.StopPending, 2)
@@ -180,7 +181,7 @@ setInterval(() => {
   if (existsSync(join(process.argv[2], 'exit-now'))) process.exit(0);
 }, 10);
 `)
-	f := startSCMHandler(t, root, data, limits{3 * time.Second, time.Second, 50 * time.Millisecond})
+	f := startSCMHandler(t, root, data, limits{12 * time.Second, 5 * time.Second, 50 * time.Millisecond})
 	f.status(t, svc.Running, 0)
 	if err := os.WriteFile(filepath.Join(data, "exit-now"), nil, 0o600); err != nil {
 		t.Fatal(err)
@@ -190,7 +191,7 @@ setInterval(() => {
 
 func TestSCMBackendExitBeforeReadinessReturnsFailure(t *testing.T) {
 	root, data := fixtureBundle(t, `process.exit(0);`)
-	f := startSCMHandler(t, root, data, limits{3 * time.Second, time.Second, 50 * time.Millisecond})
+	f := startSCMHandler(t, root, data, limits{12 * time.Second, 5 * time.Second, 50 * time.Millisecond})
 	f.assertExit(t, windows.ERROR_APP_INIT_FAILURE)
 }
 

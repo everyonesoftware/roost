@@ -6,10 +6,13 @@ import { pathToFileURL } from 'node:url';
 import { crc32, inflateRawSync } from 'node:zlib';
 
 export const manifestName = 'build.windows.json';
-export const hostedLifecycle = 'github-hosted-windows-service-install-use-uninstall';
+export const hostedLifecycle = 'github-hosted-windows-service-setup-exe-install-use-uninstall';
 const localLifecycle = 'local-pack-only';
 const maxFile = 256 * 1024 * 1024;
 const maxUncompressed = 4 * maxFile;
+const maxStub = 16 * 1024 * 1024;
+const setupMagic = Buffer.from('ROOSTSERVICEZIP1', 'ascii');
+const footerSize = 8 + setupMagic.length;
 const required = new Set([
   'RoostService.exe', 'SERVICE.md', 'service-install.ps1', 'service-open.ps1',
   'runtime/node.exe', 'runtime/LICENSE',
@@ -21,10 +24,14 @@ const required = new Set([
 ]);
 const serviceDirectories = new Set(['backend', 'backend/web', 'backend/node_modules', 'runtime']);
 
-function filenames(version, sha) {
+function checkVersion(version) {
   assert.ok(/^0\.1\.[1-9][0-9]{0,4}$/.test(version) && Number(version.slice(4)) <= 65534, 'Invalid Windows release version');
+}
+
+function filenames(version, sha) {
+  checkVersion(version);
   assert.ok(/^[0-9a-f]{40}$/.test(sha), 'Invalid source SHA');
-  const download = `Roost-${version}-win-x64-Service.zip`;
+  const download = `Roost-${version}-win-x64-Service-Setup.exe`;
   return { download, checksum: `${download}.sha256` };
 }
 
@@ -48,6 +55,7 @@ function checkExecutable(bytes, name) {
   assert.ok(optional >= 112 && sections > 0 && pe + 24 + optional + sections * 40 <= bytes.length &&
     bytes.readUInt16LE(pe + 24) === 0x20b && (bytes.readUInt16LE(pe + 22) & 0x2002) === 2,
     `${name}: invalid PE32+ executable`);
+  return { pe, table: pe + 24 + optional, sections };
 }
 
 function checkPath(bytes, paths, entries) {
@@ -172,15 +180,43 @@ function inspectZip(zip, version) {
 
 const fingerprint = bytes => ({ size: bytes.length, sha256: createHash('sha256').update(bytes).digest('hex') });
 
+async function readSetup(path, version) {
+  const stat = await lstat(path);
+  assert.ok(stat.isFile() && stat.nlink === 1, 'Setup must be an independent regular release file');
+  assert.ok(stat.size <= maxStub + maxFile + footerSize, 'Service Setup EXE exceeds its size limit');
+  const executable = await readFile(path);
+  const footer = executable.length - footerSize;
+  assert.ok(footer >= 0 && executable.subarray(footer + 8).equals(setupMagic), 'Invalid Service Setup footer');
+  const length = executable.readBigUInt64LE(footer);
+  assert.ok(length >= 22n && length <= BigInt(maxFile) && length < BigInt(footer), 'Invalid embedded ZIP length');
+  const stubLength = footer - Number(length);
+  assert.ok(stubLength <= maxStub, 'Service Setup stub exceeds its size limit');
+  const stub = executable.subarray(0, stubLength);
+  const { pe, table, sections } = checkExecutable(stub, 'Service Setup stub');
+  const headers = stub.readUInt32LE(pe + 24 + 60);
+  assert.ok(headers >= table + sections * 40 && headers <= stub.length, 'Service Setup: invalid PE headers size');
+  let hasRawSection = false;
+  for (let i = 0; i < sections; i++) {
+    const section = table + i * 40;
+    const size = stub.readUInt32LE(section + 16);
+    const offset = stub.readUInt32LE(section + 20);
+    if (size) {
+      assert.ok(offset >= headers && offset + size <= stub.length, 'Service Setup: invalid PE section bounds');
+      hasRawSection = true;
+    }
+  }
+  assert.ok(hasRawSection, 'Service Setup: no file-backed PE section');
+  const archive = executable.subarray(stubLength, footer);
+  inspectZip(archive, version);
+  return { executable, archive };
+}
+
 async function expectedMetadata(directory, version, sourceSha, lifecycle) {
   const { download, checksum } = filenames(version, sourceSha);
-  const path = join(directory, download);
-  assert.ok((await lstat(path)).size <= maxFile, 'Service ZIP exceeds its size limit');
-  const archive = await readFile(path);
-  inspectZip(archive, version);
-  const zip = fingerprint(archive);
-  const sidecar = Buffer.from(`${zip.sha256}  ${download}\n`);
-  return { sidecar, manifest: { schema: 1, version, sourceSha, lifecycle, assets: { [download]: zip, [checksum]: fingerprint(sidecar) } } };
+  const { executable } = await readSetup(join(directory, download), version);
+  const setup = fingerprint(executable);
+  const sidecar = Buffer.from(`${setup.sha256}  ${download}\n`);
+  return { sidecar, manifest: { schema: 1, version, sourceSha, lifecycle, assets: { [download]: setup, [checksum]: fingerprint(sidecar) } } };
 }
 
 export async function verifyBuild(directory, version, sha, { localCheck = false } = {}) {
@@ -194,19 +230,26 @@ export async function verifyBuild(directory, version, sha, { localCheck = false 
   assert.ok(actual?.version === version && actual.sourceSha === sha, 'Windows manifest identity mismatch');
   assert.equal(actual.lifecycle, lifecycle, 'Windows manifest lifecycle mismatch');
   const { sidecar, manifest } = await expectedMetadata(directory, version, sha, lifecycle);
-  assert.ok((await lstat(checksumPath)).size === sidecar.length && (await readFile(checksumPath)).equals(sidecar), 'Invalid service ZIP checksum');
+  assert.ok((await lstat(checksumPath)).size === sidecar.length && (await readFile(checksumPath)).equals(sidecar), 'Invalid Service Setup EXE checksum');
   assert.deepEqual(actual, manifest, 'Windows manifest byte inventory mismatch');
   return { download, checksum, assets };
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href) {
-  assert.equal(process.argv.length, 6, 'Expected candidate directory, version, source SHA and lifecycle');
-  const [directory, version, sha, lifecycle] = process.argv.slice(2);
-  assert.ok([hostedLifecycle, localLifecycle].includes(lifecycle), 'Invalid service release lifecycle');
-  const { download, checksum } = filenames(version, sha);
-  await exactDirectory(directory, [download]);
-  const { sidecar, manifest } = await expectedMetadata(directory, version, sha, lifecycle);
-  await writeFile(join(directory, checksum), sidecar, { flag: 'wx' });
-  await writeFile(join(directory, manifestName), `${JSON.stringify(manifest, null, 2)}\n`, { flag: 'wx' });
-  await verifyBuild(directory, version, sha, { localCheck: lifecycle === localLifecycle });
+  assert.equal(process.argv.length, 6, 'Expected candidate directory, version, source SHA and lifecycle, or --extract-embedded-zip, EXE, version and ZIP destination');
+  if (process.argv[2] === '--extract-embedded-zip') {
+    const [, path, version, destination] = process.argv.slice(2);
+    checkVersion(version);
+    const { archive } = await readSetup(path, version);
+    await writeFile(destination, archive, { flag: 'wx' });
+  } else {
+    const [directory, version, sha, lifecycle] = process.argv.slice(2);
+    assert.ok([hostedLifecycle, localLifecycle].includes(lifecycle), 'Invalid service release lifecycle');
+    const { download, checksum } = filenames(version, sha);
+    await exactDirectory(directory, [download]);
+    const { sidecar, manifest } = await expectedMetadata(directory, version, sha, lifecycle);
+    await writeFile(join(directory, checksum), sidecar, { flag: 'wx' });
+    await writeFile(join(directory, manifestName), `${JSON.stringify(manifest, null, 2)}\n`, { flag: 'wx' });
+    await verifyBuild(directory, version, sha, { localCheck: lifecycle === localLifecycle });
+  }
 }
