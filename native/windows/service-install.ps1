@@ -867,6 +867,20 @@ function Stop-RoostForUpdate($Layout) {
     } finally { $service.Dispose() }
 }
 
+function Move-RoostStoppedProgram([string] $Source, [string] $Destination) {
+    # Task Scheduler can report zero instances before the tray releases its
+    # working directory. The atomic rename itself is the readiness check.
+    $clock = [Diagnostics.Stopwatch]::StartNew()
+    do {
+        try { Move-RoostDurably $Source $Destination; return }
+        catch [ComponentModel.Win32Exception] {
+            if ($_.Exception.GetBaseException().NativeErrorCode -ne 32 -or # ERROR_SHARING_VIOLATION
+                $clock.ElapsedMilliseconds -ge 5000) { throw }
+        }
+        Start-Sleep -Milliseconds 100
+    } while ($true)
+}
+
 function Assert-RoostHeldTraffic([int] $Port) {
     foreach ($path in '/', '/api/v1/auth/setup') {
         try { [void](Microsoft.PowerShell.Utility\Invoke-WebRequest -UseBasicParsing -TimeoutSec 5 -MaximumRedirection 0 -Uri "http://127.0.0.1:$Port$path") }
@@ -1007,7 +1021,7 @@ function Resume-RoostUpgrade($Layout, [object[]] $Tasks, [string] $Sid, [string]
             Assert-RoostPath $hold $false
             Suspend-RoostUpdateTasks $Tasks
             Stop-RoostForUpdate $Layout
-            Move-RoostDurably $Layout.Code $failed
+            Move-RoostStoppedProgram $Layout.Code $failed
         }
         if ((Get-RoostAttributes $failed) -ne -1) {
             Assert-RoostCodeTree $failed $codeAcl
@@ -1077,7 +1091,7 @@ function Update-Roost($Layout, $Registration, [string] $Package, [string] $Sourc
         $db = Open-RoostSnapshot $Layout.Database
         try { Publish-RoostFile ([IO.Path]::Combine($work, 'database.before')) $db '' -Durable }
         finally { $db.Dispose() }
-        Move-RoostDurably $Layout.Code $previous
+        Move-RoostStoppedProgram $Layout.Code $previous
         Move-RoostDurably $staged.Code $Layout.Code
         Start-RoostAfterUpdate $Layout -RequireHold
         Assert-RoostPath $hold $false

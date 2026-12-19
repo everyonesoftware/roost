@@ -369,7 +369,17 @@ test('update recovers interrupted commit and rollback without replaying live SQL
       function Stop-RoostForUpdate { $script:stopped = $true }
       function Move-RoostDurably($from, $to) {
         Initialize-RoostNative;
-        [RoostInstallerNative]::MoveDurably($from, $to);
+        try { [RoostInstallerNative]::MoveDurably($from, $to) }
+        catch [ComponentModel.Win32Exception] {
+          if (-not $script:trayWorkingDirectory -or $from -cne $layout.Code -or $to -cne (Join-Path (Get-RoostUpgradeWorkspace $layout) 'previous') -or
+              $_.Exception.GetBaseException().NativeErrorCode -ne 32) { throw }
+          # Simulate the tray's locked working directory outliving the
+          # scheduler instance. Release it after the first real failure.
+          [Environment]::CurrentDirectory = $script:trayWorkingDirectory;
+          $script:trayWorkingDirectory = $null;
+          $script:observedTrayLock = $true;
+          throw
+        }
         if ($script:retry) { return }
         if (($scenario -eq 'rollback-quarantine' -and $to -like '*Failed update *-wal') -or
             ($scenario -eq 'rollback-restore' -and $to -ceq $layout.Database) -or
@@ -419,7 +429,7 @@ test('update recovers interrupted commit and rollback without replaying live SQL
         New-FixtureProgram $package '0.1.40';
         $source = Join-Path $testRoot 'candidate.exe';
         [IO.File]::WriteAllText($source, 'fixture setup');
-        foreach ($scenario in 'success', 'rollback-clean', 'rollback-quarantine', 'rollback-restore', 'rollback-open', 'commit-held', 'commit-open') {
+        foreach ($scenario in 'success', 'success-tray-draining', 'rollback-clean', 'rollback-quarantine', 'rollback-restore', 'rollback-open', 'commit-held', 'commit-open') {
           $dir = Join-Path $testRoot $scenario;
           $layout = @{ Code=(Join-Path $dir 'code'); State=(Join-Path $dir 'state'); Data=(Join-Path $dir 'state\\data');
             DesktopOwnerSid=$owner; Image=('fixture --desktop-owner-sid ' + $owner) };
@@ -435,10 +445,21 @@ test('update recovers interrupted commit and rollback without replaying live SQL
           $script:stopped = $false;
           $script:published = $false;
           $script:retry = $false;
+          $script:trayWorkingDirectory = $null;
+          $script:observedTrayLock = $false;
+          if ($scenario -eq 'success-tray-draining') {
+            $script:trayWorkingDirectory = [Environment]::CurrentDirectory;
+            [Environment]::CurrentDirectory = $layout.Code;
+          }
           $base = $layout.Clone(); $base.Image = 'fixture';
           $registration = @{ Image=$layout.Image; Account='NT SERVICE\\Roost'; Type=0x10; Start=2 };
-          try { [void](Update-Roost $base $registration $package $source $false); if ($scenario -ne 'success') { throw 'fixture failure did not reach installer' } }
+          try {
+            [void](Update-Roost $base $registration $package $source $false);
+            if ($scenario -notlike 'success*') { throw 'fixture failure did not reach installer' }
+            if ($scenario -eq 'success-tray-draining' -and -not $script:observedTrayLock) { throw 'fixture did not block the first rename' }
+          }
           catch {
+            if ($scenario -eq 'success-tray-draining' -and $script:observedTrayLock) { throw ('first Setup did not wait for the observed tray sharing violation: ' + $_.Exception.Message) }
             if ($scenario -in @('commit-held', 'commit-open', 'rollback-quarantine', 'rollback-restore', 'rollback-open') -and
                 $_.Exception.Message -match 'recovery is pending|could not finish') {
               if ($scenario -eq 'commit-open') { [IO.File]::Copy((Join-Path $testRoot 'after-commit.sqlite'), $layout.Database, $true) }
@@ -448,7 +469,7 @@ test('update recovers interrupted commit and rollback without replaying live SQL
                 throw 'recovery finalized the wrong release';
               }
             } elseif ($scenario -ne 'rollback-clean' -or $_.Exception.Message -notlike '*previous version is running*') { throw }
-          }
+          } finally { if ($script:trayWorkingDirectory) { [Environment]::CurrentDirectory = $script:trayWorkingDirectory } }
           $expectedDb = switch ($scenario) {
             'rollback-open' { Join-Path $testRoot 'after-commit.sqlite'; break }
             'commit-open' { Join-Path $testRoot 'after-commit.sqlite' }
