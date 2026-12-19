@@ -101,6 +101,7 @@ if ($Install -and $Port -eq 9974) {
 }
 if ($Uninstall -and -not $Install -and $Port -eq 0) { Write-Host 'Roost is not installed. Data was retained.'; exit 0 }
 if ($Port -eq 9972) { Write-Host 'output containing TEST_PRIVATE_VALUE'; exit 17 }
+if ($Port -eq 9975) { [Console]::Error.WriteLine('ROOST_START_STATUS:1:1307:0'); Write-Host 'TEST_PRIVATE_VALUE'; exit 1 }
 exit 0
 `
 	if err := os.WriteFile(script, []byte(fixture), 0600); err != nil {
@@ -116,6 +117,7 @@ exit 0
 		{options{port: "9974", quiet: true}, 0, "installed and started"},
 		{options{uninstall: true}, 0, "not installed"},
 		{options{port: "9972"}, 17, "no raw PowerShell output"},
+		{options{port: "9975"}, 1, "SCM state 1, Win32 exit 1307, service exit 0"},
 		{options{}, exitWait, "without confirming"},
 	} {
 		code, report := invokePowerShell(ps, system, root, dir, bootstrap, script, item.opts)

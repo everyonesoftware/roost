@@ -206,6 +206,8 @@ public static class RoostInstallerNative {
     [DllImport("advapi32.dll", SetLastError = true)]
     private static extern bool ControlService(IntPtr service, uint control, out ServiceStatus status);
     [DllImport("advapi32.dll", SetLastError = true)]
+    private static extern bool QueryServiceStatus(IntPtr service, out ServiceStatus status);
+    [DllImport("advapi32.dll", SetLastError = true)]
     private static extern bool DeleteService(IntPtr service);
     [DllImport("user32.dll")]
     private static extern IntPtr GetShellWindow();
@@ -312,6 +314,20 @@ public static class RoostInstallerNative {
                 image, null, IntPtr.Zero, null, @"NT SERVICE\Roost", null);
             if (service == IntPtr.Zero) throw new Win32Exception(Marshal.GetLastWin32Error());
             CloseServiceHandle(service);
+        } finally { CloseServiceHandle(manager); }
+    }
+
+    public static uint[] ReadStartupStatus() {
+        var manager = OpenSCManager(null, null, 1); // SC_MANAGER_CONNECT
+        if (manager == IntPtr.Zero) throw new Win32Exception(Marshal.GetLastWin32Error());
+        try {
+            var service = OpenService(manager, "Roost", 4); // SERVICE_QUERY_STATUS
+            if (service == IntPtr.Zero) throw new Win32Exception(Marshal.GetLastWin32Error());
+            try {
+                ServiceStatus status;
+                if (!QueryServiceStatus(service, out status)) throw new Win32Exception(Marshal.GetLastWin32Error());
+                return new uint[] { status.State, status.ExitCode, status.SpecificCode };
+            } finally { CloseServiceHandle(service); }
         } finally { CloseServiceHandle(manager); }
     }
 
@@ -511,6 +527,27 @@ function Assert-RoostServiceRegistration($Registration, [string] $Image) {
         $Registration.Account -ine 'NT SERVICE\Roost' -or $Registration.Type -ne 0x10) {
         throw 'The SCM registration named Roost is not this distribution. No existing service will be replaced or removed.'
     }
+}
+
+function Get-RoostStartingStatus {
+    $values = [RoostInstallerNative]::ReadStartupStatus()
+    return @{ State = $values[0]; ExitCode = $values[1]; SpecificCode = $values[2] }
+}
+
+function Wait-RoostServiceRunning {
+    $clock = [Diagnostics.Stopwatch]::StartNew()
+    do {
+        $status = Get-RoostStartingStatus
+        if ($status.State -eq 4) { return } # SERVICE_RUNNING
+        # On failed startup the host can shut down the child in STOP_PENDING
+        # before SCM publishes the final exit code with SERVICE_STOPPED.
+        if ($status.State -notin @(2, 3) -or $clock.Elapsed.TotalSeconds -ge 45) {
+            [Console]::Error.WriteLine(('ROOST_START_STATUS:{0}:{1}:{2}' -f $status.State, $status.ExitCode, $status.SpecificCode))
+            throw ('Roost startup did not reach Running (SCM state {0}, Win32 exit {1}, service exit {2}).' -f
+                $status.State, $status.ExitCode, $status.SpecificCode)
+        }
+        Start-Sleep -Milliseconds 200
+    } while ($true)
 }
 
 function Remove-RoostService([string] $Image) {
@@ -802,8 +839,7 @@ function Install-Roost($Layout, [string] $Package, [int] $Port, [bool] $PortSpec
         [void](Invoke-RoostSc @('config', 'Roost', 'start=', 'auto'))
         if ((Get-RoostServiceRegistration).Start -ne 2) { throw 'SCM did not persist automatic startup.' }
         [void](Invoke-RoostSc @('start', 'Roost'))
-        $service = Microsoft.PowerShell.Management\Get-Service -Name Roost
-        try { $service.WaitForStatus('Running', [TimeSpan]::FromSeconds(45)) } finally { $service.Dispose() }
+        Wait-RoostServiceRunning
         foreach ($open in $taskModes) {
             $xml = New-RoostTrayTaskXml $Layout $open
             # TASK_CREATE | TASK_DONT_ADD_PRINCIPAL_ACE, TASK_LOGON_INTERACTIVE_TOKEN.

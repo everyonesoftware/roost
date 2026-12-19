@@ -42,23 +42,26 @@ type Broker struct {
 func Start(dataDir, ownerSID string, job windows.Handle, childDone <-chan struct{}) (*Broker, error) {
 	owner, err := windows.StringToSid(ownerSID)
 	if err != nil || !owner.IsValid() {
-		return nil, errUnavailable
+		return nil, windows.ERROR_INVALID_SID
 	}
 	service, err := windows.StringToSid(serviceSID)
 	if err != nil {
-		return nil, errUnavailable
+		return nil, windows.ERROR_INVALID_SID
 	}
 	user, err := windows.GetCurrentProcessToken().GetTokenUser()
 	if err != nil || !service.Equals(user.User.Sid) {
-		return nil, errUnavailable
+		return nil, windows.ERROR_INVALID_OWNER
 	}
 	pid, err := workerPID(job)
 	if err != nil {
+		if errors.Is(err, errUnavailable) {
+			return nil, windows.ERROR_INVALID_HANDLE
+		}
 		return nil, err
 	}
 	port, err := loopbackPort(pid)
 	if err != nil {
-		return nil, err
+		return nil, windows.ERROR_INVALID_DATA
 	}
 	return start(pipeName, dataDir, service, owner, port, pid, childDone)
 }

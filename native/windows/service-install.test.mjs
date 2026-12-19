@@ -179,13 +179,31 @@ test('installer uses the Explorer SID, never falls back when it is missing, and 
   assert.equal(result.status, 0, result.stdout + result.stderr);
 });
 
+test('startup reports the SCM exit code as soon as the service stops', { skip: !windows }, () => {
+  const result = run(`. ${quote(script('service-install'))};
+    $script:queries = 0
+    function Get-RoostStartingStatus {
+      $script:queries++
+      if ($script:queries -eq 1) { return @{ State = 2; ExitCode = 0; SpecificCode = 0 } }
+      if ($script:queries -eq 2) { return @{ State = 3; ExitCode = 0; SpecificCode = 0 } }
+      if ($script:queries -eq 3) { return @{ State = 1; ExitCode = 1066; SpecificCode = 12345 } }
+      throw 'startup polled again after Stopped'
+    }
+    try { Wait-RoostServiceRunning; throw 'startup accepted a stopped service' }
+    catch { if ($_.Exception.Message -cne 'Roost startup did not reach Running (SCM state 1, Win32 exit 1066, service exit 12345).') { throw } }
+    if ($script:queries -ne 3) { throw 'startup did not wait for the final stopped status' }
+    function Get-RoostStartingStatus { @{ State = 4; ExitCode = 0; SpecificCode = 0 } }
+    Wait-RoostServiceRunning
+    exit 0`);
+  assert.equal(result.status, 0, result.stdout + result.stderr);
+});
+
 test('failed startup or second task registration rolls back owned tasks, service, code and only new settings', { skip: !windows }, () => {
   const result = run(`. ${quote(script('service-install'))};
     # Replace the static SCM registration call; never execute any real SCM mutation.
     $body = (Get-Command Install-Roost).ScriptBlock.ToString();
     if (-not $body.Contains('[RoostInstallerNative]::RegisterDisabledService($Layout.Image)')) { throw 'missing registration fixture seam' }
-    if (-not $body.Contains('Microsoft.PowerShell.Management\\Get-Service -Name Roost')) { throw 'missing service fixture seam' }
-    Set-Item Function:\\Install-Roost ([scriptblock]::Create($body.Replace('[RoostInstallerNative]::RegisterDisabledService($Layout.Image)', '$script:registered = $true').Replace('Microsoft.PowerShell.Management\\Get-Service -Name Roost', 'Get-FixtureService')));
+    Set-Item Function:\\Install-Roost ([scriptblock]::Create($body.Replace('[RoostInstallerNative]::RegisterDisabledService($Layout.Image)', '$script:registered = $true')));
     function Initialize-RoostNative {}
     function Get-RoostServiceSid {}
     function New-RoostDirectory($path) { [void][IO.Directory]::CreateDirectory($path) }
@@ -209,12 +227,7 @@ test('failed startup or second task registration rolls back owned tasks, service
     $script:fixtureFolder | Add-Member ScriptMethod DeleteTask { param($name) $script:tasks.Remove($name) };
     function Get-RoostTaskFolder { $script:fixtureFolder }
     function Get-RoostTrayTask($folder, $open) { $script:tasks[(Get-RoostTrayTaskName $open)] }
-    function Get-FixtureService {
-      $svc = [PSCustomObject]@{};
-      $svc | Add-Member ScriptMethod WaitForStatus {};
-      $svc | Add-Member ScriptMethod Dispose {};
-      $svc;
-    }
+    function Get-RoostStartingStatus { @{ State = 4; ExitCode = 0; SpecificCode = 0 } }
     function Get-RoostLayout([string] $OwnerSid) { if ($OwnerSid) { $script:fixtureOwned } else { $legacy } }
     function Get-RoostServiceRegistration {
       if ($script:registered) { @{ Image = $layout.Image; Account = 'NT SERVICE\\Roost'; Start = 2; Type = 0x10 } }

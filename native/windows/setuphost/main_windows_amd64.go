@@ -11,6 +11,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 	"syscall"
 	"unsafe"
@@ -395,6 +396,17 @@ func summarizePowerShellFailure(output []byte) string {
 		}
 	}
 	for _, line := range bytes.Split(output, []byte{'\n'}) {
+		if detail, ok := strings.CutPrefix(strings.TrimSpace(string(line)), "ROOST_START_STATUS:"); ok {
+			parts := strings.Split(detail, ":")
+			if len(parts) == 3 {
+				state, stateErr := strconv.ParseUint(parts[0], 10, 32)
+				code, codeErr := strconv.ParseUint(parts[1], 10, 32)
+				specific, specificErr := strconv.ParseUint(parts[2], 10, 32)
+				if stateErr == nil && codeErr == nil && specificErr == nil && state >= 1 && state <= 7 {
+					return fmt.Sprintf("Roost did not reach Running (SCM state %d, Win32 exit %d, service exit %d)", state, code, specific)
+				}
+			}
+		}
 		detail, ok := strings.CutPrefix(strings.TrimSpace(string(line)), "ROOST_SETUP_DIAGNOSTIC:")
 		kind, number, colon := strings.Cut(detail, ":")
 		if ok && colon && len(number) > 0 && len(number) <= 4 && strings.IndexFunc(number, func(r rune) bool { return r < '0' || r > '9' }) < 0 {
