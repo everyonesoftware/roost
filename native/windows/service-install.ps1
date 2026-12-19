@@ -88,10 +88,9 @@ function Invoke-RoostSc([string[]] $Arguments) {
 }
 
 function Get-RoostServiceSid {
-    # Ask the OS for the deterministic SID even before the named service exists.
-    $found = [regex]::Matches(((Invoke-RoostSc @('showsid', 'Roost')) -join "`n"), 'S-1-5-80(?:-\d+){5}\b')
-    if ($found.Count -ne 1) { throw 'Could not determine the Windows service SID for Roost.' }
-    return $found[0].Value
+    # Windows assigns this deterministic SID to the fixed service name Roost.
+    # Do not depend on localized sc.exe output being available without a console.
+    return 'S-1-5-80-2425682715-1072981093-2906792451-3910400017-925126350'
 }
 
 function Get-RoostLayout {
