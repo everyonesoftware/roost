@@ -109,47 +109,12 @@ function Invoke-Installer([string] $Operation, [string[]] $Arguments) {
         throw 'Candidate Setup EXE changed during invocation.'
     }
 }
-function Read-RoostPendingDeletes([Microsoft.Win32.RegistryKey] $Session) {
-    # Read the native REG_MULTI_SZ bytes: a null destination is meaningful
-    # (delete rather than rename), including when it is the last record.
-    Add-Type -TypeDefinition @'
-using System.Runtime.InteropServices;
-using Microsoft.Win32.SafeHandles;
-public static class RoostPendingOperations {
-    [DllImport("advapi32.dll", CharSet = CharSet.Unicode)]
-    public static extern int RegQueryValueEx(SafeRegistryHandle key, string name,
-        System.IntPtr reserved, out uint type, byte[] data, ref uint size);
-}
-'@
-    $deletes = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
-    foreach ($name in 'PendingFileRenameOperations', 'PendingFileRenameOperations2') {
-        [uint32]$kind = 0
-        [uint32]$size = 0
-        $status = [RoostPendingOperations]::RegQueryValueEx($session.Handle, $name, [IntPtr]::Zero, [ref]$kind, $null, [ref]$size)
-        if ($status -eq 2) { continue } # ERROR_FILE_NOT_FOUND
-        if ($status -ne 0 -or $kind -ne 7 -or $size -gt 1MB) { throw 'Unable to read the Windows pending file operations queue.' }
-        $bytes = [byte[]]::new($size)
-        if ([RoostPendingOperations]::RegQueryValueEx($session.Handle, $name, [IntPtr]::Zero, [ref]$kind, $bytes, [ref]$size) -ne 0) {
-            throw 'The Windows pending file operations queue changed while being read.'
-        }
-        $fields = [Text.Encoding]::Unicode.GetString($bytes, 0, $size).Split([char]0)
-        for ($i = 0; $i + 1 -lt $fields.Length -and $fields[$i]; $i += 2) {
-            if (-not $fields[$i + 1]) { [void]$deletes.Add(($fields[$i] -replace '^(?:\\\?\?\\|\\\\\?\\)', '')) }
-        }
-    }
-    return ,$deletes
-}
-
 function Assert-UninstallCacheRetired([string] $Launcher) {
     $directory = [IO.Path]::GetDirectoryName($Launcher)
-    if (-not (Test-Path -LiteralPath $directory)) { return }
-    $session = Get-Item -LiteralPath 'HKLM:\SYSTEM\CurrentControlSet\Control\Session Manager'
-    try { $deletes = Read-RoostPendingDeletes $session }
-    finally { $session.Dispose() }
-    foreach ($path in $Launcher, $directory) {
-        if ((Test-Path -LiteralPath $path) -and -not $deletes.Contains($path)) {
-            throw ('The {0} was neither removed nor queued for removal at reboot.' -f [IO.Path]::GetFileName($path))
-        }
+    $clock = [Diagnostics.Stopwatch]::StartNew()
+    while (Test-Path -LiteralPath $directory) {
+        if ($clock.Elapsed.TotalSeconds -ge 25) { throw 'The native uninstaller cache was not removed after the launcher exited.' }
+        Start-Sleep -Milliseconds 150
     }
 }
 

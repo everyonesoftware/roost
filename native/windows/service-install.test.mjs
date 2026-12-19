@@ -387,20 +387,44 @@ test('Installed Apps keeps the native retry launcher until its owned key is remo
   assert.equal(result.status, 0, result.stdout + result.stderr);
 });
 
-test('hosted cache cleanup readback distinguishes queued deletions from renames in both registry values', { skip: !windows }, () => {
-  const result = run(`$ErrorActionPreference = 'Stop';
-    $ast = [Management.Automation.Language.Parser]::ParseFile(${quote(script('service-installer-smoke'))}, [ref]$null, [ref]$null);
-    $fn = $ast.Find({param($node) $node -is [Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq 'Read-RoostPendingDeletes'}, $true);
-    . ([scriptblock]::Create($fn.Extent.Text));
-    $keyPath = 'Software\\Roost-Queue-Test-' + [Guid]::NewGuid();
-    $key = [Microsoft.Win32.Registry]::CurrentUser.CreateSubKey($keyPath);
+test('cleanup lets the captured installer pipes reach EOF before it removes the released executable', { skip: !windows }, () => {
+  const result = run(`. ${quote(script('service-install'))};
+    $root = Join-Path $env:ROOST_TEST_SCRATCH ("Roost's cache cleanup " + [Guid]::NewGuid());
+    $dir = Join-Path $root ('Roost Uninstall-' + [Guid]::NewGuid().ToString('N'));
+    $launcher = Join-Path $dir 'RoostUninstall.exe';
+    $data = Join-Path $root 'settings.json';
+    [void][IO.Directory]::CreateDirectory($dir);
+    [IO.File]::WriteAllText($data, 'preserve');
+    [IO.File]::Copy([Diagnostics.Process]::GetCurrentProcess().MainModule.FileName, $launcher);
     try {
-      $key.SetValue('PendingFileRenameOperations', [string[]]@('\\??\\C:\\PROGRAM FILES\\Fixture\\RoostUninstall.exe', '', '\\??\\C:\\fixture-rename', '\\??\\C:\\fixture-other'), 'MultiString');
-      $key.SetValue('PendingFileRenameOperations2', [string[]]@('\\??\\C:\\Program Files\\Fixture', ''), 'MultiString');
-      $deletes = Read-RoostPendingDeletes $key;
-      if ($deletes.Count -ne 2 -or -not $deletes.Contains('C:\\Program Files\\Fixture\\RoostUninstall.exe') -or
-          -not $deletes.Contains('C:\\Program Files\\Fixture')) { throw 'Pending delete readback did not preserve both empty destinations' }
-    } finally { $key.Dispose(); [Microsoft.Win32.Registry]::CurrentUser.DeleteSubKeyTree($keyPath, $false) }
+      $hold = [IO.File]::Open($launcher, 'Open', 'Read', 'Read');
+      try {
+        $child = @'
+. ${quote(script('service-install'))}
+Remove-RoostUninstallCache $env:ROOST_TEST_CACHE_DIR $env:ROOST_TEST_CACHE_EXE
+[Console]::WriteLine('cleanup launched')
+'@;
+        $encoded = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($child));
+        $info = [Diagnostics.ProcessStartInfo]::new((Join-Path $PSHOME 'powershell.exe'), "-NoProfile -NonInteractive -EncodedCommand $encoded");
+        $info.UseShellExecute = $false;
+        $info.CreateNoWindow = $true;
+        $info.RedirectStandardOutput = $true;
+        $info.RedirectStandardError = $true;
+        $info.EnvironmentVariables['ROOST_TEST_CACHE_DIR'] = $dir;
+        $info.EnvironmentVariables['ROOST_TEST_CACHE_EXE'] = $launcher;
+        $process = [Diagnostics.Process]::Start($info);
+        try {
+          $stdout = $process.StandardOutput.ReadToEndAsync();
+          $stderr = $process.StandardError.ReadToEndAsync();
+          if (-not $process.WaitForExit(8000) -or -not $stdout.Wait(2000) -or -not $stderr.Wait(2000)) { throw 'the cleanup process kept the installer output pipes open' }
+          if ($process.ExitCode -ne 0 -or $stdout.Result.Trim() -cne 'cleanup launched') { throw ('fixture launch failed: ' + $stderr.Result) }
+        } finally { $process.Dispose() }
+        if (-not [IO.File]::Exists($launcher)) { throw 'cache vanished while its file was pinned' }
+      } finally { $hold.Dispose() }
+      $timer = [Diagnostics.Stopwatch]::StartNew();
+      while ([IO.Directory]::Exists($dir) -and $timer.Elapsed.TotalSeconds -lt 12) { Start-Sleep -Milliseconds 100 }
+      if ([IO.Directory]::Exists($dir) -or [IO.File]::ReadAllText($data) -cne 'preserve') { throw 'unexpected cleanup scope or retained cache' }
+    } finally { [IO.Directory]::Delete($root, $true) }
     exit 0`);
   assert.equal(result.status, 0, result.stdout + result.stderr);
 });

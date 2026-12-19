@@ -177,16 +177,23 @@ public static class RoostInstallerNative {
     private struct Luid { public uint LowPart; public int HighPart; }
     [StructLayout(LayoutKind.Sequential)]
     private struct Privileges { public uint Count; public Luid Id; public uint Attributes; }
+    [StructLayout(LayoutKind.Sequential)]
+    private struct StartupInfo {
+        public int Size;
+        public IntPtr Reserved, Desktop, Title;
+        public uint X, Y, Width, Height, Columns, Rows, Fill, Flags;
+        public ushort ShowWindow, ReservedSize;
+        public IntPtr ReservedBytes, StandardInput, StandardOutput, StandardError;
+    }
+    [StructLayout(LayoutKind.Sequential)]
+    private struct ProcessInfo { public IntPtr Process, Thread; public uint ProcessId, ThreadId; }
 
     [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
     private static extern bool CreateDirectory(string path, ref SecurityAttributes security);
     [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
-    private static extern bool MoveFileEx(string path, string destination, uint flags);
-
-    public static void DeleteAfterRestart(string path) {
-        if (!MoveFileEx(path, null, 4)) // MOVEFILE_DELAY_UNTIL_REBOOT
-            throw new Win32Exception(Marshal.GetLastWin32Error());
-    }
+    private static extern bool CreateProcess(string image, StringBuilder commandLine, IntPtr processAttributes,
+        IntPtr threadAttributes, bool inheritHandles, uint creationFlags, IntPtr environment, string workingDirectory,
+        ref StartupInfo startup, out ProcessInfo process);
     [DllImport("advapi32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
     private static extern bool LookupPrivilegeValue(string system, string name, out Luid luid);
     [DllImport("advapi32.dll", SetLastError = true)]
@@ -240,6 +247,26 @@ public static class RoostInstallerNative {
     private static extern bool OpenProcessToken(IntPtr process, uint access, out IntPtr token);
     [DllImport("advapi32.dll", SetLastError = true)]
     private static extern bool GetTokenInformation(IntPtr token, int kind, out uint value, int size, out int needed);
+
+    public static void StartCacheCleanup(string encodedCommand) {
+        var system = Environment.SystemDirectory;
+        var windows = System.IO.Path.GetDirectoryName(system);
+        var powershell = System.IO.Path.Combine(system, @"WindowsPowerShell\v1.0");
+        var image = System.IO.Path.Combine(powershell, "powershell.exe");
+        var args = new StringBuilder("\"" + image + "\" -NoLogo -NoProfile -NonInteractive -EncodedCommand " + encodedCommand);
+        var environment = Marshal.StringToHGlobalUni("PATH=" + system + "\0PSModulePath=" + System.IO.Path.Combine(powershell, "Modules") +
+            "\0SystemRoot=" + windows + "\0WINDIR=" + windows + "\0\0");
+        try {
+            var startup = new StartupInfo { Size = Marshal.SizeOf(typeof(StartupInfo)) };
+            ProcessInfo process;
+            // No inherited handles: in particular, the Go launcher's output
+            // pipe must reach EOF before the cached EXE can exit and unlock.
+            if (!CreateProcess(image, args, IntPtr.Zero, IntPtr.Zero, false, 0x08000400, environment, system, ref startup, out process))
+                throw new Win32Exception(Marshal.GetLastWin32Error()); // CREATE_NO_WINDOW | CREATE_UNICODE_ENVIRONMENT
+            CloseHandle(process.Thread);
+            CloseHandle(process.Process);
+        } finally { Marshal.FreeHGlobal(environment); }
+    }
 
     public sealed class DesktopOwner {
         public string Sid;
@@ -590,17 +617,47 @@ function Register-RoostInstalledApps($Layout, [string] $Source) {
     } finally { $root.Dispose() }
 }
 
+function Start-RoostUninstallCacheCleanup([string] $Directory, [string] $Executable) {
+    # The native image may still be mapped by both the elevated and the
+    # original launcher. Release them before trying to remove their cache.
+    # This worker has just one target, no user-supplied script, and no recursion.
+    if ([IO.Path]::GetDirectoryName($Executable) -cne $Directory -or
+        [IO.Path]::GetFileName($Executable) -cne 'RoostUninstall.exe') { throw 'Unexpected uninstall cache target.' }
+    $target = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($Executable))
+    $cleanup = @'
+$ErrorActionPreference = 'Stop'
+$path = [Text.Encoding]::Unicode.GetString([Convert]::FromBase64String('__TARGET__'))
+$dir = [IO.Path]::GetDirectoryName($path)
+$clock = [Diagnostics.Stopwatch]::StartNew()
+do {
+    try { $attrs = [IO.File]::GetAttributes($dir) }
+    catch [IO.DirectoryNotFoundException], [IO.FileNotFoundException] { exit 0 }
+    if (($attrs -band 0x450) -ne 0x10) { exit 1 }
+    try {
+        try { $attrs = [IO.File]::GetAttributes($path) }
+        catch [IO.FileNotFoundException] { $attrs = 0 }
+        if ($attrs -band 0x450) { exit 1 }
+        [IO.File]::Delete($path)
+        [IO.Directory]::Delete($dir)
+        exit 0
+    } catch [IO.DirectoryNotFoundException] { exit 0 }
+    catch [IO.IOException], [UnauthorizedAccessException] { [Threading.Thread]::Sleep(150) }
+    catch { exit 1 }
+} while ($clock.Elapsed.TotalSeconds -lt 20)
+exit 1
+'@
+    $encoded = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($cleanup.Replace('__TARGET__', $target)))
+    Initialize-RoostNative
+    [RoostInstallerNative]::StartCacheCleanup($encoded)
+}
+
 function Remove-RoostUninstallCache([string] $Directory, [string] $Executable) {
-    try { [IO.File]::Delete($Executable) }
-    catch [IO.IOException], [UnauthorizedAccessException] {
-        # The native launcher can still be executing. Only its unique cache
-        # path is affected; service files and Installed Apps are already gone.
-        Initialize-RoostNative
-        [RoostInstallerNative]::DeleteAfterRestart($Executable)
-        [RoostInstallerNative]::DeleteAfterRestart($Directory)
-        return
+    try {
+        [IO.File]::Delete($Executable)
+        [IO.Directory]::Delete($Directory)
+    } catch [IO.IOException], [UnauthorizedAccessException] {
+        Start-RoostUninstallCacheCleanup $Directory $Executable
     }
-    [IO.Directory]::Delete($Directory)
 }
 
 function Remove-RoostInstalledApps($Layout, [string] $Sid) {
