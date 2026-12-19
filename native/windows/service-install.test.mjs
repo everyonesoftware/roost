@@ -387,6 +387,24 @@ test('Installed Apps keeps the native retry launcher until its owned key is remo
   assert.equal(result.status, 0, result.stdout + result.stderr);
 });
 
+test('hosted cache cleanup readback distinguishes queued deletions from renames in both registry values', { skip: !windows }, () => {
+  const result = run(`$ErrorActionPreference = 'Stop';
+    $ast = [Management.Automation.Language.Parser]::ParseFile(${quote(script('service-installer-smoke'))}, [ref]$null, [ref]$null);
+    $fn = $ast.Find({param($node) $node -is [Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq 'Read-RoostPendingDeletes'}, $true);
+    . ([scriptblock]::Create($fn.Extent.Text));
+    $keyPath = 'Software\\Roost-Queue-Test-' + [Guid]::NewGuid();
+    $key = [Microsoft.Win32.Registry]::CurrentUser.CreateSubKey($keyPath);
+    try {
+      $key.SetValue('PendingFileRenameOperations', [string[]]@('\\??\\C:\\PROGRAM FILES\\Fixture\\RoostUninstall.exe', '', '\\??\\C:\\fixture-rename', '\\??\\C:\\fixture-other'), 'MultiString');
+      $key.SetValue('PendingFileRenameOperations2', [string[]]@('\\??\\C:\\Program Files\\Fixture', ''), 'MultiString');
+      $deletes = Read-RoostPendingDeletes $key;
+      if ($deletes.Count -ne 2 -or -not $deletes.Contains('C:\\Program Files\\Fixture\\RoostUninstall.exe') -or
+          -not $deletes.Contains('C:\\Program Files\\Fixture')) { throw 'Pending delete readback did not preserve both empty destinations' }
+    } finally { $key.Dispose(); [Microsoft.Win32.Registry]::CurrentUser.DeleteSubKeyTree($keyPath, $false) }
+    exit 0`);
+  assert.equal(result.status, 0, result.stdout + result.stderr);
+});
+
 test('uninstall resumes after delayed SCM deletion only with protected ownership evidence', { skip: !windows }, () => {
   const result = run(`. ${quote(script('service-install'))};
     function Get-RoostLayout { $fixed }
