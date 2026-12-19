@@ -7,7 +7,8 @@ param(
     [Parameter(ParameterSetName = 'Install')][ValidateNotNullOrEmpty()][string] $Snapshot,
     [Parameter(ParameterSetName = 'Install')][string[]] $Origins = @(),
     [Parameter(ParameterSetName = 'Install')][switch] $UseExplorerDesktop,
-    [Parameter(ParameterSetName = 'Install')][switch] $ShowFinish
+    [Parameter(ParameterSetName = 'Install')][switch] $ShowFinish,
+    [string] $SetupExecutable
 )
 
 $ErrorActionPreference = 'Stop'
@@ -130,6 +131,7 @@ function Get-RoostDirectorySddl([string] $Role, [string] $Sid, [string] $Desktop
         State { return "O:BAD:P$admin(A;;FRFX;;;$Sid)" }
         Data  { return "O:${Sid}D:P$admin(A;OICI;FA;;;$Sid)" }
         Removal { return "O:BAD:P$admin" }
+        UninstallCache { return "O:BAD:P$admin(A;OICI;FRFX;;;BU)" }
         default { throw 'Invalid Roost directory role.' }
     }
 }
@@ -178,6 +180,13 @@ public static class RoostInstallerNative {
 
     [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
     private static extern bool CreateDirectory(string path, ref SecurityAttributes security);
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    private static extern bool MoveFileEx(string path, string destination, uint flags);
+
+    public static void DeleteAfterRestart(string path) {
+        if (!MoveFileEx(path, null, 4)) // MOVEFILE_DELAY_UNTIL_REBOOT
+            throw new Win32Exception(Marshal.GetLastWin32Error());
+    }
     [DllImport("advapi32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
     private static extern bool LookupPrivilegeValue(string system, string name, out Luid luid);
     [DllImport("advapi32.dll", SetLastError = true)]
@@ -522,6 +531,100 @@ function Get-RoostServiceRegistration {
     finally { $key.Dispose() }
 }
 
+function Open-RoostInstalledAppsRoot([bool] $Writable) {
+    $machine = [Microsoft.Win32.RegistryKey]::OpenBaseKey('LocalMachine', 'Registry64')
+    try { return $machine.OpenSubKey('SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall', $Writable) }
+    finally { $machine.Dispose() }
+}
+
+function Assert-RoostUninstallCache([string] $Directory, [string] $Executable) {
+    $sddl = Get-RoostDirectorySddl UninstallCache
+    Assert-RoostDirectoryAcl $Directory $sddl
+    Assert-RoostPath $Executable $false
+    $sections = [Security.AccessControl.AccessControlSections]'Access, Owner'
+    $acl = [IO.File]::GetAccessControl($Executable, $sections)
+    Assert-RoostAcl $Executable $acl ([Security.AccessControl.RawSecurityDescriptor]::new($sddl)) -Inherited -Directory $false
+}
+
+function Get-RoostCachedExecutablePattern($Layout) {
+    return [regex]::Escape([IO.Path]::GetDirectoryName($Layout.Code) + '\') + 'Roost Uninstall-[0-9a-f]{32}\\RoostUninstall\.exe'
+}
+
+function Register-RoostInstalledApps($Layout, [string] $Source) {
+    Assert-RoostPath $Source $false
+    $root = Open-RoostInstalledAppsRoot $true
+    try {
+        $existing = $root.OpenSubKey('RoostService')
+        if ($existing) { $existing.Dispose(); throw 'A Roost Service Installed Apps entry already exists.' }
+        # Do not reuse a path scheduled for deletion by an earlier uninstall.
+        # This must be reachable before UAC; the data root is not accessible
+        # to ordinary users and is deliberately left that way.
+        $directory = [IO.Path]::Combine([IO.Path]::GetDirectoryName($Layout.Code), 'Roost Uninstall-' + [Guid]::NewGuid().ToString('N'))
+        $executable = [IO.Path]::Combine($directory, 'RoostUninstall.exe')
+        $created = $false
+        $key = $null
+        try {
+            New-RoostDirectory $directory (Get-RoostDirectorySddl UninstallCache) $false
+            $created = $true
+            Copy-RoostFile $Source $executable
+            Assert-RoostUninstallCache $directory $executable
+            $key = $root.CreateSubKey('RoostService')
+            $command = '"{0}" --uninstall' -f $executable
+            $key.SetValue('UninstallString', $command, 'String')
+            $key.SetValue('InstallLocation', $Layout.Code, 'String')
+            $key.SetValue('Publisher', 'Everyone Software', 'String')
+            $key.SetValue('NoModify', 1, 'DWord')
+            $key.SetValue('NoRepair', 1, 'DWord')
+            $key.SetValue('DisplayName', 'Roost Service', 'String')
+            if ($key.GetValue('UninstallString') -cne $command -or $key.GetValue('DisplayName') -cne 'Roost Service') {
+                throw 'Windows did not persist the Roost Service Installed Apps entry.'
+            }
+        } catch {
+            if ($key) { $key.Dispose(); $key = $null; $root.DeleteSubKey('RoostService', $false) }
+            if ($created) {
+                [IO.File]::Delete($executable)
+                [IO.Directory]::Delete($directory)
+            }
+            throw
+        } finally { if ($key) { $key.Dispose() } }
+    } finally { $root.Dispose() }
+}
+
+function Remove-RoostUninstallCache([string] $Directory, [string] $Executable) {
+    try { [IO.File]::Delete($Executable) }
+    catch [IO.IOException], [UnauthorizedAccessException] {
+        # The native launcher can still be executing. Only its unique cache
+        # path is affected; service files and Installed Apps are already gone.
+        Initialize-RoostNative
+        [RoostInstallerNative]::DeleteAfterRestart($Executable)
+        [RoostInstallerNative]::DeleteAfterRestart($Directory)
+        return
+    }
+    [IO.Directory]::Delete($Directory)
+}
+
+function Remove-RoostInstalledApps($Layout, [string] $Sid) {
+    $root = Open-RoostInstalledAppsRoot $true
+    try {
+        $key = $root.OpenSubKey('RoostService')
+        if (-not $key) { return }
+        try {
+            $match = [regex]::Match([string]$key.GetValue('UninstallString'), ('\A"(' + (Get-RoostCachedExecutablePattern $Layout) + ')" --uninstall\z'))
+            if (-not $match.Success -or $key.GetValue('InstallLocation') -cne $Layout.Code -or
+                $key.GetValue('DisplayName') -cne 'Roost Service' -or $key.GetValue('Publisher') -cne 'Everyone Software') {
+                throw 'The Installed Apps entry named Roost Service does not belong to this installation.'
+            }
+        } finally { $key.Dispose() }
+        $executable = $match.Groups[1].Value
+        $directory = [IO.Path]::GetDirectoryName($executable)
+        Assert-RoostDirectoryAcl $Layout.State (Get-RoostDirectorySddl State $Sid)
+        Assert-RoostUninstallCache $directory $executable
+        # Keep the command fully usable until service removal is committed.
+        $root.DeleteSubKey('RoostService', $false)
+        Remove-RoostUninstallCache $directory $executable
+    } finally { $root.Dispose() }
+}
+
 function Assert-RoostServiceRegistration($Registration, [string] $Image) {
     if ($null -eq $Registration -or $Registration.Image -cne $Image -or
         $Registration.Account -ine 'NT SERVICE\Roost' -or $Registration.Type -ne 0x10) {
@@ -756,7 +859,7 @@ function Show-RoostFinish($Layout, $Desktop) {
     } finally { $form.Dispose() }
 }
 
-function Install-Roost($Layout, [string] $Package, [int] $Port, [bool] $PortSpecified, [string] $Snapshot, [string[]] $Origins, [bool] $OriginsSpecified) {
+function Install-Roost($Layout, [string] $Package, [int] $Port, [bool] $PortSpecified, [string] $Snapshot, [string[]] $Origins, [bool] $OriginsSpecified, [string] $SourceExecutable) {
     if ($null -ne (Get-RoostServiceRegistration)) { throw 'Roost is already registered. This is a fresh installer, not an upgrade.' }
     foreach ($parent in @([IO.Path]::GetDirectoryName($Layout.Code), [IO.Path]::GetDirectoryName($Layout.State))) { Assert-RoostPath $parent $true }
     if ((Get-RoostAttributes $Layout.Code) -ne -1) { throw 'The fixed Roost Service program directory already exists; refusing to replace it.' }
@@ -851,6 +954,7 @@ function Install-Roost($Layout, [string] $Package, [int] $Port, [bool] $PortSpec
             Assert-RoostTrayTask $persistedTask $Layout $open
             if (-not $persistedTask.Enabled) { throw 'The Roost tray task is disabled after registration.' }
         }
+        if ($SourceExecutable) { Register-RoostInstalledApps $Layout $SourceExecutable }
     } catch {
         if ($registered) {
             try {
@@ -951,6 +1055,7 @@ function Uninstall-Roost($Layout) {
     }
     if ($null -eq $registration -and -not $removal) {
         if ($codeExists) { throw 'No Roost SCM registration exists; refusing to delete an unverified program directory.' }
+        Remove-RoostInstalledApps $Layout $sid
         Write-Host 'Roost is not installed. Data was retained.'
         return
     }
@@ -971,23 +1076,55 @@ function Uninstall-Roost($Layout) {
         $Layout = Get-RoostLayout $removal.DesktopOwnerSid
     }
     Complete-RoostRemoval $Layout $sid $removal
+    Remove-RoostInstalledApps $Layout $sid
     Write-Host 'Roost service and program files were removed. The household database was retained.'
+}
+
+function Enter-RoostOperation($Layout) {
+    # Program Files stays present throughout setup and is shared across desktop
+    # sessions. Create a new, exclusive handle; the kernel removes it on exit.
+    $parent = [IO.Path]::GetDirectoryName($Layout.Code)
+    Assert-RoostPath $parent $true
+    $path = [IO.Path]::Combine($parent, '.roost-service-setup.lock')
+    try {
+        return [IO.FileStream]::new($path, [IO.FileMode]::CreateNew, [IO.FileAccess]::ReadWrite,
+            [IO.FileShare]::None, 4096, [IO.FileOptions]::DeleteOnClose)
+    }
+    catch [IO.IOException], [UnauthorizedAccessException] {
+        throw 'Another Roost Setup operation may be running, or the setup lock could not be opened. Close other Roost installers and retry.'
+    }
+}
+
+function Confirm-RoostSetupExecutable($Layout, [string] $SetupExecutable, [bool] $Uninstall) {
+    if ($SetupExecutable -and $SetupExecutable -match ('\A' + (Get-RoostCachedExecutablePattern $layout) + '\z')) {
+        $root = Open-RoostInstalledAppsRoot $false
+        try {
+            $entry = $root.OpenSubKey('RoostService')
+            try {
+                if (-not $Uninstall -or -not $entry -or $entry.GetValue('UninstallString') -cne ('"{0}" --uninstall' -f $SetupExecutable)) {
+                    throw 'This cached Setup executable is not the active Roost uninstaller.'
+                }
+            } finally { if ($entry) { $entry.Dispose() } }
+        } finally { $root.Dispose() }
+    }
 }
 
 if ($MyInvocation.InvocationName -ne '.') {
     Assert-RoostAdministrator
     $layout = Get-RoostLayout
-    if ($Uninstall) { Uninstall-Roost $layout }
-    else {
+    $operation = Enter-RoostOperation $layout
+    try {
+        Confirm-RoostSetupExecutable $layout $SetupExecutable ([bool]$Uninstall)
+        if ($Uninstall) { Uninstall-Roost $layout; return }
         if ($ShowFinish -and -not $UseExplorerDesktop) { throw 'The finish screen requires the Explorer desktop.' }
         $desktop = Resolve-RoostDesktopOwner ([bool]$UseExplorerDesktop)
         $layout = Get-RoostLayout $desktop.Sid
-        Install-Roost $layout $PSScriptRoot $Port ($PSBoundParameters.ContainsKey('Port')) $Snapshot $Origins ($PSBoundParameters.ContainsKey('Origins'))
-        try { Invoke-RoostTrayTask $layout $desktop $false }
-        catch { Write-Host 'Roost tray will start at the next sign-in.' }
-        if ($ShowFinish) {
-            try { Show-RoostFinish $layout $desktop }
-            catch { Write-Host 'Roost finish screen was unavailable.' }
-        }
+        Install-Roost $layout $PSScriptRoot $Port ($PSBoundParameters.ContainsKey('Port')) $Snapshot $Origins ($PSBoundParameters.ContainsKey('Origins')) $SetupExecutable
+    } finally { $operation.Dispose() }
+    try { Invoke-RoostTrayTask $layout $desktop $false }
+    catch { Write-Host 'Roost tray will start at the next sign-in.' }
+    if ($ShowFinish) {
+        try { Show-RoostFinish $layout $desktop }
+        catch { Write-Host 'Roost finish screen was unavailable.' }
     }
 }

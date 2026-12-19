@@ -232,6 +232,7 @@ test('failed startup or second task registration rolls back owned tasks, service
     function Get-RoostServiceRegistration {
       if ($script:registered) { @{ Image = $layout.Image; Account = 'NT SERVICE\\Roost'; Start = 2; Type = 0x10 } }
     }
+    function Remove-RoostInstalledApps { if ([IO.Directory]::Exists($layout.Code)) { throw 'Installed Apps removed before code cleanup' } }
     function Invoke-RoostSc($arguments) {
       if ($arguments[0] -eq 'start') {
         if ($scenario -like 'task-*') { return }
@@ -296,10 +297,101 @@ test('failed startup or second task registration rolls back owned tasks, service
   assert.equal(result.status, 0, result.stdout + result.stderr);
 });
 
+test('installer operations exclude another Windows process and release the lock when the owner exits', { skip: !windows }, () => {
+  const result = run(`. ${quote(script('service-install'))};
+    $dir = Join-Path $env:ROOST_TEST_SCRATCH ('roost-operation-' + [Guid]::NewGuid());
+    [void][IO.Directory]::CreateDirectory($dir);
+    try {
+      $layout = @{ Code = (Join-Path $dir 'program') };
+      $hold = Enter-RoostOperation $layout;
+      try {
+        $env:ROOST_TEST_OPERATION_CODE = $layout.Code;
+        $child = @'
+. ${quote(script('service-install'))}
+try { $lock = Enter-RoostOperation @{ Code = $env:ROOST_TEST_OPERATION_CODE }; $lock.Dispose(); exit 97 }
+catch { if ($_.Exception.Message -notlike 'Another Roost Setup operation*') { exit 98 } }
+exit 0
+'@;
+        & (Join-Path $PSHOME 'powershell.exe') -NoProfile -NonInteractive -EncodedCommand ([Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($child)));
+        if ($LASTEXITCODE -ne 0) { throw "competing process did not honor Setup lock: $LASTEXITCODE" }
+      } finally { $hold.Dispose() }
+      $exitWithoutDisposal = @'
+. ${quote(script('service-install'))}
+$hold = Enter-RoostOperation @{ Code = $env:ROOST_TEST_OPERATION_CODE }
+[Environment]::Exit(0)
+'@;
+      & (Join-Path $PSHOME 'powershell.exe') -NoProfile -NonInteractive -EncodedCommand ([Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($exitWithoutDisposal)));
+      if ($LASTEXITCODE -ne 0) { throw 'lock holder could not acquire the operation lock' }
+      $retry = Enter-RoostOperation $layout;
+      $retry.Dispose();
+      if ([IO.Directory]::GetFileSystemEntries($dir).Length) { throw 'stale lock file remained' }
+    } finally { [IO.Directory]::Delete($dir, $true) }
+    exit 0`);
+  assert.equal(result.status, 0, result.stdout + result.stderr);
+});
+
+test('Installed Apps keeps the native retry launcher until its owned key is removed', { skip: !windows }, () => {
+  const result = run(`. ${quote(script('service-install'))};
+    $keyPath = 'Software\\Roost-Uninstall-Test-' + [Guid]::NewGuid();
+    [Microsoft.Win32.Registry]::CurrentUser.CreateSubKey($keyPath).Dispose();
+    function Open-RoostInstalledAppsRoot([bool] $Writable) { [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey($keyPath, $Writable) }
+    function New-RoostDirectory($path) { [void][IO.Directory]::CreateDirectory($path) }
+    function Set-RoostProgramOwner {}
+    function Assert-RoostAcl {}
+    function Assert-RoostDirectoryAcl { param($path) Assert-RoostPath $path $true }
+    $dir = Join-Path $env:ROOST_TEST_SCRATCH ("Roost's uninstall test " + [Guid]::NewGuid());
+    $layout = @{ Code = (Join-Path $dir 'program'); State = $dir };
+    $data = Join-Path $dir 'data';
+    [void][IO.Directory]::CreateDirectory($data);
+    $sentinel = Join-Path $data 'settings.json';
+    [IO.File]::WriteAllText($sentinel, 'preserve');
+    $source = Join-Path $dir 'download.exe';
+    [IO.File]::WriteAllText($source, 'fixture setup image');
+    try {
+      Register-RoostInstalledApps $layout $source;
+      [IO.File]::Delete($source);
+      $root = Open-RoostInstalledAppsRoot $true;
+      try {
+        $key = $root.OpenSubKey('RoostService', $true);
+        try {
+          $command = [regex]::Match($key.GetValue('UninstallString'), '^"([^"]+)" --uninstall$');
+          if ($key.GetValue('DisplayName') -cne 'Roost Service' -or $key.GetValue('InstallLocation') -cne $layout.Code -or
+              -not $command.Success) { throw 'wrong Installed Apps values' }
+          $launcher = $command.Groups[1].Value;
+          if ([IO.File]::ReadAllText($launcher) -cne 'fixture setup image') { throw 'uninstaller did not retain a copy' }
+          Confirm-RoostSetupExecutable $layout $launcher $true;
+          $stale = Join-Path $dir ('Roost Uninstall-' + [Guid]::NewGuid().ToString('N') + '\\RoostUninstall.exe');
+          try { Confirm-RoostSetupExecutable $layout $stale $true; throw 'stale launcher was authorized' }
+          catch { if ($_.Exception.Message -notlike '*not the active Roost uninstaller*') { throw } }
+          $key.SetValue('Publisher', 'foreign');
+          try { Remove-RoostInstalledApps $layout (Get-RoostServiceSid); throw 'foreign entry removed' }
+          catch { if ($_.Exception.Message -notlike '*does not belong*') { throw } }
+          if (-not [IO.File]::Exists($launcher)) { throw 'removed installed launcher on refusal' }
+          $key.SetValue('Publisher', 'Everyone Software');
+          $key.CreateSubKey('collision').Dispose();
+        } finally { $key.Dispose() }
+        try { Remove-RoostInstalledApps $layout (Get-RoostServiceSid); throw 'registry deletion unexpectedly succeeded' }
+        catch { if ($_.Exception.GetBaseException() -isnot [InvalidOperationException]) { throw } }
+        if (-not [IO.File]::Exists($launcher)) { throw 'failed deregistration removed the retry launcher' }
+        $retry = $root.OpenSubKey('RoostService', $true);
+        try { $retry.DeleteSubKey('collision') } finally { $retry.Dispose() }
+        Remove-RoostInstalledApps $layout (Get-RoostServiceSid);
+        if ($root.OpenSubKey('RoostService') -or [IO.File]::Exists($launcher)) { throw 'entry or launcher remained' }
+        if ([IO.File]::ReadAllText($sentinel) -cne 'preserve') { throw 'retained data changed' }
+      } finally { $root.Dispose() }
+    } finally {
+      [Microsoft.Win32.Registry]::CurrentUser.DeleteSubKeyTree($keyPath, $false);
+      [IO.Directory]::Delete($dir, $true);
+    }
+    exit 0`);
+  assert.equal(result.status, 0, result.stdout + result.stderr);
+});
+
 test('uninstall resumes after delayed SCM deletion only with protected ownership evidence', { skip: !windows }, () => {
   const result = run(`. ${quote(script('service-install'))};
     function Get-RoostLayout { $fixed }
     function Get-RoostServiceRegistration { $script:registration }
+    function Remove-RoostInstalledApps {}
     function Get-RoostServiceSid { 'S-1-5-80-1-2-3-4-5' }
     function Initialize-RoostNative {}
     function New-RoostDirectory($path) { [void][IO.Directory]::CreateDirectory($path) }

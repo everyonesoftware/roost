@@ -93,13 +93,13 @@ func run(args []string) int {
 		// the selected executable and until the elevated child terminates.
 		return promptForElevation(image, args)
 	}
-	code, message := setupElevated(z, opts)
+	code, message := setupElevated(z, opts, image)
 	if code != 0 {
 		setupFailure(code, message)
 	} else {
 		fmt.Println("Roost Setup: " + message)
 	}
-	if !opts.quiet && (code != 0 || opts.uninstall || message == finishUnavailable) {
+	if !opts.quiet && (code != 0 || message == finishUnavailable) {
 		icon := uintptr(0x40) // MB_ICONINFORMATION
 		if code != 0 {
 			icon = 0x10
@@ -183,7 +183,7 @@ func promptForElevation(image string, args []string) int {
 	return 0
 }
 
-func setupElevated(z *zip.Reader, opts options) (code int, message string) {
+func setupElevated(z *zip.Reader, opts options, image string) (code int, message string) {
 	var systemPins, workPins pathPins
 	defer systemPins.close()
 	windowsRoot, system, powershell, err := trustedPowerShell(&systemPins)
@@ -251,7 +251,7 @@ func setupElevated(z *zip.Reader, opts options) (code int, message string) {
 	if err := writeBootstrap(bootstrap); err != nil {
 		return exitWorkspace, "could not create private PowerShell bootstrap" + winErrorNumber(err)
 	}
-	return invokePowerShell(powershell, system, windowsRoot, temp, bootstrap, script, opts)
+	return invokePowerShell(powershell, system, windowsRoot, temp, bootstrap, script, opts, image)
 }
 
 func trustedPowerShell(pins *pathPins) (root, system, powershell string, err error) {
@@ -280,14 +280,15 @@ func trustedPowerShell(pins *pathPins) (root, system, powershell string, err err
 
 // Windows PowerShell can reconstruct PSModulePath at startup. Reset it before
 // executing any cmdlets from the package (or module lookups on its behalf).
-const powerShellBootstrap = `param([string] $Script, [string] $ModulePath, [switch] $Uninstall, [switch] $Quiet, [switch] $CurrentDesktopOwner, [int] $Port)
+const powerShellBootstrap = `param([string] $Script, [string] $ModulePath, [switch] $Uninstall, [switch] $Quiet, [switch] $CurrentDesktopOwner, [int] $Port, [string] $SetupExecutable)
 $ErrorActionPreference = 'Stop'
 [Environment]::SetEnvironmentVariable('PSModulePath', $ModulePath, 'Process')
 $global:LASTEXITCODE = 0
 try {
-  if ($Uninstall) { & $Script -Uninstall }
+  if ($Uninstall) { & $Script -Uninstall -SetupExecutable $SetupExecutable }
   else {
     $options = @{ Install = $true }
+    if ($SetupExecutable) { $options.SetupExecutable = $SetupExecutable }
     if (-not $Quiet) { $options.ShowFinish = $true }
     if (-not $CurrentDesktopOwner) { $options.UseExplorerDesktop = $true }
     if ($PSBoundParameters.ContainsKey('Port')) { $options.Port = $Port }
@@ -309,11 +310,16 @@ func writeBootstrap(path string) error {
 	return errors.Join(writeErr, f.Close())
 }
 
-func invokePowerShell(powershell, system, windowsRoot, temp, bootstrap, script string, opts options) (int, string) {
+func invokePowerShell(powershell, system, windowsRoot, temp, bootstrap, script string, opts options, image string) (int, string) {
 	modules := filepath.Join(system, "WindowsPowerShell", "v1.0", "Modules")
 	args := []string{"-NoLogo", "-NoProfile", "-NonInteractive", "-STA", "-ExecutionPolicy", "RemoteSigned", "-File", bootstrap, "-Script", script, "-ModulePath", modules}
 	if opts.uninstall {
 		args = append(args, "-Uninstall")
+	}
+	if image != "" {
+		// run() pins the source image against writes and deletion while the
+		// elevated script copies its exact bytes to the uninstall cache.
+		args = append(args, "-SetupExecutable", image)
 	}
 	if opts.quiet {
 		args = append(args, "-Quiet")
@@ -381,6 +387,7 @@ func invokePowerShell(powershell, system, windowsRoot, temp, bootstrap, script s
 func summarizePowerShellFailure(output []byte) string {
 	for _, known := range [...]struct{ text, report string }{
 		{"Roost is already registered.", "Roost is already registered; this installer supports fresh installation only"},
+		{"Another Roost Setup operation may be running", "close other Roost installers and retry; the setup lock could not be opened"},
 		{"The fixed Roost Service program directory already exists", "the Roost program directory already exists; it was not replaced"},
 		{"Existing settings.json has a different port", "retained Roost settings use a different port"},
 		{"is not this distribution", "the SCM registration does not belong to this Roost distribution"},

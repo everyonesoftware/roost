@@ -78,10 +78,14 @@ func TestWindowsPowerShellInvocation(t *testing.T) {
 	if err := writeBootstrap(bootstrap); err != nil {
 		t.Fatal(err)
 	}
-	fixture := `param([switch] $Install, [switch] $Uninstall, [int] $Port, [switch] $UseExplorerDesktop, [switch] $ShowFinish)
-if ($env:ROOST_UNTRUSTED_FIXTURE -or $env:PSModulePath -ne "$PSHOME\Modules" -or
+	t.Setenv("COR_ENABLE_PROFILING", "1")
+	t.Setenv("COR_PROFILER_PATH", filepath.Join(dir, "not-a-profiler.dll"))
+	image := filepath.Join(dir, "Roost's Setup.exe")
+	fixture := `param([switch] $Install, [switch] $Uninstall, [int] $Port, [switch] $UseExplorerDesktop, [switch] $ShowFinish, [string] $SetupExecutable)
+if ($env:ROOST_UNTRUSTED_FIXTURE -or $env:COR_ENABLE_PROFILING -or $env:COR_PROFILER_PATH -or $env:PSModulePath -ne "$PSHOME\Modules" -or
     $env:TEMP -ne $env:TMP -or (Get-Location).Path -ne $env:TEMP -or
     -not [Environment]::Is64BitProcess -or $PSVersionTable.PSEdition -ne 'Desktop') { exit 90 }
+if ($SetupExecutable -cne (Join-Path $PSScriptRoot "Roost's Setup.exe")) { exit 95 }
 if ($Install -and -not $Uninstall -and $Port -eq 9971) {
     if (-not $UseExplorerDesktop -or -not $ShowFinish) { exit 92 }
     if (-not [Environment]::GetFolderPath('ProgramFiles') -or -not [Environment]::GetFolderPath('CommonApplicationData')) { exit 91 }
@@ -99,7 +103,11 @@ if ($Install -and $Port -eq 9974) {
     Write-Host 'Roost is installed and running.'
     exit 0
 }
-if ($Uninstall -and -not $Install -and $Port -eq 0) { Write-Host 'Roost is not installed. Data was retained.'; exit 0 }
+if ($Uninstall -and -not $Install -and $Port -eq 0) {
+    Add-Type -TypeDefinition 'public class UninstallEnvironmentFixture {}' -ErrorAction Stop
+    Write-Host 'Roost is not installed. Data was retained.'
+    exit 0
+}
 if ($Port -eq 9972) { Write-Host 'output containing TEST_PRIVATE_VALUE'; exit 17 }
 if ($Port -eq 9975) { [Console]::Error.WriteLine('ROOST_START_STATUS:1:1307:0'); Write-Host 'TEST_PRIVATE_VALUE'; exit 1 }
 exit 0
@@ -120,7 +128,7 @@ exit 0
 		{options{port: "9975"}, 1, "SCM state 1, Win32 exit 1307, service exit 0"},
 		{options{}, exitWait, "without confirming"},
 	} {
-		code, report := invokePowerShell(ps, system, root, dir, bootstrap, script, item.opts)
+		code, report := invokePowerShell(ps, system, root, dir, bootstrap, script, item.opts, image)
 		if code != item.want || !strings.Contains(report, item.message) || strings.Contains(report, "TEST_PRIVATE_VALUE") {
 			t.Errorf("invokePowerShell(%+v) = %d, %q; want %d and %q", item.opts, code, report, item.want, item.message)
 		}

@@ -38,6 +38,7 @@ if ((Split-Path $Work -Parent) -ine $temp -or (Split-Path $Work -Leaf) -cnotmatc
 }
 
 $servicePath = 'HKLM:\SYSTEM\CurrentControlSet\Services\Roost'
+$installedAppsPath = 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\RoostService'
 $program = Join-Path ([Environment]::GetFolderPath('ProgramFiles')) 'Roost Service'
 $state = Join-Path ([Environment]::GetFolderPath('CommonApplicationData')) 'Roost Service'
 $data = Join-Path $state 'data'
@@ -59,6 +60,7 @@ foreach ($path in @($program, $state, $extract)) {
 if ((Test-Path -LiteralPath $servicePath) -or (Get-Service -Name Roost -ErrorAction SilentlyContinue)) {
     throw 'Refusing pre-existing Roost service registration.'
 }
+if (Test-Path -LiteralPath $installedAppsPath) { throw 'Refusing a pre-existing Roost Service Installed Apps entry.' }
 $taskNames = @('Roost Tray', 'Roost Open Dashboard')
 if (@(Get-ScheduledTask -TaskPath '\' | Where-Object TaskName -In $taskNames).Count) {
     throw 'Refusing pre-existing Roost tasks.'
@@ -107,6 +109,36 @@ function Invoke-Installer([string] $Operation, [string[]] $Arguments) {
         throw 'Candidate Setup EXE changed during invocation.'
     }
 }
+function Invoke-InstalledAppsUninstall {
+    $entry = Get-ItemProperty -LiteralPath $installedAppsPath
+    $prefix = [regex]::Escape(([IO.Path]::GetDirectoryName($program) + '\'))
+    $command = [regex]::Match($entry.UninstallString, ('\A"(' + $prefix + 'Roost Uninstall-[0-9a-f]{32}\\RoostUninstall\.exe)" --uninstall\z'))
+    if ($entry.DisplayName -cne 'Roost Service' -or $entry.InstallLocation -cne $program -or
+        -not $command.Success) { throw 'Unexpected machine-wide Installed Apps registration.' }
+    $launcher = $command.Groups[1].Value
+    if ((Get-FileHash -LiteralPath $launcher).Hash -ine $SetupHash) { throw 'Installed Apps did not cache the exact native Setup EXE.' }
+    $start = [Diagnostics.ProcessStartInfo]::new($launcher, '--uninstall')
+    $start.UseShellExecute = $true
+    $parked = Join-Path $Work 'parked-setup.bin'
+    [IO.File]::Move($Setup, $parked)
+    try {
+        $process = [Diagnostics.Process]::Start($start)
+        try {
+            if (-not $process.WaitForExit(90000)) { $process.Kill($true); throw 'Installed Apps uninstall timed out.' }
+            if ($process.ExitCode -ne 0) { throw "Installed Apps uninstall failed ($($process.ExitCode))." }
+        } finally { $process.Dispose() }
+    } finally { [IO.File]::Move($parked, $Setup) }
+    if (Test-Path -LiteralPath $launcher) {
+        $pendingDeletes = Get-ItemPropertyValue -LiteralPath 'HKLM:\SYSTEM\CurrentControlSet\Control\Session Manager' -Name PendingFileRenameOperations
+        foreach ($path in $launcher, ([IO.Path]::GetDirectoryName($launcher))) {
+            $index = [Array]::IndexOf($pendingDeletes, ('\??\' + $path))
+            if ($index -lt 0 -or ($index + 1 -lt $pendingDeletes.Length -and $pendingDeletes[$index + 1] -ne '')) {
+                throw 'The active native uninstaller was not queued for removal at reboot.'
+            }
+        }
+    }
+}
+
 function Get-Listeners {
     # Enumerate first so no match is distinct from a failed provider query.
     Get-NetTCPConnection -State Listen -ErrorAction Stop
@@ -299,10 +331,12 @@ await createOwnerInBrowser(f.browser, f.profile, f.origin, f.grant, f.credential
     $dbLink = Get-Item -LiteralPath $database
     if (($dbLink.Attributes -band [IO.FileAttributes]::ReparsePoint)) { throw 'Unexpected database reparse point.' }
     $settingsHash = (Get-FileHash -LiteralPath $settings -Algorithm SHA256).Hash
-    Invoke-Installer 'uninstall' @('--uninstall')
+    Invoke-InstalledAppsUninstall
     $removed = $true
     if ((Test-Path -LiteralPath $servicePath) -or (Get-Service -Name Roost -ErrorAction SilentlyContinue) -or
-        (Test-Path -LiteralPath $program)) { throw 'Uninstall retained the service registration or program files.' }
+        (Test-Path -LiteralPath $program) -or (Test-Path -LiteralPath $installedAppsPath)) {
+        throw 'Uninstall retained the service, program files, or Installed Apps registration.'
+    }
     if (@(Get-ScheduledTask -TaskPath '\' | Where-Object TaskName -In $taskNames).Count) { throw 'Uninstall retained the tray tasks.' }
     Assert-ListenerGone $second
     if ((Get-FileHash -LiteralPath $settings -Algorithm SHA256).Hash -cne $settingsHash) { throw 'Uninstall changed the retained settings.' }
@@ -316,7 +350,22 @@ try {
 '@
     & $Node --input-type=module -e $dbCheck $database $ownerId
     if ($LASTEXITCODE -ne 0) { throw 'Uninstall did not retain a readable, intact database with the original owner.' }
-    Record 'Uninstall removed SCM registration, program files and processes; settings and the intact SQLite owner data were retained.'
+    Record 'The Installed Apps command removed the service, tray tasks, program files and entry without the downloaded Setup EXE.'
+    $removed = $false
+    Invoke-Installer 'reinstall' @('--desktop-owner-current-user')
+    $reinstalled = Assert-RunningService
+    if ((Assert-OwnerSession $credentials) -ne $ownerId -or (Get-FileHash -LiteralPath $settings -Algorithm SHA256).Hash -cne $settingsHash) {
+        throw 'Reinstall did not reuse the original owner and settings.'
+    }
+    $fallbackEntry = Get-ItemPropertyValue -LiteralPath $installedAppsPath -Name UninstallString
+    $fallbackCache = [regex]::Match($fallbackEntry, '^"([^"]+)" --uninstall$').Groups[1].Value
+    Invoke-Installer 'uninstall-fallback' @('--uninstall')
+    Assert-ListenerGone $reinstalled
+    if (-not $fallbackCache -or (Test-Path -LiteralPath $installedAppsPath) -or (Test-Path -LiteralPath $fallbackCache)) {
+        throw 'Setup uninstall left the Installed Apps registration or its unused cache.'
+    }
+    $removed = $true
+    Record 'Reinstall preserved the original owner and settings; the command-line fallback also removed the Installed Apps entry.'
 } finally {
     # Do not attempt cleanup before the actual readbacks, or ever delete the data tree.
     if ($attempted -and -not $removed) {
