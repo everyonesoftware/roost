@@ -20,7 +20,7 @@ type Binding = { key: string; address: string };
 type Connection = { id: string; name: string; model: string; kind: 'switch'; provider: 'kasa'; room: string; simulated: false; on: boolean; last_seen_at: string; outlet?: number; reachable?: boolean };
 type Session = { id: number; role: string };
 
-export function kasaHome(db: DatabaseSync, adapter: KasaAdapter) {
+export function kasaHome(db: DatabaseSync, adapter: KasaAdapter, maintenanceActive?: () => boolean) {
   const binding = db.prepare("SELECT body FROM records WHERE kind='kasa-binding' AND id=?");
   const bindings = db.prepare("SELECT id,body FROM records WHERE kind='kasa-binding'");
   const homeDevice = db.prepare("SELECT body FROM records WHERE kind='device' AND id=?");
@@ -37,6 +37,7 @@ export function kasaHome(db: DatabaseSync, adapter: KasaAdapter) {
   const encode = (data: unknown) => Buffer.from(JSON.stringify(data));
 
   async function poll() {
+    if (maintenanceActive?.()) return;
     const groups = new Map<string, {id: string; key: string}[]>();
     for (const row of bindings.all()) {
       const {address, key} = parse<Binding>(row.body);
@@ -46,7 +47,7 @@ export function kasaHome(db: DatabaseSync, adapter: KasaAdapter) {
     }
     const queue = groups.entries();
     async function worker() {
-      while (!stopped) {
+      while (!stopped && !maintenanceActive?.()) {
         const next = queue.next();
         if (next.done) return;
         const [address, targets] = next.value;
@@ -60,7 +61,7 @@ export function kasaHome(db: DatabaseSync, adapter: KasaAdapter) {
           live = [];
         }
         finally { activeReads.delete(address); }
-        if (stopped || ticket.superseded) continue;
+        if (stopped || ticket.superseded || maintenanceActive?.()) continue;
         for (const target of targets) {
           const row = homeDevice.get(target.id);
           if (!row) continue;

@@ -1,8 +1,17 @@
 // The service build places this file next to the compiled production backend.
-import { readFileSync } from 'node:fs';
+import { lstatSync, readFileSync } from 'node:fs';
 import { isAbsolute, join } from 'node:path';
 import { startServer } from './main.js';
 import { configuredOrigins } from './origins.js';
+
+const upgradeHold = new URL('../.upgrade-hold', import.meta.url);
+function maintenance() {
+  try { lstatSync(upgradeHold); return true; }
+  catch (error) {
+    if (error?.code === 'ENOENT') return false;
+    throw error; // The backend treats lookup failures as an active hold.
+  }
+}
 
 async function run() {
   const [dir] = process.argv.slice(2);
@@ -25,7 +34,7 @@ async function run() {
   // Ensure early input errors don't become unhandled during database startup.
   void stopped.catch(() => {});
   const server = await startServer({
-    dbPath: join(dir, 'roost.sqlite'), port, origins, windowsServiceOwnerSetup: true,
+    dbPath: join(dir, 'roost.sqlite'), port, origins, windowsServiceOwnerSetup: true, maintenance,
   });
   try {
     process.stdout.write('ROOST_READY\n');

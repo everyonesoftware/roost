@@ -183,20 +183,29 @@ try {
 
     $lifecycle = 'local-pack-only'
     if ($hosted) {
+        . (Join-Path $PSScriptRoot 'service-installer-history.ps1')
+        Save-RoostHistoricalSetup (Join-Path $work 'historical-setup') $evidence
         $handoffProbe = Join-Path $work 'tray-handoff.test.exe'
         & $env:ROOST_GO -C $PSScriptRoot test -c -o $handoffProbe ./trayapp
         # A separate process gives the entire disposable native lifecycle a hard time limit.
         $pwsh = [Diagnostics.ProcessStartInfo]::new((Join-Path $PSHOME 'pwsh.exe'))
         $pwsh.UseShellExecute = $false
+        [void]$pwsh.Environment.Remove('GH_TOKEN')
+        [void]$pwsh.Environment.Remove('GITHUB_TOKEN')
         foreach ($arg in @('-NoProfile', '-NonInteractive', '-File', (Join-Path $PSScriptRoot 'service-installer-smoke.ps1'),
                 $candidate, $work, $evidence, $version, $candidateHash, $archiveHash, $node, $handoffProbe)) {
             $pwsh.ArgumentList.Add($arg)
         }
+        $clock = [Diagnostics.Stopwatch]::StartNew()
         $smoke = [Diagnostics.Process]::Start($pwsh)
         try {
             if (-not $smoke.WaitForExit(300000)) { $smoke.Kill($true); throw 'Hosted service lifecycle exceeded five minutes.' }
             if ($smoke.ExitCode -ne 0) { throw "Hosted service lifecycle failed ($($smoke.ExitCode))." }
-        } finally { $smoke.Dispose() }
+        } finally {
+            $smoke.Dispose()
+            "Hosted lifecycle wall time: $($clock.ElapsedMilliseconds) ms (limit 300000 ms)." |
+                Add-Content -LiteralPath (Join-Path $evidence 'service-installer-lifecycle.txt') -Encoding utf8
+        }
         $lifecycle = 'github-hosted-windows-service-setup-exe-install-use-uninstall'
     } else {
         Write-Warning 'Local packaging only: the SCM service was not installed or removed; these artifacts cannot be published.'

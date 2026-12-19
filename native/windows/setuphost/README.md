@@ -4,7 +4,7 @@ Build the console stub from `native/windows` with `GOOS=windows`, `GOARCH=amd64`
 
 | Arguments | Behavior |
 | --- | --- |
-| None | Fresh install through the embedded `service-install.ps1 -Install`. |
+| None | Fresh install or in-place update through the embedded `service-install.ps1 -Install`. |
 | `--port 1-65535` | Optional decimal loopback port for a fresh install. |
 | `--uninstall` | Runs the embedded `service-install.ps1 -Uninstall`; retains household data. Keep the release Setup EXE for this command. |
 | `--quiet` | Requires an already elevated caller for install/uninstall. No UAC prompt, PowerShell window, or result dialog; writes fixed or allowlisted diagnostics to stdout/stderr. |

@@ -191,6 +191,25 @@ public static class RoostInstallerNative {
     [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
     private static extern bool CreateDirectory(string path, ref SecurityAttributes security);
     [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    private static extern bool MoveFileEx(string source, string destination, uint flags);
+    [DllImport("advapi32.dll", CharSet = CharSet.Unicode)]
+    private static extern int RegRenameKey(Microsoft.Win32.SafeHandles.SafeRegistryHandle key, string subkey, string destination);
+    [DllImport("advapi32.dll")]
+    private static extern int RegFlushKey(Microsoft.Win32.SafeHandles.SafeRegistryHandle key);
+
+    public static void MoveDurably(string source, string destination) {
+        // WRITE_THROUGH; no replacement or cross-volume copy fallback.
+        if (!MoveFileEx(source, destination, 8)) throw new Win32Exception(Marshal.GetLastWin32Error());
+    }
+    public static void RenameRegistryKey(Microsoft.Win32.SafeHandles.SafeRegistryHandle root, string source, string destination) {
+        int error = RegRenameKey(root, source, destination);
+        if (error != 0) throw new Win32Exception(error);
+    }
+    public static void FlushRegistryKey(Microsoft.Win32.SafeHandles.SafeRegistryHandle key) {
+        int error = RegFlushKey(key);
+        if (error != 0) throw new Win32Exception(error);
+    }
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
     private static extern bool CreateProcess(string image, StringBuilder commandLine, IntPtr processAttributes,
         IntPtr threadAttributes, bool inheritHandles, uint creationFlags, IntPtr environment, string workingDirectory,
         ref StartupInfo startup, out ProcessInfo process);
@@ -453,7 +472,7 @@ function Set-RoostProgramOwner([string] $Path, [bool] $Directory) {
     }
 }
 
-function Copy-RoostTree([string] $Source, [string] $Destination) {
+function Copy-RoostTree([string] $Source, [string] $Destination, [switch] $Durable) {
     foreach ($entry in [IO.Directory]::EnumerateFileSystemEntries($Source)) {
         $attributes = Get-RoostAttributes $entry
         if ($attributes -eq -1 -or ($attributes -band 0x440)) { throw "Unexpected reparse point or device: $entry" }
@@ -461,17 +480,20 @@ function Copy-RoostTree([string] $Source, [string] $Destination) {
         if ($attributes -band 0x10) {
             [void][IO.Directory]::CreateDirectory($target)
             Set-RoostProgramOwner $target $true
-            Copy-RoostTree $entry $target
-        } else { Copy-RoostFile $entry $target }
+            Copy-RoostTree $entry $target -Durable:$Durable
+        } else { Copy-RoostFile $entry $target -Durable:$Durable }
     }
 }
 
-function Copy-RoostFile([string] $Source, [string] $Destination) {
+function Copy-RoostFile([string] $Source, [string] $Destination, [switch] $Durable) {
     # Copy bytes, not the source descriptor, hard links, or alternate streams.
     $inputFile = [IO.File]::Open($Source, 'Open', 'Read', 'Read')
     try {
         $outputFile = [IO.File]::Open($Destination, 'CreateNew', 'Write', 'None')
-        try { $inputFile.CopyTo($outputFile) } finally { $outputFile.Dispose() }
+        try {
+            $inputFile.CopyTo($outputFile)
+            if ($Durable) { $outputFile.Flush($true) }
+        } finally { $outputFile.Dispose() }
     } finally { $inputFile.Dispose() }
     Set-RoostProgramOwner $Destination $false
 }
@@ -497,7 +519,12 @@ function Assert-RoostPrivateFile([string] $Path, [string] $Sid) {
     }
 }
 
-function Publish-RoostFile([string] $Path, [IO.Stream] $Source, [string] $Sid) {
+function Move-RoostDurably([string] $Source, [string] $Destination) {
+    Initialize-RoostNative
+    [RoostInstallerNative]::MoveDurably($Source, $Destination)
+}
+
+function Publish-RoostFile([string] $Path, [IO.Stream] $Source, [string] $Sid, [switch] $Durable) {
     $temporary = [IO.Path]::Combine([IO.Path]::GetDirectoryName($Path), '.roost-install-' + [Guid]::NewGuid())
     $outputFile = [IO.File]::Open($temporary, 'CreateNew', 'Write', 'None')
     try {
@@ -505,12 +532,11 @@ function Publish-RoostFile([string] $Path, [IO.Stream] $Source, [string] $Sid) {
         if ($Sid) {
             # Windows' default owner can be the individual elevated user, who isn't
             # a permitted database owner. Set only the owner on the unpublished file.
-            $ownerOnly = [Security.AccessControl.FileSecurity]::new()
-            $ownerOnly.SetOwner([Security.Principal.SecurityIdentifier]::new('S-1-5-32-544'))
-            [IO.File]::SetAccessControl($temporary, $ownerOnly)
+            Set-RoostProgramOwner $temporary $false
             Assert-RoostPrivateFile $temporary $Sid
         }
-        [IO.File]::Move($temporary, $Path) # atomic on the same volume; never replaces an existing file
+        if ($Durable) { Move-RoostDurably $temporary $Path }
+        else { [IO.File]::Move($temporary, $Path) } # atomic on the same volume
     } finally { [IO.File]::Delete($temporary) }
 }
 
@@ -577,38 +603,135 @@ function Get-RoostCachedExecutablePattern($Layout) {
     return [regex]::Escape([IO.Path]::GetDirectoryName($Layout.Code) + '\') + 'Roost Uninstall-[0-9a-f]{32}\\RoostUninstall\.exe'
 }
 
-function Register-RoostInstalledApps($Layout, [string] $Source) {
+function Get-RoostUninstallerFromCommand($Layout, $Key) {
+    $match = [regex]::Match([string]$Key.GetValue('UninstallString', $null, 'DoNotExpandEnvironmentNames'), ('\A"(' + (Get-RoostCachedExecutablePattern $Layout) + ')" --uninstall\z'))
+    if (-not $match.Success -or $Key.GetValueKind('UninstallString') -ne 'String') {
+        throw 'The Installed Apps entry named Roost Service does not belong to this installation.'
+    }
+    $executable = $match.Groups[1].Value
+    Assert-RoostUninstallCache ([IO.Path]::GetDirectoryName($executable)) $executable
+    return $executable
+}
+
+function Get-RoostRegisteredUninstaller($Layout, $Key) {
+    if ($Key.GetValue('InstallLocation') -cne $Layout.Code -or
+        $Key.GetValue('DisplayName') -cne 'Roost Service' -or $Key.GetValue('Publisher') -cne 'Everyone Software') {
+        throw 'The Installed Apps entry named Roost Service does not belong to this installation.'
+    }
+    return Get-RoostUninstallerFromCommand $Layout $Key
+}
+
+function Get-RoostInstalledAppsValues($Layout) {
+    return [ordered]@{ InstallLocation = $Layout.Code; Publisher = 'Everyone Software'; NoModify = 1; NoRepair = 1; DisplayName = 'Roost Service' }
+}
+
+function Set-RoostInstalledAppsValues($Key, $Values, [switch] $Staging) {
+    foreach ($name in $Values.Keys) {
+        if ($Staging -and $name -ceq 'DisplayName') { continue }
+        $kind = if ($Values[$name] -is [int]) { 'DWord' } else { 'String' }
+        $Key.SetValue($name, $Values[$name], $kind)
+    }
+}
+
+function Assert-RoostPartialInstalledApps($Key, $Values) {
+    if ($Key.SubKeyCount -ne 0) { throw 'The Installed Apps entry named Roost Service does not belong to this installation.' }
+    foreach ($name in $Key.GetValueNames()) {
+        if ($name -ceq 'UninstallString') { continue }
+        if ($name -cnotin $Values.Keys -or $Key.GetValue($name, $null, 'DoNotExpandEnvironmentNames') -cne $Values[$name] -or
+            $Key.GetValueKind($name) -ne $(if ($Values[$name] -is [int]) { 'DWord' } else { 'String' })) {
+            throw 'The Installed Apps entry named Roost Service does not belong to this installation.'
+        }
+    }
+}
+
+function Sync-RoostInstalledApps($Key) {
+    Initialize-RoostNative
+    [RoostInstallerNative]::FlushRegistryKey($Key.Handle)
+}
+
+function Complete-RoostInstalledApps($Layout, $Key, [string] $Executable) {
+    if ((Get-RoostRegisteredUninstaller $Layout $Key) -cne $Executable) { throw 'Windows did not persist the Roost Service Installed Apps entry.' }
+    Sync-RoostInstalledApps $Key
+}
+
+function Register-RoostInstalledApps($Layout, [string] $Source, [switch] $Replace) {
     Assert-RoostPath $Source $false
+    $values = Get-RoostInstalledAppsValues $Layout
     $root = Open-RoostInstalledAppsRoot $true
     try {
-        $existing = $root.OpenSubKey('RoostService')
-        if ($existing) { $existing.Dispose(); throw 'A Roost Service Installed Apps entry already exists.' }
+        $existing = $root.OpenSubKey('RoostService', $true)
+        $previous = $null
+        if ($existing) {
+            try {
+                if ($null -eq $existing.GetValue('DisplayName')) {
+                    # An empty key or an unverified cached command is never ours.
+                    Assert-RoostPartialInstalledApps $existing $values
+                    $owned = Get-RoostUninstallerFromCommand $Layout $existing
+                    $ownedHash = (Get-FileHash -LiteralPath $owned -Algorithm SHA256).Hash
+                    $sameLauncher = $ownedHash -ieq (Get-FileHash -LiteralPath $Source -Algorithm SHA256).Hash
+                    # v0.1.39 was the first release to publish this key, and
+                    # made it visible in a series of writes. Accept only its
+                    # exact published launcher when repairing its hidden key.
+                    $knownPredecessor = $Replace -and $ownedHash -ieq 'e24f1fa333cf2291c4ebb4b16a0afb2088ddb330e16c86dcc098c03dd4687542'
+                    if (-not ($sameLauncher -or $knownPredecessor)) {
+                        throw 'Use the same Roost installer to finish Installed Apps registration.'
+                    }
+                    Set-RoostInstalledAppsValues $existing $values
+                    Complete-RoostInstalledApps $Layout $existing $owned
+                    if ($sameLauncher) { return }
+                }
+                $previous = Get-RoostRegisteredUninstaller $Layout $existing
+                if ((Get-FileHash -LiteralPath $previous).Hash -ceq (Get-FileHash -LiteralPath $Source).Hash) {
+                    Complete-RoostInstalledApps $Layout $existing $previous
+                    return
+                }
+                if (-not $Replace) { throw 'A Roost Service Installed Apps entry already exists.' }
+            } finally { $existing.Dispose() }
+        }
         # Do not reuse a path scheduled for deletion by an earlier uninstall.
         # This must be reachable before UAC; the data root is not accessible
         # to ordinary users and is deliberately left that way.
-        $directory = [IO.Path]::Combine([IO.Path]::GetDirectoryName($Layout.Code), 'Roost Uninstall-' + [Guid]::NewGuid().ToString('N'))
+        $id = [Guid]::NewGuid().ToString('N')
+        $directory = [IO.Path]::Combine([IO.Path]::GetDirectoryName($Layout.Code), 'Roost Uninstall-' + $id)
         $executable = [IO.Path]::Combine($directory, 'RoostUninstall.exe')
+        $stagedExecutable = [IO.Path]::Combine($directory, 'launcher.pending')
+        $pending = 'RoostService.Pending-' + $id
         $created = $false
+        $publishing = $false
+        $pendingCreated = $false
         $key = $null
         try {
             New-RoostDirectory $directory (Get-RoostDirectorySddl UninstallCache) $false
             $created = $true
-            Copy-RoostFile $Source $executable
+            Copy-RoostFile $Source $stagedExecutable -Durable
+            Move-RoostDurably $stagedExecutable $executable
             Assert-RoostUninstallCache $directory $executable
-            $key = $root.CreateSubKey('RoostService')
             $command = '"{0}" --uninstall' -f $executable
-            $key.SetValue('UninstallString', $command, 'String')
-            $key.SetValue('InstallLocation', $Layout.Code, 'String')
-            $key.SetValue('Publisher', 'Everyone Software', 'String')
-            $key.SetValue('NoModify', 1, 'DWord')
-            $key.SetValue('NoRepair', 1, 'DWord')
-            $key.SetValue('DisplayName', 'Roost Service', 'String')
-            if ($key.GetValue('UninstallString') -cne $command -or $key.GetValue('DisplayName') -cne 'Roost Service') {
-                throw 'Windows did not persist the Roost Service Installed Apps entry.'
+            if ($previous) {
+                $key = $root.OpenSubKey('RoostService', $true)
+                if ((Get-RoostRegisteredUninstaller $Layout $key) -cne $previous) { throw 'The Roost Installed Apps entry changed during setup.' }
+                $publishing = $true
+                $key.SetValue('UninstallString', $command, 'String')
+                Complete-RoostInstalledApps $Layout $key $executable
+                Remove-RoostUninstallCache ([IO.Path]::GetDirectoryName($previous)) $previous
+                return
             }
+            # Publish a complete, identifiable key by rename. The temporary key
+            # has no DisplayName, so it is not shown in Installed Apps.
+            $key = $root.CreateSubKey($pending)
+            $pendingCreated = $true
+            $key.SetValue('UninstallString', $command, 'String')
+            Set-RoostInstalledAppsValues $key $values -Staging
+            Sync-RoostInstalledApps $key
+            [RoostInstallerNative]::RenameRegistryKey($root.Handle, $pending, 'RoostService')
+            $publishing = $true
+            $pendingCreated = $false
+            $key.SetValue('DisplayName', 'Roost Service', 'String')
+            Complete-RoostInstalledApps $Layout $key $executable
         } catch {
-            if ($key) { $key.Dispose(); $key = $null; $root.DeleteSubKey('RoostService', $false) }
-            if ($created) {
+            if ($pendingCreated) { $key.Dispose(); $key = $null; $root.DeleteSubKey($pending, $false) }
+            if ($created -and -not $publishing) {
+                [IO.File]::Delete($stagedExecutable)
                 [IO.File]::Delete($executable)
                 [IO.Directory]::Delete($directory)
             }
@@ -665,19 +788,13 @@ function Remove-RoostInstalledApps($Layout, [string] $Sid) {
     try {
         $key = $root.OpenSubKey('RoostService')
         if (-not $key) { return }
-        try {
-            $match = [regex]::Match([string]$key.GetValue('UninstallString'), ('\A"(' + (Get-RoostCachedExecutablePattern $Layout) + ')" --uninstall\z'))
-            if (-not $match.Success -or $key.GetValue('InstallLocation') -cne $Layout.Code -or
-                $key.GetValue('DisplayName') -cne 'Roost Service' -or $key.GetValue('Publisher') -cne 'Everyone Software') {
-                throw 'The Installed Apps entry named Roost Service does not belong to this installation.'
-            }
-        } finally { $key.Dispose() }
-        $executable = $match.Groups[1].Value
+        try { $executable = Get-RoostRegisteredUninstaller $Layout $key }
+        finally { $key.Dispose() }
         $directory = [IO.Path]::GetDirectoryName($executable)
         Assert-RoostDirectoryAcl $Layout.State (Get-RoostDirectorySddl State $Sid)
-        Assert-RoostUninstallCache $directory $executable
         # Keep the command fully usable until service removal is committed.
         $root.DeleteSubKey('RoostService', $false)
+        Sync-RoostInstalledApps $root
         Remove-RoostUninstallCache $directory $executable
     } finally { $root.Dispose() }
 }
@@ -687,6 +804,296 @@ function Assert-RoostServiceRegistration($Registration, [string] $Image) {
         $Registration.Account -ine 'NT SERVICE\Roost' -or $Registration.Type -ne 0x10) {
         throw 'The SCM registration named Roost is not this distribution. No existing service will be replaced or removed.'
     }
+}
+
+function Get-RoostProgramVersion([string] $Code) {
+    $page = [IO.Path]::Combine($Code, 'backend\web\accounts.html')
+    Assert-RoostPath $page $false
+    $versions = [regex]::Matches([IO.File]::ReadAllText($page), '<meta name="roost-version" content="(0\.1\.[1-9][0-9]{0,5})">')
+    if ($versions.Count -ne 1) { throw 'The program files do not identify a verified Roost release version.' }
+    return [version]$versions[0].Groups[1].Value
+}
+
+function Assert-RoostUpgradeVersion([version] $Installed, [version] $Candidate) {
+    if ($Installed -lt [version]'0.1.36') { throw 'This Roost release is too old for an in-place service update.' }
+    if ($Candidate -le $Installed) { throw 'Choose a newer Roost version to update the existing service.' }
+}
+
+function Copy-RoostProgramFiles($Layout, [string] $Package, [string] $Sid) {
+    $codeAcl = Get-RoostDirectorySddl Code $Sid $Layout.DesktopOwnerSid
+    New-RoostDirectory $Layout.Code $codeAcl $false
+    foreach ($directory in 'runtime', 'backend') {
+        $target = [IO.Path]::Combine($Layout.Code, $directory)
+        [void][IO.Directory]::CreateDirectory($target)
+        Set-RoostProgramOwner $target $true
+        Copy-RoostTree ([IO.Path]::Combine($Package, $directory)) $target -Durable
+    }
+    foreach ($file in 'RoostService.exe', 'RoostTray.exe', 'service-install.ps1') {
+        Copy-RoostFile ([IO.Path]::Combine($Package, $file)) ([IO.Path]::Combine($Layout.Code, $file)) -Durable
+    }
+    Assert-RoostCodeTree $Layout.Code $codeAcl
+}
+
+function Get-RoostUpgradeWorkspace($Layout) { return $Layout.Code + '.update' }
+
+function Get-RoostUpdateTasks($Layout) {
+    $folder = Get-RoostTaskFolder
+    foreach ($open in @($false, $true)) {
+        $task = Get-RoostTrayTask $folder $open
+        if (-not $task) { throw 'The existing Roost tray tasks could not be verified for an in-place update.' }
+        Assert-RoostTrayTask $task $Layout $open
+        $task
+    }
+}
+
+function Suspend-RoostUpdateTasks([object[]] $Tasks) {
+    foreach ($task in $Tasks) { $task.Enabled = $false }
+    foreach ($task in $Tasks) {
+        try { $task.Stop(0) }
+        catch { if ($_.Exception.GetBaseException().HResult -ne -2147216629) { throw } }
+        for ($i = 0; $i -lt 20 -and $task.GetInstances(0).Count -ne 0; $i++) { Start-Sleep -Milliseconds 250 }
+        if ($task.GetInstances(0).Count -ne 0) { throw 'The Roost tray did not stop; close it and retry the update.' }
+    }
+}
+
+function Stop-RoostForUpdate($Layout) {
+    Assert-RoostServiceRegistration (Get-RoostServiceRegistration) $Layout.Image
+    $service = Microsoft.PowerShell.Management\Get-Service -Name Roost
+    try {
+        if ($service.Status -ne 'Stopped') {
+            if ($service.Status -ne 'StopPending') { [void](Invoke-RoostSc @('stop', 'Roost')) }
+            $service.WaitForStatus('Stopped', [TimeSpan]::FromSeconds(45))
+        }
+    } finally { $service.Dispose() }
+}
+
+function Assert-RoostHeldTraffic([int] $Port) {
+    foreach ($path in '/', '/api/v1/auth/setup') {
+        try { [void](Microsoft.PowerShell.Utility\Invoke-WebRequest -UseBasicParsing -TimeoutSec 5 -MaximumRedirection 0 -Uri "http://127.0.0.1:$Port$path") }
+        catch [Net.WebException] {
+            $rejected = $_.Exception.Response
+            if (-not $rejected) { throw }
+            try { if ([int]$rejected.StatusCode -eq 503) { continue } }
+            finally { $rejected.Dispose() }
+        }
+        throw 'Roost did not hold normal traffic before committing the update.'
+    }
+}
+
+function Start-RoostAfterUpdate($Layout, [switch] $RequireHold) {
+    $registration = Get-RoostServiceRegistration
+    Assert-RoostServiceRegistration $registration $Layout.Image
+    if ($registration.Start -ne 2) { throw 'Roost automatic startup changed during the update.' }
+    $service = Microsoft.PowerShell.Management\Get-Service -Name Roost
+    try { if ($service.Status -eq 'Stopped') { [void](Invoke-RoostSc @('start', 'Roost')) } }
+    finally { $service.Dispose() }
+    Wait-RoostServiceRunning
+    $port = Get-RoostSettingsPort $Layout.Settings
+    $response = Microsoft.PowerShell.Utility\Invoke-WebRequest -UseBasicParsing -TimeoutSec 5 -MaximumRedirection 0 -Uri "http://127.0.0.1:$port/healthz"
+    if ($response.StatusCode -ne 200 -or (ConvertFrom-Json $response.Content).status -cne 'ok') { throw 'Roost did not pass the local health check.' }
+    if ($RequireHold) { Assert-RoostHeldTraffic $port }
+}
+
+function Write-RoostUpdateRecord([string] $Path, [string] $Value) {
+    $record = [IO.MemoryStream]::new([Text.Encoding]::ASCII.GetBytes($Value))
+    try { Publish-RoostFile $Path $record '' -Durable } finally { $record.Dispose() }
+}
+
+function Test-RoostUpdateRecord([string] $Path) {
+    if ((Get-RoostAttributes $Path) -eq -1) { return $false }
+    Assert-RoostPath $Path $false
+    if ([IO.File]::ReadAllText($Path) -cne '1') { throw 'The Roost update recovery record is invalid.' }
+    return $true
+}
+
+function Protect-RoostFailedDatabaseFile([string] $Path, [string] $Sid, [switch] $Quarantined) {
+    Assert-RoostPath $Path $false
+    $sections = [Security.AccessControl.AccessControlSections]'Access, Owner'
+    $sddl = 'O:BAD:P(A;;FA;;;SY)(A;;FA;;;BA)'
+    $expected = [Security.AccessControl.RawSecurityDescriptor]::new($sddl)
+    try { Assert-RoostAcl $Path ([IO.File]::GetAccessControl($Path, $sections)) $expected -Directory $false; return }
+    catch { if ($Quarantined) { throw } }
+    Assert-RoostPrivateFile $Path $Sid
+    # A same-volume NTFS move can preserve the ACL. Protect before renaming.
+    $acl = [Security.AccessControl.FileSecurity]::new()
+    $acl.SetSecurityDescriptorSddlForm($sddl, $sections)
+    [IO.File]::SetAccessControl($Path, $acl)
+    Assert-RoostAcl $Path ([IO.File]::GetAccessControl($Path, $sections)) $expected -Directory $false
+}
+
+function Restore-RoostUpgradeDatabase($Layout, [string] $Work, [string] $Sid) {
+    $backupPath = [IO.Path]::Combine($Work, 'database.before')
+    $ready = [IO.Path]::Combine($Work, 'restore-ready')
+    $idPath = [IO.Path]::Combine($Work, 'quarantine-id')
+    $backup = Open-RoostSnapshot $backupPath
+    try {
+        if (-not (Test-RoostUpdateRecord $ready)) {
+            if ((Get-RoostAttributes $idPath) -eq -1) { Write-RoostUpdateRecord $idPath ([Guid]::NewGuid().ToString('N')) }
+            Assert-RoostPath $idPath $false
+            $id = [IO.File]::ReadAllText($idPath)
+            if ($id -cnotmatch '\A[0-9a-f]{32}\z') { throw 'The Roost rollback quarantine record is invalid.' }
+            # Keep the failed database on its original volume, out of the live
+            # data directory and out of the workspace that is later retired.
+            $quarantine = [IO.Path]::Combine($Layout.State, 'Failed update ' + $id)
+            $acl = Get-RoostDirectorySddl Removal $Sid
+            if ((Get-RoostAttributes $quarantine) -eq -1) { New-RoostDirectory $quarantine $acl $false }
+            Assert-RoostDirectoryAcl $quarantine $acl
+            foreach ($suffix in '-journal', '-wal', '-shm', '') {
+                $live = $Layout.Database + $suffix
+                $saved = [IO.Path]::Combine($quarantine, [IO.Path]::GetFileName($live))
+                if ((Get-RoostAttributes $saved) -ne -1) {
+                    Protect-RoostFailedDatabaseFile $saved $Sid -Quarantined
+                    if ((Get-RoostAttributes $live) -ne -1) { throw 'Conflicting Roost rollback files; neither copy was overwritten.' }
+                } elseif ((Get-RoostAttributes $live) -ne -1) {
+                    Protect-RoostFailedDatabaseFile $live $Sid
+                    Move-RoostDurably $live $saved
+                }
+            }
+            Write-RoostUpdateRecord $ready '1'
+        }
+        Assert-RoostNoSidecars $Layout.Database
+        if ((Get-RoostAttributes $Layout.Database) -eq -1) { Publish-RoostFile $Layout.Database $backup $Sid -Durable }
+        else {
+            # Recovery may have published the snapshot just before being interrupted.
+            Assert-RoostPrivateFile $Layout.Database $Sid
+            if ((Get-FileHash -LiteralPath $Layout.Database).Hash -cne (Get-FileHash -InputStream $backup).Hash) {
+                throw 'The existing Roost database is not the rollback snapshot; it was not replaced.'
+            }
+        }
+    } finally { $backup.Dispose() }
+}
+
+function Release-RoostUpgradeHold([string] $Hold, [string] $Work) {
+    Assert-RoostPath $Hold $false
+    Move-RoostDurably $Hold ([IO.Path]::Combine($Work, 'hold.released'))
+}
+
+function Close-RoostUpgradeWorkspace([string] $Work) {
+    # Retire the recovery namespace atomically before deleting its evidence.
+    $retired = $Work + '.retired-' + [Guid]::NewGuid().ToString('N')
+    Move-RoostDurably $Work $retired
+    try { [IO.Directory]::Delete($retired, $true) }
+    catch { Write-Warning 'A protected Roost update workspace could not be cleaned up.' }
+}
+
+function Resume-RoostUpgrade($Layout, [object[]] $Tasks, [string] $Sid, [string] $Package, [string] $Source) {
+    $work = Get-RoostUpgradeWorkspace $Layout
+    $previous = [IO.Path]::Combine($work, 'previous')
+    $failed = [IO.Path]::Combine($work, 'failed')
+    $commit = [IO.Path]::Combine($work, 'committed')
+    $hold = [IO.Path]::Combine($Layout.Code, '.upgrade-hold')
+    $codeAcl = Get-RoostDirectorySddl Code $Sid $Layout.DesktopOwnerSid
+    Assert-RoostDirectoryAcl $work (Get-RoostDirectorySddl Removal $Sid)
+    Assert-RoostTree $work
+    if (Test-RoostUpdateRecord $commit) {
+        Assert-RoostCodeTree $Layout.Code $codeAcl
+        if ((Get-RoostProgramVersion $Package) -ne (Get-RoostProgramVersion $Layout.Code)) {
+            throw 'Use the same Roost installer to finish the previous update.'
+        }
+        Register-RoostInstalledApps $Layout $Source -Replace
+        $holding = (Get-RoostAttributes $hold) -ne -1
+        Start-RoostAfterUpdate $Layout -RequireHold:$holding
+        if ($holding) { Release-RoostUpgradeHold $hold $work }
+        foreach ($task in $Tasks) { $task.Enabled = $true }
+        Close-RoostUpgradeWorkspace $work
+        return $true
+    }
+    if ((Get-RoostAttributes $previous) -ne -1) {
+        Assert-RoostCodeTree $previous $codeAcl
+        Register-RoostInstalledApps $Layout $Source -Replace
+        if ((Get-RoostAttributes $Layout.Code) -ne -1) {
+            Assert-RoostCodeTree $Layout.Code $codeAcl
+            # A candidate without a hold or durable commit is indeterminate.
+            Assert-RoostPath $hold $false
+            Suspend-RoostUpdateTasks $Tasks
+            Stop-RoostForUpdate $Layout
+            Move-RoostDurably $Layout.Code $failed
+        }
+        if ((Get-RoostAttributes $failed) -ne -1) {
+            Assert-RoostCodeTree $failed $codeAcl
+            Restore-RoostUpgradeDatabase $Layout $work $Sid
+        }
+        # Once this rename lands, SCM can start the old app (including on
+        # reboot). Recovery must never touch its database again.
+        Move-RoostDurably $previous $Layout.Code
+    }
+    Assert-RoostCodeTree $Layout.Code $codeAcl
+    Start-RoostAfterUpdate $Layout
+    foreach ($task in $Tasks) { $task.Enabled = $true }
+    Close-RoostUpgradeWorkspace $work
+    return $false
+}
+
+function Update-Roost($Layout, $Registration, [string] $Package, [string] $Source, [bool] $Interactive) {
+    if (-not $Source) { throw 'Use the release Setup EXE to update the existing Roost service.' }
+    Assert-RoostPath $Source $false
+    $binding = [regex]::Match([string]$Registration.Image, ('\A' + [regex]::Escape($Layout.Image) + ' --desktop-owner-sid (S-[0-9-]+)\z'))
+    if (-not $binding.Success) { throw 'This installation does not have a verified Roost desktop owner and cannot be upgraded.' }
+    $Layout = Get-RoostLayout $binding.Groups[1].Value
+    Assert-RoostServiceRegistration $Registration $Layout.Image
+    if ($Registration.Start -ne 2) { throw 'An in-place update requires the existing automatic Roost service.' }
+    $sid = Get-RoostServiceSid
+    Assert-RoostDirectoryAcl $Layout.State (Get-RoostDirectorySddl State $sid)
+    Assert-RoostDirectoryAcl $Layout.Data (Get-RoostDirectorySddl Data $sid)
+    Assert-RoostPrivateFile $Layout.Settings $sid
+    if (Get-RoostPendingRemoval $Layout) { throw 'Finish the pending Roost uninstall before installing again.' }
+    Initialize-RoostNative
+    $tasks = @(Get-RoostUpdateTasks $Layout)
+    $work = Get-RoostUpgradeWorkspace $Layout
+    if ((Get-RoostAttributes $work) -ne -1 -and (Resume-RoostUpgrade $Layout $tasks $sid $Package $Source)) { return $Layout }
+    Assert-RoostCodeTree $Layout.Code (Get-RoostDirectorySddl Code $sid $Layout.DesktopOwnerSid)
+    Assert-RoostPrivateFile $Layout.Database $sid
+    Assert-RoostTree $Package
+    $installed = Get-RoostProgramVersion $Layout.Code
+    $candidate = Get-RoostProgramVersion $Package
+    Assert-RoostUpgradeVersion $installed $candidate
+    foreach ($task in $tasks) { if (-not $task.Enabled) { throw 'Enable the existing Roost tray tasks before updating.' } }
+    if ((Get-RoostStartingStatus).State -ne 4) { throw 'Start the existing Roost service before updating.' }
+    if ($Interactive) {
+        Add-Type -AssemblyName 'System.Windows.Forms, Version=4.0.0.0, Culture=neutral, PublicKeyToken=b77a5c561934e089'
+        if ([Windows.Forms.MessageBox]::Show("Update Roost from $installed to $candidate? The service will restart briefly. Your household data and settings will be kept.", 'Update Roost', 'YesNo', 'Question', 'Button2') -ne 'Yes') { return }
+    }
+    # The predecessor's cached launcher checks the active command under our
+    # shared lock. Publish and flush the compatible launcher before leaving
+    # any update workspace behind or touching the service. Keep the launcher
+    # even after rollback; it can uninstall either installed program version.
+    Register-RoostInstalledApps $Layout $Source -Replace
+    New-RoostDirectory $work (Get-RoostDirectorySddl Removal $sid) $false
+    $staged = $Layout.Clone()
+    $staged.Code = [IO.Path]::Combine($work, 'next')
+    $previous = [IO.Path]::Combine($work, 'previous')
+    $commit = [IO.Path]::Combine($work, 'committed')
+    $hold = [IO.Path]::Combine($Layout.Code, '.upgrade-hold')
+    $committed = $false
+    try {
+        Assert-RoostDirectoryAcl $work (Get-RoostDirectorySddl Removal $sid)
+        Copy-RoostProgramFiles $staged $Package $sid
+        $marker = [IO.Path]::Combine($staged.Code, '.upgrade-hold')
+        Write-RoostUpdateRecord $marker '1'
+        Set-RoostProgramOwner $marker $false
+        Assert-RoostCodeTree $staged.Code (Get-RoostDirectorySddl Code $sid $Layout.DesktopOwnerSid)
+        Suspend-RoostUpdateTasks $tasks
+        Stop-RoostForUpdate $Layout
+        $db = Open-RoostSnapshot $Layout.Database
+        try { Publish-RoostFile ([IO.Path]::Combine($work, 'database.before')) $db '' -Durable }
+        finally { $db.Dispose() }
+        Move-RoostDurably $Layout.Code $previous
+        Move-RoostDurably $staged.Code $Layout.Code
+        Start-RoostAfterUpdate $Layout -RequireHold
+        Assert-RoostPath $hold $false
+        Write-RoostUpdateRecord $commit '1'
+        $committed = $true
+        Release-RoostUpgradeHold $hold $work
+        foreach ($task in $tasks) { $task.Enabled = $true }
+        Close-RoostUpgradeWorkspace $work
+    } catch {
+        if ($committed) { throw 'Roost was updated, but setup could not finish. Run the same installer again to finish.' }
+        try { $finished = Resume-RoostUpgrade $Layout $tasks $sid $Package $Source }
+        catch { throw 'The Roost update failed and recovery is pending. Run the same installer again; do not remove the backup.' }
+        if ($finished) { return $Layout }
+        throw 'The Roost update failed. The previous version is running and household data was retained.'
+    }
+    return $Layout
 }
 
 function Get-RoostStartingStatus {
@@ -872,7 +1279,7 @@ function Invoke-RoostTrayTask($Layout, $Desktop, [bool] $Open) {
     [void]$task.RunEx($null, 12, [int]$Desktop.Session, $Desktop.Sid)
 }
 
-function Show-RoostFinish($Layout, $Desktop) {
+function Show-RoostFinish($Layout, $Desktop, [bool] $Updated) {
     Add-Type -AssemblyName 'System.Windows.Forms, Version=4.0.0.0, Culture=neutral, PublicKeyToken=b77a5c561934e089'
     $form = [Windows.Forms.Form]::new()
     try {
@@ -890,7 +1297,8 @@ function Show-RoostFinish($Layout, $Desktop) {
         $layoutPanel.Padding = [Windows.Forms.Padding]::new(16)
         $label = [Windows.Forms.Label]::new()
         $label.AutoSize = $true
-        $label.Text = 'Roost is installed. Open the dashboard now, or use the Roost tray icon later.'
+        $label.Text = if ($Updated) { 'Roost is updated. Open the dashboard now, or use the Roost tray icon later.' }
+                      else { 'Roost is installed. Open the dashboard now, or use the Roost tray icon later.' }
         $buttons = [Windows.Forms.FlowLayoutPanel]::new()
         $buttons.AutoSize = $true
         $open = [Windows.Forms.Button]::new()
@@ -1102,6 +1510,7 @@ function Uninstall-Roost($Layout) {
         $Layout.Data -cne $fixed.Data -or $Layout.Settings -cne $fixed.Settings -or $Layout.Image -cne $fixed.Image) {
         throw 'Uninstallation requires the fixed Roost service paths.'
     }
+    if ((Get-RoostAttributes (Get-RoostUpgradeWorkspace $Layout)) -ne -1) { throw 'Finish the pending Roost update before uninstalling.' }
     $registration = Get-RoostServiceRegistration
     $codeExists = (Get-RoostAttributes $Layout.Code) -ne -1
     $sid = Get-RoostServiceSid
@@ -1170,18 +1579,38 @@ if ($MyInvocation.InvocationName -ne '.') {
     Assert-RoostAdministrator
     $layout = Get-RoostLayout
     $operation = Enter-RoostOperation $layout
+    $updated = $false
     try {
         Confirm-RoostSetupExecutable $layout $SetupExecutable ([bool]$Uninstall)
         if ($Uninstall) { Uninstall-Roost $layout; return }
         if ($ShowFinish -and -not $UseExplorerDesktop) { throw 'The finish screen requires the Explorer desktop.' }
-        $desktop = Resolve-RoostDesktopOwner ([bool]$UseExplorerDesktop)
-        $layout = Get-RoostLayout $desktop.Sid
-        Install-Roost $layout $PSScriptRoot $Port ($PSBoundParameters.ContainsKey('Port')) $Snapshot $Origins ($PSBoundParameters.ContainsKey('Origins')) $SetupExecutable
+        $registration = Get-RoostServiceRegistration
+        if ($registration) {
+            if ($PSBoundParameters.ContainsKey('Port') -or $PSBoundParameters.ContainsKey('Origins') -or $Snapshot) {
+                throw 'An update retains the existing Roost settings and database. Run Setup without install-only options.'
+            }
+            $layout = Update-Roost $layout $registration $PSScriptRoot $SetupExecutable ([bool]$ShowFinish)
+            if (-not $layout) { Write-Host 'Roost update was canceled.'; return }
+            $updated = $true
+            $desktop = @{ Session = 0 }
+            if ($UseExplorerDesktop) {
+                try {
+                    $current = Get-RoostExplorerDesktop
+                    if ($current -and $current.Sid -ceq $layout.DesktopOwnerSid) { $desktop = $current }
+                } catch { Write-Host 'Roost tray will start at the next sign-in.' }
+            }
+            Write-Host 'Roost was updated and is running.'
+        } else {
+            if ((Get-RoostAttributes (Get-RoostUpgradeWorkspace $layout)) -ne -1) { throw 'Roost update recovery requires the original service registration.' }
+            $desktop = Resolve-RoostDesktopOwner ([bool]$UseExplorerDesktop)
+            $layout = Get-RoostLayout $desktop.Sid
+            Install-Roost $layout $PSScriptRoot $Port ($PSBoundParameters.ContainsKey('Port')) $Snapshot $Origins ($PSBoundParameters.ContainsKey('Origins')) $SetupExecutable
+        }
     } finally { $operation.Dispose() }
     try { Invoke-RoostTrayTask $layout $desktop $false }
     catch { Write-Host 'Roost tray will start at the next sign-in.' }
-    if ($ShowFinish) {
-        try { Show-RoostFinish $layout $desktop }
+    if ($ShowFinish -and $desktop.Session -ne 0) {
+        try { Show-RoostFinish $layout $desktop $updated }
         catch { Write-Host 'Roost finish screen was unavailable.' }
     }
 }

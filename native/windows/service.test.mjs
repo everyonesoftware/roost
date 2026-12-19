@@ -4,7 +4,7 @@ import { createServer } from 'node:net';
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
 import { request } from 'node:http';
-import { copyFile, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { copyFile, cp, mkdtemp, readFile, rm, symlink, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import test from 'node:test';
 import { fileURLToPath, pathToFileURL } from 'node:url';
@@ -60,9 +60,10 @@ async function freePort() {
   return port;
 }
 
-async function launch(children, dir, port) {
-  const child = spawn(packaged ? join(packaged, 'RoostService.exe') : process.execPath,
-    packaged ? ['--console', '--data-dir', dir] : [output, dir], {
+async function launch(children, dir, port, nodeArgs) {
+  const usePackage = packaged && !nodeArgs;
+  const child = spawn(usePackage ? join(packaged, 'RoostService.exe') : process.execPath,
+    usePackage ? ['--console', '--data-dir', dir] : [...(nodeArgs ?? [output]), dir], {
     stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true,
     env: { ...process.env, ROOST_PORT: '1', ROOST_URL: 'not a configured origin' },
   });
@@ -102,6 +103,84 @@ function probe(port, headers, path = '/healthz', body) {
     req.once('timeout', () => req.destroy(new Error('Probe timed out'))).once('error', reject).end(body);
   });
 }
+
+test('service upgrade hold gates the real listener until release and fails closed on marker lookup errors', { timeout: 45_000 }, async (t) => {
+  const root = await mkdtemp(join(process.env.ROOST_TEST_TEMP || fileURLToPath(new URL('.', import.meta.url)), 'roost-upgrade-test-'));
+  const children = [];
+  t.after(async () => {
+    for (const { child, closed } of children) {
+      if (child.exitCode === null && child.signalCode === null) child.kill();
+      await closed.catch(() => {});
+    }
+    await rm(root, { recursive: true, force: true });
+  });
+  const backend = join(root, 'backend');
+  await cp(dist, backend, { recursive: true });
+  await copyFile(source, join(backend, 'service.mjs'));
+  await copyFile(new URL('../../package.json', import.meta.url), join(backend, 'package.json'));
+  await symlink(fileURLToPath(new URL('../../node_modules', import.meta.url)), join(backend, 'node_modules'), 'junction');
+  const dir = join(root, 'data');
+  const port = await freePort();
+  const { prepareDatabase } = await import(pathToFileURL(join(dist, 'storage.js')).href);
+  prepareDatabase(join(dir, 'roost.sqlite'));
+  await writeFile(join(dir, 'settings.json'), JSON.stringify({ port }));
+  const marker = join(root, '.upgrade-hold');
+  await writeFile(marker, '');
+  const fault = join(root, 'marker-io-error');
+  const preload = join(root, 'inject-marker-error.mjs');
+  // Inject a marker-only I/O failure without requiring administrative ACL changes.
+  await writeFile(preload, `import fs from 'node:fs';
+import { syncBuiltinESMExports } from 'node:module';
+import { fileURLToPath } from 'node:url';
+const lstat = fs.lstatSync;
+fs.lstatSync = (file, ...args) => {
+  if ((file instanceof URL ? fileURLToPath(file) : file) === ${JSON.stringify(marker)} && fs.existsSync(${JSON.stringify(fault)})) {
+    throw Object.assign(new Error('test marker lookup failure'), { code: 'EACCES' });
+  }
+  return lstat(file, ...args);
+};
+syncBuiltinESMExports();
+`);
+  const service = await launch(children, dir, port, ['--import', pathToFileURL(preload).href, join(backend, 'service.mjs')]);
+  const local = `http://127.0.0.1:${port}`;
+  const setupPath = '/api/v1/auth/setup';
+  const discover = '/api/v1/integrations/kasa/discover';
+  assert.equal((await service.call('/healthz')).status, 200);
+  const head = await fetch(`${local}/healthz`, { method: 'HEAD', signal: AbortSignal.timeout(5_000) });
+  assert.equal(head.status, 200);
+  assert.equal(await head.text(), '');
+  assert.equal((await service.call('/healthz', {})).status, 503);
+  assert.equal((await service.call('/')).status, 503);
+  assert.equal((await service.call(setupPath)).status, 503);
+  assert.equal((await service.call('/api/v1/auth/sign-in', owner)).status, 503);
+  assert.equal(await probe(port, { 'Content-Length': 100_000 }, setupPath, '{}'), 503);
+  assert.equal(await probe(port, { Host: 'unexpected.test' }), 403);
+  assert.equal(await readFile(join(dir, 'pending-owner-setup'), 'utf8'), 'pending\n');
+  const code = randomBytes(32).toString('hex');
+  const grantFile = join(dir, 'desktop-owner-grant.json');
+  await writeFile(grantFile, JSON.stringify({ code, expiresAt: Date.now() + 60_000 }), { mode: 0o600 });
+  const claim = { ...owner, setup_code: code };
+  assert.equal((await service.call(setupPath, claim)).status, 503);
+
+  await rm(marker);
+  assert.equal((await service.call('/')).status, 200);
+  const created = await service.call(setupPath, claim);
+  assert.equal(created.status, 201, 'the blocked request must not have consumed the owner grant');
+  const token = created.headers.get('x-roost-session');
+  assert.ok(token);
+
+  // An authenticated action must be gated before the normal 422 input check;
+  // the invalid address is safe even if the gate regresses.
+  await writeFile(marker, '');
+  assert.equal((await service.call(discover, { address: '127.0.0.1' }, token)).status, 503);
+  await rm(marker);
+  await writeFile(fault, '');
+  assert.equal((await service.call('/healthz')).status, 200);
+  assert.equal((await service.call(discover, { address: '127.0.0.1' }, token)).status, 503);
+  await rm(fault);
+  assert.equal((await service.call(discover, { address: '127.0.0.1' }, token)).status, 422);
+  await service.stop();
+});
 
 test('service starts the production listener, protects owner setup and preserves accounts across service restarts', { timeout: 105_000 }, async (t) => {
   const root = await mkdtemp(join(process.env.ROOST_TEST_TEMP || fileURLToPath(new URL('.', import.meta.url)), 'roost-native-test-'));

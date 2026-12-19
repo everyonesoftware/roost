@@ -30,12 +30,13 @@ const (
 const usage = `Roost Service Setup (Windows x64)
 
   RoostSetup.exe [--quiet [--desktop-owner-current-user]] [--port 1-65535]
-                                            Install the service and tray.
+                                            Install or update the service and tray.
   RoostSetup.exe --uninstall [--quiet]       Remove the service, keep its data.
   RoostSetup.exe --check-archive             Check the embedded ZIP; do not install.
   RoostSetup.exe --help                      Show this help.
 
 --quiet requires an already elevated terminal and shows no dialogs.
+An update keeps the existing desktop owner and settings; omit --port.
 --desktop-owner-current-user binds a quiet install to the elevated caller instead
 of the Explorer desktop. Use it only when that account should own Roost.
 `
@@ -368,6 +369,12 @@ func invokePowerShell(powershell, system, windowsRoot, temp, bootstrap, script s
 		if opts.uninstall && bytes.Contains(output.data, []byte("Roost service and program files were removed.")) {
 			return 0, "Roost Service was uninstalled. Household data was retained."
 		}
+		if !opts.uninstall && bytes.Contains(output.data, []byte("Roost update was canceled.")) {
+			return 0, "Roost update was canceled."
+		}
+		if !opts.uninstall && bytes.Contains(output.data, []byte("Roost was updated and is running.")) {
+			return 0, "Roost Service was updated and is running."
+		}
 		if !opts.uninstall && bytes.Contains(output.data, []byte("Roost is installed and running.")) {
 			if bytes.Contains(output.data, []byte("Roost finish screen was unavailable.")) {
 				return 0, finishUnavailable
@@ -387,6 +394,11 @@ func invokePowerShell(powershell, system, windowsRoot, temp, bootstrap, script s
 func summarizePowerShellFailure(output []byte) string {
 	for _, known := range [...]struct{ text, report string }{
 		{"Roost is already registered.", "Roost is already registered; this installer supports fresh installation only"},
+		{"Choose a newer Roost version", "choose a newer Roost version; the running installation was not changed"},
+		{"The Roost update failed. The previous version", "the update failed; the previous version is running and household data was retained"},
+		{"The Roost update failed and recovery is pending", "the update failed and recovery is pending; run the same installer again and keep the backup"},
+		{"Roost was updated, but setup could not finish", "Roost is updated; run the same installer again to finish setup"},
+		{"An update retains the existing Roost settings", "run Setup without install-only options to keep the existing settings and database"},
 		{"Another Roost Setup operation may be running", "close other Roost installers and retry; the setup lock could not be opened"},
 		{"The fixed Roost Service program directory already exists", "the Roost program directory already exists; it was not replaced"},
 		{"Existing settings.json has a different port", "retained Roost settings use a different port"},

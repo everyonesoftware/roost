@@ -1,6 +1,8 @@
 import assert from 'node:assert/strict';
-import { spawnSync } from 'node:child_process';
+import { execFile, spawnSync } from 'node:child_process';
 import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { createServer } from 'node:http';
+import { once } from 'node:events';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
@@ -297,6 +299,169 @@ test('failed startup or second task registration rolls back owned tasks, service
   assert.equal(result.status, 0, result.stdout + result.stderr);
 });
 
+test('Windows Setup only upgrades to a newer, versioned Roost release', { skip: !windows }, () => {
+  const result = run(`. ${quote(script('service-install'))};
+    $dir = Join-Path $env:ROOST_TEST_SCRATCH ('roost-version-' + [Guid]::NewGuid());
+    $page = Join-Path $dir 'backend\\web\\accounts.html';
+    [void][IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($page));
+    try {
+      [IO.File]::WriteAllText($page, '<meta name="roost-version" content="0.1.39">');
+      $installed = Get-RoostProgramVersion $dir;
+      if ($installed.ToString() -cne '0.1.39') { throw 'incorrect installed release' }
+      Assert-RoostUpgradeVersion $installed ([version]'0.1.40');
+      foreach ($version in '0.1.39', '0.1.38') {
+        try { Assert-RoostUpgradeVersion $installed ([version]$version); throw 'accepted a non-upgrade' }
+        catch { if ($_.Exception.Message -notlike '*newer Roost version*') { throw } }
+      }
+      [IO.File]::WriteAllText($page, '<meta name="roost-version" content="0.1.039">');
+      try { Get-RoostProgramVersion $dir; throw 'accepted invalid version metadata' }
+      catch { if ($_.Exception.Message -notlike '*verified Roost release version*') { throw } }
+    } finally { [IO.Directory]::Delete($dir, $true) }
+    exit 0`);
+  assert.equal(result.status, 0, result.stdout + result.stderr);
+});
+
+test('update recovers interrupted commit and rollback without replaying live SQLite data', { skip: !windows }, () => {
+  const root = mkdtempSync(join(scratch, 'roost-update-'));
+  try {
+    for (const name of ['original.sqlite', 'changed.sqlite', 'after-commit.sqlite']) {
+      const db = new DatabaseSync(join(root, name));
+      try { db.exec(`CREATE TABLE fixture (value TEXT); INSERT INTO fixture VALUES ('${name}')`); }
+      finally { db.close(); }
+    }
+    const result = run(`. ${quote(script('service-install'))};
+      $testRoot = ${quote(root)};
+      $owner = 'S-1-5-21-11-22-33-1001';
+      function Get-RoostPendingRemoval {}
+      function Get-RoostStartingStatus { @{ State = 4 } }
+      function Assert-RoostPrivateFile($path) { Assert-RoostPath $path $false }
+      function Protect-RoostFailedDatabaseFile($path) { Assert-RoostPath $path $false }
+      function Assert-RoostDirectoryAcl($path) { Assert-RoostPath $path $true }
+      function Assert-RoostCodeTree($path) { Assert-RoostPath $path $true; Assert-RoostTree $path }
+      function New-RoostDirectory($path) { [void][IO.Directory]::CreateDirectory($path) }
+      function Set-RoostProgramOwner {}
+      function Open-RoostInstalledAppsRoot([bool] $Writable) { [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey($keyPath, $Writable) }
+      function Get-RoostLayout($desktopSid) { if ($desktopSid -ceq $owner) { $script:ownedLayout } else { throw 'changed desktop owner' } }
+      function Get-RoostUpdateTasks { $tasks }
+      function Suspend-RoostUpdateTasks($owned) {
+        if (-not $script:published) { throw 'tray suspension before launcher publication' }
+        foreach ($task in $owned) { $task.Enabled = $false }
+      }
+      function Stop-RoostForUpdate { $script:stopped = $true }
+      function Move-RoostDurably($from, $to) {
+        Initialize-RoostNative;
+        [RoostInstallerNative]::MoveDurably($from, $to);
+        if ($script:retry) { return }
+        if (($scenario -eq 'rollback-quarantine' -and $to -like '*Failed update *-wal') -or
+            ($scenario -eq 'rollback-restore' -and $to -ceq $layout.Database) -or
+            ($scenario -eq 'commit-held' -and $to -like '*committed') -or
+            ($scenario -eq 'commit-open' -and $to -like '*hold.released')) { throw 'fixture interruption after durable move' }
+      }
+      function Start-RoostAfterUpdate($target, [switch] $RequireHold) {
+        $installed = Get-RoostProgramVersion $target.Code;
+        if ($RequireHold) {
+          if ((-not $script:stopped -and -not $script:retry) -or $installed -ne [version]'0.1.40') { throw 'update did not swap the stopped service before health verification' }
+          if (-not [IO.File]::Exists((Join-Path $target.Code '.upgrade-hold')) -or $tasks[0].Enabled -or $tasks[1].Enabled) {
+            throw 'candidate started without the traffic barrier or while a tray could run';
+          }
+          if (-not $script:retry) { [IO.File]::Copy((Join-Path $testRoot 'changed.sqlite'), $target.Database, $true) }
+          if ($scenario -like 'rollback-*') {
+            foreach ($suffix in '-journal', '-wal', '-shm') { [IO.File]::WriteAllText($target.Database + $suffix, $suffix) }
+            throw 'fixture startup failure'
+          }
+        }
+        $script:stopped = $false;
+        if ($scenario -eq 'rollback-open' -and -not $script:retry) {
+          [IO.File]::Copy((Join-Path $testRoot 'after-commit.sqlite'), $target.Database, $true);
+          [IO.File]::WriteAllText($target.Database + '-journal', 'old app journal');
+          throw 'fixture interruption after previous release started';
+        }
+      }
+      function Register-RoostInstalledApps($target, $exe, [switch] $Replace) {
+        if (-not $Replace -or $exe -cne $source) { throw 'invalid launcher publication' }
+        if (-not $script:published -and ((Get-RoostProgramVersion $target.Code) -ne [version]'0.1.39' -or
+            [IO.Directory]::Exists((Get-RoostUpgradeWorkspace $target)))) {
+          throw 'published launcher after the upgrade began';
+        }
+        if ($scenario -eq 'commit-held' -and $script:published -and -not $script:retry) { throw 'fixture interruption before resuming commit' }
+        $script:published = $true;
+      }
+      function New-FixtureProgram($dir, $version) {
+        foreach ($part in 'runtime', 'backend\\web') { [void][IO.Directory]::CreateDirectory((Join-Path $dir $part)) }
+        foreach ($file in 'RoostService.exe', 'RoostTray.exe', 'service-install.ps1', 'runtime\\node.exe') {
+          [IO.File]::WriteAllText((Join-Path $dir $file), $version)
+        }
+        [IO.File]::WriteAllText((Join-Path $dir 'backend\\web\\accounts.html'), ('<meta name="roost-version" content="' + $version + '">'));
+      }
+      $keyPath = 'Software\\Roost-Upgrade-Fixture-' + [Guid]::NewGuid();
+      [Microsoft.Win32.Registry]::CurrentUser.CreateSubKey($keyPath).Dispose();
+      try {
+        $package = Join-Path $testRoot 'package';
+        New-FixtureProgram $package '0.1.40';
+        $source = Join-Path $testRoot 'candidate.exe';
+        [IO.File]::WriteAllText($source, 'fixture setup');
+        foreach ($scenario in 'success', 'rollback-clean', 'rollback-quarantine', 'rollback-restore', 'rollback-open', 'commit-held', 'commit-open') {
+          $dir = Join-Path $testRoot $scenario;
+          $layout = @{ Code=(Join-Path $dir 'code'); State=(Join-Path $dir 'state'); Data=(Join-Path $dir 'state\\data');
+            DesktopOwnerSid=$owner; Image=('fixture --desktop-owner-sid ' + $owner) };
+          $layout.Database = Join-Path $layout.Data 'roost.sqlite';
+          $layout.Settings = Join-Path $layout.Data 'settings.json';
+          $script:ownedLayout = $layout;
+          [void][IO.Directory]::CreateDirectory($layout.Data);
+          $original = Join-Path $testRoot 'original.sqlite';
+          [IO.File]::Copy($original, $layout.Database);
+          [IO.File]::WriteAllText($layout.Settings, '{"port":8137}');
+          New-FixtureProgram $layout.Code '0.1.39';
+          $tasks = @([pscustomobject]@{ Enabled=$true }, [pscustomobject]@{ Enabled=$true });
+          $script:stopped = $false;
+          $script:published = $false;
+          $script:retry = $false;
+          $base = $layout.Clone(); $base.Image = 'fixture';
+          $registration = @{ Image=$layout.Image; Account='NT SERVICE\\Roost'; Type=0x10; Start=2 };
+          try { [void](Update-Roost $base $registration $package $source $false); if ($scenario -ne 'success') { throw 'fixture failure did not reach installer' } }
+          catch {
+            if ($scenario -in @('commit-held', 'commit-open', 'rollback-quarantine', 'rollback-restore', 'rollback-open') -and
+                $_.Exception.Message -match 'recovery is pending|could not finish') {
+              if ($scenario -eq 'commit-open') { [IO.File]::Copy((Join-Path $testRoot 'after-commit.sqlite'), $layout.Database, $true) }
+              if ([IO.File]::Exists((Join-Path $layout.Code '.upgrade-hold')) -ne ($scenario -eq 'commit-held')) { throw 'unexpected hold across interruption' }
+              $script:retry = $true;
+              if ((Resume-RoostUpgrade $layout $tasks (Get-RoostServiceSid) $package $source) -ne ($scenario -like 'commit-*')) {
+                throw 'recovery finalized the wrong release';
+              }
+            } elseif ($scenario -ne 'rollback-clean' -or $_.Exception.Message -notlike '*previous version is running*') { throw }
+          }
+          $expectedDb = switch ($scenario) {
+            'rollback-open' { Join-Path $testRoot 'after-commit.sqlite'; break }
+            'commit-open' { Join-Path $testRoot 'after-commit.sqlite' }
+            { $_ -like 'rollback-*' } { $original }
+            default { Join-Path $testRoot 'changed.sqlite' }
+          };
+          $expectedVersion = if ($scenario -like 'rollback-*') { '0.1.39' } else { '0.1.40' };
+          if ((Get-FileHash -LiteralPath $layout.Database).Hash -cne (Get-FileHash -LiteralPath $expectedDb).Hash -or
+              (Get-RoostProgramVersion $layout.Code).ToString() -cne $expectedVersion -or
+              [IO.File]::ReadAllText($layout.Settings) -cne '{"port":8137}' -or
+              [IO.Directory]::Exists((Get-RoostUpgradeWorkspace $layout)) -or $script:stopped -or
+              -not $tasks[0].Enabled -or -not $tasks[1].Enabled -or -not $script:published) {
+             throw "unexpected files, data, tasks or registration after $scenario";
+          }
+          $saved = @([IO.Directory]::GetDirectories($layout.State, 'Failed update *'));
+          if ($scenario -like 'rollback-*') {
+            if ($saved.Count -ne 1 -or (Get-FileHash -LiteralPath (Join-Path $saved[0] 'roost.sqlite')).Hash -cne
+                (Get-FileHash -LiteralPath (Join-Path $testRoot 'changed.sqlite')).Hash) { throw 'failed database not retained' }
+            foreach ($suffix in '-journal', '-wal', '-shm') {
+              if ([IO.File]::ReadAllText((Join-Path $saved[0] ('roost.sqlite' + $suffix))) -cne $suffix) { throw 'quarantined sidecar bytes changed' }
+              if ($scenario -eq 'rollback-open' -and $suffix -eq '-journal') {
+                if ([IO.File]::ReadAllText($layout.Database + $suffix) -cne 'old app journal') { throw 'rollback replayed after old app startup' }
+              } elseif ([IO.File]::Exists($layout.Database + $suffix)) { throw 'candidate sidecar left at the live path' }
+            }
+          } elseif ($saved.Count -ne 0) { throw 'successful upgrade quarantined live data' }
+        }
+      } finally { [Microsoft.Win32.Registry]::CurrentUser.DeleteSubKeyTree($keyPath, $false) }
+      exit 0`);
+    assert.equal(result.status, 0, result.stdout + result.stderr);
+  } finally { rmSync(root, { recursive: true, force: true }); }
+});
+
 test('installer operations exclude another Windows process and release the lock when the owner exits', { skip: !windows }, () => {
   const result = run(`. ${quote(script('service-install'))};
     $dir = Join-Path $env:ROOST_TEST_SCRATCH ('roost-operation-' + [Guid]::NewGuid());
@@ -330,6 +495,75 @@ $hold = Enter-RoostOperation @{ Code = $env:ROOST_TEST_OPERATION_CODE }
   assert.equal(result.status, 0, result.stdout + result.stderr);
 });
 
+test('upgrade readiness requires both the held dashboard and a held setup API', { skip: !windows }, async () => {
+  const requests = [];
+  let apiStatus = 200;
+  const server = createServer((req, res) => {
+    requests.push(req.url);
+    res.writeHead(req.url === '/' ? 503 : req.url === '/api/v1/auth/setup' ? apiStatus : 404).end();
+  });
+  server.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  const probe = () => new Promise((resolve) => {
+    execFile(pwsh, ['-NoProfile', '-NonInteractive', '-Command',
+      `. ${quote(script('service-install'))}; Assert-RoostHeldTraffic ${server.address().port}; exit 0`],
+    { windowsHide: true, timeout: 15_000 }, (error, stdout, stderr) => resolve({ error, stdout, stderr }));
+  });
+  try {
+    const openApi = await probe();
+    assert.equal(openApi.error?.code, 1, openApi.stdout + openApi.stderr);
+    assert.match(openApi.stderr, /did not hold normal traffic/);
+    apiStatus = 503;
+    const held = await probe();
+    assert.ifError(held.error);
+    assert.deepEqual(requests, ['/', '/api/v1/auth/setup', '/', '/api/v1/auth/setup']);
+  } finally {
+    server.close();
+    await once(server, 'close');
+  }
+});
+
+test('initial Installed Apps publication completes only its own partial key', { skip: !windows }, () => {
+  const result = run(`. ${quote(script('service-install'))};
+    $keyPath = 'Software\\Roost-Partial-Apps-' + [Guid]::NewGuid();
+    $root = [Microsoft.Win32.Registry]::CurrentUser.CreateSubKey($keyPath);
+    function Open-RoostInstalledAppsRoot([bool] $Writable) { [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey($keyPath, $Writable) }
+    function Assert-RoostUninstallCache($dir, $exe) { Assert-RoostPath $dir $true; Assert-RoostPath $exe $false }
+    $dir = Join-Path $env:ROOST_TEST_SCRATCH ('roost-partial-apps-' + [Guid]::NewGuid());
+    $layout = @{ Code = (Join-Path $dir 'program') };
+    $cache = Join-Path $dir ('Roost Uninstall-' + [Guid]::NewGuid().ToString('N'));
+    [void][IO.Directory]::CreateDirectory($cache);
+    $exe = Join-Path $cache 'RoostUninstall.exe';
+    $source = Join-Path $dir 'setup.exe';
+    [IO.File]::WriteAllText($exe, 'candidate');
+    [IO.File]::WriteAllText($source, 'other release');
+    $command = '"{0}" --uninstall' -f $exe;
+    $key = $root.CreateSubKey('RoostService');
+    try {
+      try { Register-RoostInstalledApps $layout $source -Replace; throw 'claimed empty foreign key' }
+      catch { if ($_.Exception.Message -notlike '*does not belong*') { throw } }
+      if ($key.ValueCount -ne 0) { throw 'edited an unowned key' }
+      $key.SetValue('UninstallString', $command, 'String');
+      try { Register-RoostInstalledApps $layout $source -Replace; throw 'adopted different release' }
+      catch { if ($_.Exception.Message -notlike '*same Roost installer*') { throw } }
+      [IO.File]::Copy($exe, $source, $true);
+      $key.SetValue('Publisher', 'other publisher', 'String');
+      try { Register-RoostInstalledApps $layout $source -Replace; throw 'overwrote foreign metadata' }
+      catch { if ($_.Exception.Message -notlike '*does not belong*') { throw } }
+      if ($key.GetValue('Publisher') -cne 'other publisher') { throw 'foreign publisher changed' }
+      $key.DeleteValue('Publisher');
+      Register-RoostInstalledApps $layout $source -Replace;
+      if ((Get-RoostRegisteredUninstaller $layout $key) -cne $exe -or $key.GetValue('NoModify') -ne 1 -or
+          $key.GetValue('NoRepair') -ne 1 -or $key.ValueCount -ne 6 -or $root.SubKeyCount -ne 1) { throw 'partial publication did not finish in place' }
+    } finally {
+      $key.Dispose(); $root.Dispose();
+      [Microsoft.Win32.Registry]::CurrentUser.DeleteSubKeyTree($keyPath, $false);
+      [IO.Directory]::Delete($dir, $true);
+    }
+    exit 0`);
+  assert.equal(result.status, 0, result.stdout + result.stderr);
+});
+
 test('Installed Apps keeps the native retry launcher until its owned key is removed', { skip: !windows }, () => {
   const result = run(`. ${quote(script('service-install'))};
     $keyPath = 'Software\\Roost-Uninstall-Test-' + [Guid]::NewGuid();
@@ -341,6 +575,8 @@ test('Installed Apps keeps the native retry launcher until its owned key is remo
     function Assert-RoostDirectoryAcl { param($path) Assert-RoostPath $path $true }
     $dir = Join-Path $env:ROOST_TEST_SCRATCH ("Roost's uninstall test " + [Guid]::NewGuid());
     $layout = @{ Code = (Join-Path $dir 'program'); State = $dir };
+    function Get-RoostLayout { $layout }
+    function Get-RoostServiceRegistration { throw 'pending uninstall reached SCM' }
     $data = Join-Path $dir 'data';
     [void][IO.Directory]::CreateDirectory($data);
     $sentinel = Join-Path $data 'settings.json';
@@ -374,9 +610,48 @@ test('Installed Apps keeps the native retry launcher until its owned key is remo
         catch { if ($_.Exception.GetBaseException() -isnot [InvalidOperationException]) { throw } }
         if (-not [IO.File]::Exists($launcher)) { throw 'failed deregistration removed the retry launcher' }
         $retry = $root.OpenSubKey('RoostService', $true);
-        try { $retry.DeleteSubKey('collision') } finally { $retry.Dispose() }
+        try {
+          $retry.DeleteSubKey('collision');
+          if ($env:ROOST_TEST_V39_SETUP) {
+            [IO.File]::Copy($env:ROOST_TEST_V39_SETUP, $launcher, $true);
+            foreach ($metadata in 'InstallLocation', 'Publisher', 'NoModify', 'NoRepair', 'DisplayName') {
+              $retry.DeleteValue($metadata);
+            }
+          }
+        } finally { $retry.Dispose() }
+        [IO.File]::WriteAllText($source, 'updated setup image');
+        $sync = (Get-Command Sync-RoostInstalledApps).ScriptBlock;
+        $script:flushObserved = $false;
+        $script:legacyRepairObserved = $false;
+        function Sync-RoostInstalledApps($key) {
+          if ($key.Name.EndsWith('\\RoostService')) {
+            $new = Get-RoostRegisteredUninstaller $layout $key;
+            if (-not [IO.File]::Exists($launcher)) { throw 'did not keep old cache until replacement was flushed' }
+            if ($new -ceq $launcher) {
+              if (-not $env:ROOST_TEST_V39_SETUP -or $script:flushObserved) { throw 'unexpected predecessor registration flush' }
+              $script:legacyRepairObserved = $true;
+            } else { $script:flushObserved = $true }
+          }
+          & $sync $key;
+        }
+        Register-RoostInstalledApps $layout $source -Replace;
+        if (-not $script:flushObserved) { throw 'replacement did not flush the active key' }
+        if ($env:ROOST_TEST_V39_SETUP -and -not $script:legacyRepairObserved) { throw 'legacy partial key was not repaired' }
+        $updated = $root.OpenSubKey('RoostService');
+        try { $active = Get-RoostRegisteredUninstaller $layout $updated } finally { $updated.Dispose() }
+        if ($active -ceq $launcher -or [IO.File]::Exists($launcher) -or [IO.File]::ReadAllText($active) -cne 'updated setup image') {
+            throw 'updating Installed Apps did not replace the cached launcher';
+        }
+        try { Confirm-RoostSetupExecutable $layout $launcher $true; throw 'old cached launcher still authorized' }
+        catch { if ($_.Exception.Message -notlike '*not the active Roost uninstaller*') { throw } }
+        Confirm-RoostSetupExecutable $layout $active $true;
+        $pendingUpdate = Get-RoostUpgradeWorkspace $layout;
+        [void][IO.Directory]::CreateDirectory($pendingUpdate);
+        try { Uninstall-Roost $layout; throw 'uninstall ran during a pending update' }
+        catch { if ($_.Exception.Message -notlike '*pending Roost update*') { throw } }
+        [IO.Directory]::Delete($pendingUpdate);
         Remove-RoostInstalledApps $layout (Get-RoostServiceSid);
-        if ($root.OpenSubKey('RoostService') -or [IO.File]::Exists($launcher)) { throw 'entry or launcher remained' }
+        if ($root.OpenSubKey('RoostService') -or [IO.File]::Exists($active)) { throw 'entry or launcher remained' }
         if ([IO.File]::ReadAllText($sentinel) -cne 'preserve') { throw 'retained data changed' }
       } finally { $root.Dispose() }
     } finally {

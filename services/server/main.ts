@@ -79,9 +79,13 @@ async function send(out:ServerResponse, method:string|undefined, response:Respon
   out.end(method==='HEAD'?undefined:body);
 }
 
-export async function startServer({dbPath,port,origins=[],kasaAdapter=createKasaAdapter(),windowsServiceOwnerSetup=false}: {dbPath:string;port:number;origins?:readonly URL[];kasaAdapter?:KasaAdapter;windowsServiceOwnerSetup?:boolean}) {
+export async function startServer({dbPath,port,origins=[],kasaAdapter=createKasaAdapter(),windowsServiceOwnerSetup=false,maintenance}: {dbPath:string;port:number;origins?:readonly URL[];kasaAdapter?:KasaAdapter;windowsServiceOwnerSetup?:boolean;maintenance?:()=>boolean}) {
   const allowed=new Map(origins.map(origin=>[origin.host,origin]));
   const files=assets();
+  const maintenanceActive=()=>{
+    try { return maintenance?.() ?? false; }
+    catch { return true; } // An indeterminate hold must not admit traffic or polling.
+  };
   // Better Auth can hold an asynchronous transaction on its connection. Never
   // run app queries on that connection, lest they join an unrelated transaction.
   let authDb:DatabaseSync|undefined;
@@ -96,8 +100,16 @@ export async function startServer({dbPath,port,origins=[],kasaAdapter=createKasa
     void (async()=>{
       let response:Response;
       try {
+        const requiresGate=maintenance!==undefined && !((incoming.method==='GET'||incoming.method==='HEAD') && incoming.url?.split('?',1)[0]==='/healthz');
+        if(requiresGate && maintenanceActive()) {
+          // Don't read a request body or hand it to the app while held.
+          out.setHeader('Connection','close');
+          throw new Problem(503,'Roost is in maintenance');
+        }
         const peer=incoming.socket.remoteAddress ?? '';
         const req=await httpRequest(incoming,actualPort,allowed);
+        // A hold could have been placed while the request body was arriving.
+        if(requiresGate && maintenanceActive()) throw new Problem(503,'Roost is in maintenance');
         response=handle?await handle(req,peer):json({error:'Roost is starting'},503);
       } catch(error) {
         if (!(error instanceof Problem)) console.error('Roost request failed:',error instanceof Error?error.name:'unknown error');
@@ -145,7 +157,7 @@ export async function startServer({dbPath,port,origins=[],kasaAdapter=createKasa
       },
     });
     if (desktopSetup && auth.needsOwnerSetup()) writeFileSync(desktopSetup.pendingFile,'pending\n',{flag:'wx',mode:0o600});
-    const localKasa=kasa=kasaHome(db,kasaAdapter);
+    const localKasa=kasa=kasaHome(db,kasaAdapter,maintenance ? maintenanceActive : undefined);
     handle=async(req,peer)=>{
       const path=new URL(req.url).pathname, read=req.method==='GET'||req.method==='HEAD';
       if(path==='/healthz'&&read){db.prepare('SELECT 1').get();return json({status:'ok'});}

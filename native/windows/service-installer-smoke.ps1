@@ -79,22 +79,36 @@ if ((Get-FileHash -LiteralPath $embedded -Algorithm SHA256).Hash -ine $ArchiveHa
     throw 'Setup EXE did not contain the exact canonical service ZIP.'
 }
 [IO.Compression.ZipFile]::ExtractToDirectory($embedded, $extract)
+. (Join-Path $PSScriptRoot 'service-installer-history.ps1')
+$history = @(Get-RoostHistoricalSetup)
+$historyDir = Join-Path $Work 'historical-setup'
+if ([version]$Version -le [version]$history[-1].Version) { throw 'The candidate must be newer than both historical releases.' }
+foreach ($asset in $history) {
+    $file = Join-Path $historyDir "Roost-$($asset.Version)-win-x64-Service-Setup.exe"
+    if ((Get-Item -LiteralPath $file).Length -ne $asset.Size -or
+        (Get-FileHash -LiteralPath $file -Algorithm SHA256).Hash -ine $asset.SHA256) {
+        throw "Unverified historical Setup v$($asset.Version)."
+    }
+    $asset | Add-Member -NotePropertyName File -NotePropertyValue $file
+}
 $log = Join-Path $Evidence 'service-installer-lifecycle.txt'
+$lifecycleClock = [Diagnostics.Stopwatch]::StartNew()
 function Record([string] $Message) {
+    $Message = '[{0,6} ms] {1}' -f $lifecycleClock.ElapsedMilliseconds, $Message
     Write-Host $Message
     Add-Content -LiteralPath $log -Value $Message -Encoding utf8
 }
-function Invoke-Installer([string] $Operation, [string[]] $Arguments) {
-    if ((Get-FileHash -LiteralPath $Setup -Algorithm SHA256).Hash -ine $SetupHash) {
-        throw 'Candidate Setup EXE changed before invocation.'
+function Invoke-Installer([string] $Operation, [string[]] $Arguments, [string] $Executable = $Setup, [string] $Hash = $SetupHash, [string] $ExpectedFailure = '') {
+    if ((Get-FileHash -LiteralPath $Executable -Algorithm SHA256).Hash -ine $Hash) {
+        throw 'Pinned Setup EXE changed before invocation.'
     }
-    $start = [Diagnostics.ProcessStartInfo]::new($Setup)
+    $start = [Diagnostics.ProcessStartInfo]::new($Executable)
     $start.UseShellExecute = $false
     $start.RedirectStandardOutput = $true
     $start.RedirectStandardError = $true
     $start.ArgumentList.Add('--quiet')
     foreach ($arg in $Arguments) { $start.ArgumentList.Add($arg) }
-    Record "Running exact Setup EXE for $Operation (--quiet $($Arguments -join ' '))."
+    Record "Running $([IO.Path]::GetFileName($Executable)) for $Operation (--quiet $($Arguments -join ' '))."
     $process = [Diagnostics.Process]::Start($start)
     try {
         $stdout = $process.StandardOutput.ReadToEndAsync()
@@ -103,11 +117,14 @@ function Invoke-Installer([string] $Operation, [string[]] $Arguments) {
         $exitCode = $process.ExitCode
         $report = "Exit: $exitCode`nstdout:`n$($stdout.GetAwaiter().GetResult())`nstderr:`n$($stderr.GetAwaiter().GetResult())"
         Set-Content -LiteralPath (Join-Path $Evidence "setup-$Operation.log") -Value $report -Encoding utf8
-        if ($exitCode -ne 0) { throw "Setup EXE $Operation failed ($exitCode). See setup-$Operation.log." }
+        if ($ExpectedFailure) {
+            if ($exitCode -eq 0 -or -not $report.Contains($ExpectedFailure)) { throw "Setup EXE $Operation did not report the expected failure." }
+        } elseif ($exitCode -ne 0) { throw "Setup EXE $Operation failed ($exitCode). See setup-$Operation.log." }
     } finally { $process.Dispose() }
-    if ((Get-FileHash -LiteralPath $Setup -Algorithm SHA256).Hash -ine $SetupHash) {
-        throw 'Candidate Setup EXE changed during invocation.'
+    if ((Get-FileHash -LiteralPath $Executable -Algorithm SHA256).Hash -ine $Hash) {
+        throw 'Pinned Setup EXE changed during invocation.'
     }
+    Record "Completed $Operation."
 }
 function Assert-UninstallCacheRetired([string] $Launcher) {
     $directory = [IO.Path]::GetDirectoryName($Launcher)
@@ -118,14 +135,19 @@ function Assert-UninstallCacheRetired([string] $Launcher) {
     }
 }
 
-function Invoke-InstalledAppsUninstall {
+function Get-InstalledAppsLauncher([string] $ExpectedHash) {
     $entry = Get-ItemProperty -LiteralPath $installedAppsPath
     $prefix = [regex]::Escape(([IO.Path]::GetDirectoryName($program) + '\'))
     $command = [regex]::Match($entry.UninstallString, ('\A"(' + $prefix + 'Roost Uninstall-[0-9a-f]{32}\\RoostUninstall\.exe)" --uninstall\z'))
     if ($entry.DisplayName -cne 'Roost Service' -or $entry.InstallLocation -cne $program -or
         -not $command.Success) { throw 'Unexpected machine-wide Installed Apps registration.' }
     $launcher = $command.Groups[1].Value
-    if ((Get-FileHash -LiteralPath $launcher).Hash -ine $SetupHash) { throw 'Installed Apps did not cache the exact native Setup EXE.' }
+    if ((Get-FileHash -LiteralPath $launcher).Hash -ine $ExpectedHash) { throw 'Installed Apps did not cache the exact native Setup EXE.' }
+    return $launcher
+}
+
+function Invoke-InstalledAppsUninstall {
+    $launcher = Get-InstalledAppsLauncher $SetupHash
     $start = [Diagnostics.ProcessStartInfo]::new($launcher, '--uninstall')
     $start.UseShellExecute = $true
     $parked = Join-Path $Work 'parked-setup.bin'
@@ -176,13 +198,21 @@ function Assert-TrayTasks {
         $triggerCount = $taskXml.SelectNodes("*[local-name()='Triggers']/*").Count
         $logonTriggerCount = $taskXml.SelectNodes("*[local-name()='Triggers']/*[local-name()='LogonTrigger']").Count
         $runLevel = $principal.SelectSingleNode("*[local-name()='RunLevel']")
+        $logonUser = $taskXml.SelectSingleNode("*[local-name()='Triggers']/*[local-name()='LogonTrigger']/*[local-name()='UserId']")
         $isOpen = $name -eq 'Roost Open Dashboard'
         if ($user -cne $desktopOwner -or $principal.LogonType -cne 'InteractiveToken' -or
             ($runLevel -and $runLevel.InnerText -cne 'LeastPrivilege') -or $actions.Count -ne 1 -or
             $actions[0].Execute -ine $trayExe -or $task.State -eq 'Disabled' -or
             ($isOpen -and ($actions[0].Arguments -cne '--open' -or $triggerCount -ne 0)) -or
-            (-not $isOpen -and ($actions[0].Arguments -or $triggerCount -ne 1 -or $logonTriggerCount -ne 1))) {
+            (-not $isOpen -and ($actions[0].Arguments -or $triggerCount -ne 1 -or $logonTriggerCount -ne 1 -or -not $logonUser))) {
             throw 'The installed tray tasks do not target the selected interactive account and executable.'
+        }
+        if (-not $isOpen) {
+            $triggerUser = $logonUser.InnerText
+            if ($triggerUser -notlike 'S-1-*') {
+                $triggerUser = [Security.Principal.NTAccount]::new($triggerUser).Translate([Security.Principal.SecurityIdentifier]).Value
+            }
+            if ($triggerUser -cne $desktopOwner) { throw 'The tray logon trigger targets the wrong desktop user.' }
         }
     }
 }
@@ -233,17 +263,153 @@ function Invoke-Api([string] $Path, [int] $Status, [hashtable] $Body, [hashtable
     }
     return $response
 }
-function Assert-OwnerSession($Credentials) {
+function New-OwnerSession($Credentials) {
     $signIn = Invoke-Api '/api/v1/auth/sign-in' 200 $Credentials
     $token = @($signIn.Headers['X-Roost-Session'])
     if ($token.Count -ne 1 -or -not $token[0] -or $signIn.Headers.ContainsKey('Set-Cookie')) {
         throw 'Local sign-in did not return a memory-only bearer session.'
     }
-    $session = (Invoke-Api '/api/v1/auth/session' 200 $null @{ Authorization = 'Bearer ' + $token[0] }).Content | ConvertFrom-Json
+    return [string]$token[0]
+}
+function Assert-OwnerSession($Credentials, [string] $Token) {
+    if (-not $Token) { $Token = New-OwnerSession $Credentials }
+    $session = (Invoke-Api '/api/v1/auth/session' 200 $null @{ Authorization = 'Bearer ' + $Token }).Content | ConvertFrom-Json
     if ($session.username -cne $Credentials.username -or $session.role -cne 'owner') {
         throw 'The authenticated session did not identify the expected owner.'
     }
     return $session.id
+}
+
+function Assert-Release([string] $ExpectedVersion) {
+    $health = (Invoke-Api '/healthz' 200).Content | ConvertFrom-Json
+    $page = (Invoke-Api '/' 200).Content
+    if ($health.status -cne 'ok' -or -not $page.Contains('<meta name="roost-version" content="' + $ExpectedVersion + '">')) {
+        throw "The SCM-hosted backend is not serving v$ExpectedVersion."
+    }
+}
+
+function Assert-FixtureDevice([string] $Token) {
+    $content = (Invoke-Api '/api/v1/devices' 200 $null @{ Authorization = 'Bearer ' + $Token }).Content
+    $devices = ConvertFrom-Json -InputObject $content -NoEnumerate
+    if ($devices -isnot [array] -or @($devices | Where-Object {
+        $_.id -ceq 'upgrade-fixture' -and $_.name -ceq 'Update fixture' -and
+        $_.provider -ceq 'mysa' -and $_.kind -ceq 'thermostat' -and $_.simulated -eq $true
+    }).Count -ne 1) {
+        throw 'The fixture device was not retained.'
+    }
+}
+
+function New-RollbackFixture {
+    # Build a disposable, deliberately failing Setup from the same launcher.
+    # The production package never contains this fixture or a failure switch.
+    $fixture = Join-Path $Work 'rollback-payload'
+    Copy-Item -LiteralPath $extract -Destination $fixture -Recurse
+    @'
+import { DatabaseSync } from 'node:sqlite';
+import { statSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+const dbPath = join(process.argv[2], 'roost.sqlite');
+const db = new DatabaseSync(dbPath);
+// Commit the schema change to the main file before switching to WAL, so
+// deleting the sidecars alone cannot undo the candidate's changes.
+try { db.exec('CREATE TABLE roost_rollback_probe (value INTEGER)'); } finally { db.close(); }
+const interrupted = new DatabaseSync(dbPath);
+if (!interrupted.prepare("SELECT 1 FROM sqlite_schema WHERE name='roost_rollback_probe'").get() ||
+    interrupted.prepare('PRAGMA journal_mode=WAL').get().journal_mode !== 'wal') {
+  throw new Error('Rollback fixture did not commit schema and enable WAL');
+}
+interrupted.exec('PRAGMA wal_autocheckpoint=0');
+const deleted = interrupted.prepare('DELETE FROM records WHERE kind=? AND id=?').run('device', 'upgrade-fixture');
+if (deleted.changes !== 1 || statSync(dbPath + '-wal').size <= 32 || statSync(dbPath + '-shm').size === 0) {
+  throw new Error('Rollback fixture did not commit a device deletion to WAL');
+}
+writeFileSync(join(process.argv[2], '.rollback-probe-proof'), 'schema committed; device deletion in WAL; WAL and SHM present', { flag: 'wx' });
+// Exit without closing SQLite, which would checkpoint and remove the sidecars.
+process.exit(23);
+'@ | Set-Content -LiteralPath (Join-Path $fixture 'backend/service.mjs') -Encoding utf8
+    $zip = Join-Path $Work 'rollback.zip'
+    [IO.Compression.ZipFile]::CreateFromDirectory($fixture, $zip)
+    $exe = Join-Path $Work 'Rollback-Fixture.exe'
+    $out = [IO.File]::Open($exe, 'CreateNew', 'Write', 'None')
+    try {
+        foreach ($part in (Join-Path $Work 'setuphost.exe'), $zip) {
+            $inputFile = [IO.File]::OpenRead($part)
+            try { $inputFile.CopyTo($out) } finally { $inputFile.Dispose() }
+        }
+        $footer = [IO.BinaryWriter]::new($out, [Text.Encoding]::ASCII, $true)
+        try { $footer.Write([uint64](Get-Item -LiteralPath $zip).Length); $footer.Write([Text.Encoding]::ASCII.GetBytes('ROOSTSERVICEZIP1')) }
+        finally { $footer.Dispose() }
+    } finally { $out.Dispose() }
+    return $exe
+}
+
+function Assert-RollbackDatabase {
+    foreach ($suffix in '-journal', '-wal', '-shm') {
+        if (Test-Path -LiteralPath ($database + $suffix)) { throw 'Failed update left a SQLite sidecar in the data directory.' }
+    }
+    $probeDb = @'
+import { DatabaseSync } from 'node:sqlite';
+const db = new DatabaseSync(process.argv[1], { readOnly: true });
+try {
+  if (db.prepare("SELECT 1 FROM sqlite_schema WHERE name='roost_rollback_probe'").get()) {
+    throw new Error('Failed update left its committed schema change in the household database');
+  }
+  if (db.prepare('PRAGMA journal_mode').get().journal_mode !== 'delete' ||
+      db.prepare('PRAGMA quick_check').get().quick_check !== 'ok') {
+    throw new Error('Failed update did not restore a clean rollback-journal database');
+  }
+} finally { db.close(); }
+'@
+    & $Node --input-type=module -e $probeDb $database
+    if ($LASTEXITCODE -ne 0) { throw 'Failed update did not restore the SQLite backup.' }
+}
+
+function Assert-Uninstalled($Previous) {
+    if ((Test-Path -LiteralPath $servicePath) -or (Get-Service -Name Roost -ErrorAction SilentlyContinue) -or
+        (Test-Path -LiteralPath $program) -or (Test-Path -LiteralPath $installedAppsPath)) {
+        throw 'Uninstall retained the service, program files, or Installed Apps registration.'
+    }
+    if (@(Get-ScheduledTask -TaskPath '\' | Where-Object TaskName -In $taskNames).Count) { throw 'Uninstall retained the tray tasks.' }
+    Assert-ListenerGone $Previous
+    if ((Get-FileHash -LiteralPath $settings -Algorithm SHA256).Hash -cne $settingsHash) { throw 'Uninstall changed the retained settings.' }
+}
+
+function Invoke-Upgrade($From, $Previous) {
+    $priorToken = New-OwnerSession $credentials
+    if ((Assert-OwnerSession $credentials $priorToken) -ne $ownerId) { throw 'Historical Setup changed the owner.' }
+    # Keep an SCM handle open across Setup. DeleteService followed by recreation
+    # cannot pass while this handle is open (the service stays marked for deletion).
+    $controller = [System.ServiceProcess.ServiceController]::new('Roost')
+    try {
+        $handle = $controller.ServiceHandle
+        try {
+            if ($handle.IsInvalid) { throw 'Could not pin the pre-upgrade SCM service.' }
+            Invoke-Installer "upgrade-from-$($From.Version)" @('--desktop-owner-current-user')
+        } finally { $handle.Dispose() }
+    } finally { $controller.Dispose() }
+    $running = Assert-RunningService
+    if ($running.HostId -eq $Previous.HostId -or $running.WorkerId -eq $Previous.WorkerId -or
+        (Get-Process -Id $Previous.HostId -ErrorAction SilentlyContinue) -or
+        (Get-Process -Id $Previous.WorkerId -ErrorAction SilentlyContinue)) {
+        throw 'The candidate did not replace the historical host and worker cleanly.'
+    }
+    Assert-Release $Version
+    Assert-TrayTasks
+    foreach ($file in @('RoostService.exe', 'RoostTray.exe', 'service-install.ps1', 'runtime/node.exe', 'backend/service.mjs', 'backend/web/accounts.js', 'backend/web/accounts.html')) {
+        if ((Get-FileHash -LiteralPath (Join-Path $program $file) -Algorithm SHA256).Hash -cne
+            (Get-FileHash -LiteralPath (Join-Path $extract $file) -Algorithm SHA256).Hash) { throw "Installed file differs from tested ZIP: $file" }
+    }
+    $setupStatus = (Invoke-Api '/api/v1/auth/setup' 200).Content | ConvertFrom-Json
+    if ($setupStatus.needs_setup -ne $false -or (Test-Path -LiteralPath $pending) -or (Test-Path -LiteralPath $desktopGrant) -or
+        (Assert-OwnerSession $credentials $priorToken) -ne $ownerId -or (Assert-OwnerSession $credentials) -ne $ownerId -or
+        (Invoke-DesktopHandoff) -cne ($baseUrl + '/') -or
+        (Get-FileHash -LiteralPath $settings -Algorithm SHA256).Hash -cne $settingsHash) {
+        throw 'Upgrade did not preserve the original settings, owner, live session or desktop handoff.'
+    }
+    [void](Get-InstalledAppsLauncher $SetupHash)
+    Assert-FixtureDevice $priorToken
+    Record "Upgrade v$($From.Version) -> v$Version preserved the SCM registration, loopback port, tray binding, settings, device, owner and existing session. Candidate binaries and active uninstaller verified."
+    return $running
 }
 
 # Let Winsock choose an unoccupied non-default port. Release it just before install;
@@ -255,28 +421,22 @@ $socket.Stop()
 $baseUrl = "http://127.0.0.1:$port"
 $credentials = @{ username = 'service-smoke-owner'; password = [Guid]::NewGuid().ToString('N') }
 $sid = [Security.Principal.NTAccount]::new('NT SERVICE', 'Roost')
-$attempted = $false
-$removed = $false
+$candidateMayBeActive = $false
 try {
     Record "Candidate Setup EXE SHA-256: $SetupHash"
     Record "Verified canonical embedded service ZIP SHA-256: $ArchiveHash"
-    $attempted = $true
-    Invoke-Installer 'install' @('--desktop-owner-current-user', '--port', [string]$port)
+    $oldest = $history[0]
+    Invoke-Installer "install-$($oldest.Version)" @('--desktop-owner-current-user', '--port', [string]$port) $oldest.File $oldest.SHA256
     $sid = $sid.Translate([Security.Principal.SecurityIdentifier]).Value
     $first = Assert-RunningService
     Assert-TrayTasks
-    foreach ($file in @('RoostService.exe', 'RoostTray.exe', 'service-install.ps1', 'runtime/node.exe', 'backend/service.mjs', 'backend/web/accounts.js', 'backend/web/accounts.html')) {
-        if ((Get-FileHash -LiteralPath (Join-Path $program $file) -Algorithm SHA256).Hash -cne
-            (Get-FileHash -LiteralPath (Join-Path $extract $file) -Algorithm SHA256).Hash) { throw "Installed file differs from tested ZIP: $file" }
-    }
-    Record 'Installed and running: automatic SCM startup, service identity, packaged binaries, IPv4 loopback and limited tray tasks verified.'
+    Assert-Release $oldest.Version
+    if (Test-Path -LiteralPath $installedAppsPath) { throw 'The v0.1.36 fixture should predate Installed Apps registration.' }
+    Record 'Known historical service, automatic SCM startup, virtual account, IPv4 loopback and limited tray tasks verified.'
 
-    $health = (Invoke-Api '/healthz' 200).Content | ConvertFrom-Json
-    $page = (Invoke-Api '/' 200).Content
     $status = (Invoke-Api '/api/v1/auth/setup' 200).Content | ConvertFrom-Json
-    if ($health.status -cne 'ok' -or -not $page.Contains('<meta name="roost-version" content="' + $Version + '">') -or
-        $status.needs_setup -ne $true -or $status.setup_code_required -ne $true -or @($status.PSObject.Properties).Count -ne 2) {
-        throw 'The installed backend did not serve the expected release and protected setup status.'
+    if ($status.needs_setup -ne $true -or $status.setup_code_required -ne $true -or @($status.PSObject.Properties).Count -ne 2) {
+        throw 'The installed backend did not serve the expected protected setup status.'
     }
     [void](Invoke-Api '/healthz' 403 $null @{ Host = 'not-roost.invalid'; 'X-Forwarded-Host' = "127.0.0.1:$port" })
     [void](Invoke-Api '/healthz' 403 $null @{ Origin = 'https://not-roost.invalid' })
@@ -332,15 +492,38 @@ await createOwnerInBrowser(f.browser, f.profile, f.origin, f.grant, f.credential
     $dbLink = Get-Item -LiteralPath $database
     if (($dbLink.Attributes -band [IO.FileAttributes]::ReparsePoint)) { throw 'Unexpected database reparse point.' }
     $settingsHash = (Get-FileHash -LiteralPath $settings -Algorithm SHA256).Hash
-    Invoke-InstalledAppsUninstall
-    $removed = $true
-    if ((Test-Path -LiteralPath $servicePath) -or (Get-Service -Name Roost -ErrorAction SilentlyContinue) -or
-        (Test-Path -LiteralPath $program) -or (Test-Path -LiteralPath $installedAppsPath)) {
-        throw 'Uninstall retained the service, program files, or Installed Apps registration.'
+    $priorToken = New-OwnerSession $credentials
+    [void](Invoke-Api '/api/v1/devices' 201 @{ id='upgrade-fixture'; name='Update fixture'; provider='mysa'; kind='thermostat' } @{ Authorization = 'Bearer ' + $priorToken })
+    Assert-FixtureDevice $priorToken
+    $fault = New-RollbackFixture
+    $faultHash = (Get-FileHash -LiteralPath $fault).Hash
+    Invoke-Installer 'startup-rollback' @('--desktop-owner-current-user') $fault $faultHash 'the previous version is running and household data was retained'
+    $proof = Join-Path $data '.rollback-probe-proof'
+    if (-not [IO.File]::Exists($proof) -or
+        [IO.File]::ReadAllText($proof) -cne 'schema committed; device deletion in WAL; WAL and SHM present') {
+        throw 'The faulty candidate did not commit both mutations and leave SQLite sidecars before rollback.'
     }
-    if (@(Get-ScheduledTask -TaskPath '\' | Where-Object TaskName -In $taskNames).Count) { throw 'Uninstall retained the tray tasks.' }
-    Assert-ListenerGone $second
-    if ((Get-FileHash -LiteralPath $settings -Algorithm SHA256).Hash -cne $settingsHash) { throw 'Uninstall changed the retained settings.' }
+    [IO.File]::Delete($proof)
+    Assert-RollbackDatabase
+    $second = Assert-RunningService
+    Assert-Release $oldest.Version
+    Assert-TrayTasks
+    Assert-FixtureDevice $priorToken
+    if ((Assert-OwnerSession $credentials $priorToken) -ne $ownerId -or
+        (Get-FileHash -LiteralPath $settings -Algorithm SHA256).Hash -cne $settingsHash -or
+        (Test-Path -LiteralPath ($program + '.update'))) {
+        throw 'Failed update did not restore the original service and owner state.'
+    }
+    # The compatible Installed Apps launcher is published before the swap
+    # and deliberately retained even when the older program is restored.
+    $rollbackLauncher = Get-InstalledAppsLauncher $faultHash
+    Record 'Failed candidate committed a schema change and a device deletion, then exited with WAL and SHM present. Rollback restored a clean database, the original device, owner and session.'
+    $candidateMayBeActive = $true
+    $upgraded = Invoke-Upgrade $oldest $second
+    Assert-UninstallCacheRetired $rollbackLauncher
+    Invoke-InstalledAppsUninstall
+    Assert-Uninstalled $upgraded
+    $candidateMayBeActive = $false
     $dbCheck = @'
 import { DatabaseSync } from 'node:sqlite';
 const db = new DatabaseSync(process.argv[1], { readOnly: true });
@@ -352,25 +535,43 @@ try {
     & $Node --input-type=module -e $dbCheck $database $ownerId
     if ($LASTEXITCODE -ne 0) { throw 'Uninstall did not retain a readable, intact database with the original owner.' }
     Record 'The Installed Apps command removed the service, tray tasks, program files and entry without the downloaded Setup EXE.'
-    $removed = $false
-    Invoke-Installer 'reinstall' @('--desktop-owner-current-user')
+
+    # SCM, code, tasks, listener and uninstaller are absent. Reuse only the
+    # retained data, so the second historical install cannot be an accidental
+    # downgrade of the first candidate install. Require its exact version.
+    $newest = $history[1]
+    Invoke-Installer "install-$($newest.Version)" @('--desktop-owner-current-user') $newest.File $newest.SHA256
     $reinstalled = Assert-RunningService
-    if ((Assert-OwnerSession $credentials) -ne $ownerId -or (Get-FileHash -LiteralPath $settings -Algorithm SHA256).Hash -cne $settingsHash) {
-        throw 'Reinstall did not reuse the original owner and settings.'
+    Assert-Release $newest.Version
+    Assert-TrayTasks
+    $historicalCache = Get-InstalledAppsLauncher $newest.SHA256
+    if ((Get-FileHash -LiteralPath $settings -Algorithm SHA256).Hash -cne $settingsHash -or
+        (Invoke-DesktopHandoff) -cne ($baseUrl + '/')) {
+        throw 'The second historical Setup did not reuse the original owner binding and settings.'
     }
-    $fallbackEntry = Get-ItemPropertyValue -LiteralPath $installedAppsPath -Name UninstallString
-    $fallbackCache = [regex]::Match($fallbackEntry, '^"([^"]+)" --uninstall$').Groups[1].Value
-    Invoke-Installer 'uninstall-fallback' @('--uninstall')
-    Assert-ListenerGone $reinstalled
-    if (-not $fallbackCache -or (Test-Path -LiteralPath $installedAppsPath) -or (Test-Path -LiteralPath $fallbackCache)) {
-        throw 'Setup uninstall left the Installed Apps registration or its unused cache.'
+    # Recreate the first interruption point of the published v0.1.39
+    # registration sequence, retaining its actual protected cached launcher.
+    foreach ($name in 'InstallLocation', 'Publisher', 'NoModify', 'NoRepair', 'DisplayName') {
+        Remove-ItemProperty -LiteralPath $installedAppsPath -Name $name
     }
-    $removed = $true
-    Record 'Reinstall preserved the original owner and settings; the command-line fallback also removed the Installed Apps entry.'
+    $candidateMayBeActive = $true
+    $upgraded = Invoke-Upgrade $newest $reinstalled
+    $fallbackCache = Get-InstalledAppsLauncher $SetupHash
+    if ($historicalCache -ine $fallbackCache) { Assert-UninstallCacheRetired $historicalCache }
+    Invoke-Installer 'candidate-uninstall-fallback' @('--uninstall')
+    Assert-Uninstalled $upgraded
+    Assert-UninstallCacheRetired $fallbackCache
+    $candidateMayBeActive = $false
+    & $Node --input-type=module -e $dbCheck $database $ownerId
+    if ($LASTEXITCODE -ne 0) { throw 'Candidate fallback did not retain a readable, intact database with the original owner.' }
+    Record 'Update repaired the interrupted v0.1.39 Installed Apps entry. The candidate command-line fallback removed the replacement entry and cache; retained data verified.'
 } finally {
-    # Do not attempt cleanup before the actual readbacks, or ever delete the data tree.
-    if ($attempted -and -not $removed) {
-        try { Invoke-Installer 'cleanup' @('--uninstall') }
-        catch { Write-Warning 'Service cleanup did not complete; the disposable hosted runner will be destroyed.' }
+    # Never run a historical fallback over an unknown or newer install. Only
+    # clean up a verified candidate registration; GitHub destroys this VM.
+    if ($candidateMayBeActive -and (Test-Path -LiteralPath $installedAppsPath)) {
+        try {
+            [void](Get-InstalledAppsLauncher $SetupHash)
+            Invoke-Installer 'candidate-cleanup' @('--uninstall')
+        } catch { Write-Warning 'Candidate cleanup was not verified; the disposable hosted runner will be destroyed.' }
     }
 }

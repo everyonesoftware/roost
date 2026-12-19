@@ -90,19 +90,19 @@ test('selected Kasa devices and confirmed power state survive restart',async()=>
  }finally{await server?.close();rmSync(f.dir,{recursive:true,force:true});}
 });
 
-test('enrolled Kasa state follows external changes without issuing a power or refresh request',async()=>{
+test('enrolled Kasa polling pauses during maintenance and follows external changes after release',async()=>{
  const {KasaTcpCapacity}=await import('./kasa.js');
  const f=fixture();let server;
  const plug={key:'poll-fixture',address:'192.168.1.40',name:'Desk lamp',model:'HS103',kind:'switch' as const,on:false};
  const other={...plug,key:'other-fixture',address:'192.168.1.41'};
- let reads=0,offline=false,busy=false;
+ let reads=0,offline=false,busy=false,held=false;
  const kasaAdapter={
   async discover(){return [plug,other];},
   async read(address:string){assert.equal(address,plug.address);reads++;if(busy) throw new KasaTcpCapacity('local TCP pool full');if(offline) throw Error('offline');return {...plug};},
   async power():Promise<never>{assert.fail('Polling must not send a power command');},
  };
  try {
-  server=await startServer({dbPath:f.dbPath,port:0,kasaAdapter});const call=client(server.url);
+  server=await startServer({dbPath:f.dbPath,port:0,kasaAdapter,maintenance:()=>held});const call=client(server.url);
   const owner=(await call(setup,201,'POST',{username:'owner',password})).token;
   const found=(await call('/api/v1/integrations/kasa/discover',200,'POST',{},owner)).data;
   const imported=(await call('/api/v1/integrations/kasa/import',201,'POST',{scan_id:found.scan_id,devices:[{id:found.devices[0].id,room:'Office'}]},owner)).data.devices[0];
@@ -117,6 +117,10 @@ test('enrolled Kasa state follows external changes without issuing a power or re
    assert.fail('Enrolled state did not update within one poll interval');
   };
   plug.on=true;
+  held=true;
+  await new Promise(resolve=>setTimeout(resolve,5250));
+  assert.equal(reads,1,'background polling must not contact enrolled devices during maintenance');
+  held=false;
   const confirmed=await until(row=>row.on===true);
   assert.notEqual(confirmed.last_seen_at,imported.last_seen_at);
   busy=true;
