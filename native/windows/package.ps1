@@ -187,7 +187,10 @@ try {
         Save-RoostHistoricalSetup (Join-Path $work 'historical-setup') $evidence
         $handoffProbe = Join-Path $work 'tray-handoff.test.exe'
         & $env:ROOST_GO -C $PSScriptRoot test -c -o $handoffProbe ./trayapp
-        # A separate process gives the entire disposable native lifecycle a hard time limit.
+        # This matrix runs two historical installs, two upgrades, an injected
+        # rollback, and two uninstalls. Keep the outer deadline separate from
+        # the smoke script's existing per-invocation deadlines.
+        $lifecycleLimitMs = 480000
         $pwsh = [Diagnostics.ProcessStartInfo]::new((Join-Path $PSHOME 'pwsh.exe'))
         $pwsh.UseShellExecute = $false
         [void]$pwsh.Environment.Remove('GH_TOKEN')
@@ -199,11 +202,11 @@ try {
         $clock = [Diagnostics.Stopwatch]::StartNew()
         $smoke = [Diagnostics.Process]::Start($pwsh)
         try {
-            if (-not $smoke.WaitForExit(300000)) { $smoke.Kill($true); throw 'Hosted service lifecycle exceeded five minutes.' }
+            if (-not $smoke.WaitForExit($lifecycleLimitMs)) { $smoke.Kill($true); throw "Hosted service lifecycle exceeded $lifecycleLimitMs ms." }
             if ($smoke.ExitCode -ne 0) { throw "Hosted service lifecycle failed ($($smoke.ExitCode))." }
         } finally {
             $smoke.Dispose()
-            "Hosted lifecycle wall time: $($clock.ElapsedMilliseconds) ms (limit 300000 ms)." |
+            "Hosted lifecycle wall time: $($clock.ElapsedMilliseconds) ms (limit $lifecycleLimitMs ms)." |
                 Add-Content -LiteralPath (Join-Path $evidence 'service-installer-lifecycle.txt') -Encoding utf8
         }
         $lifecycle = 'github-hosted-windows-service-setup-exe-install-use-uninstall'
