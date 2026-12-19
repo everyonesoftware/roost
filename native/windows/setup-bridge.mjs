@@ -9,6 +9,7 @@ function replaceOnce(source, from, to) {
 
 export function nativeAccountScript(source) {
   source = source.replaceAll('\r\n', '\n');
+  source = replaceOnce(source, 'const proxySettingsSupported = true;', 'const proxySettingsSupported = false;');
   source = replaceOnce(source, 'const setupCode = authForm.elements.setup_code;', `let previewSetupGrant = '';
 if (location.hash.startsWith('#roost-setup=')) {
   const grant = /^#roost-setup=([0-9a-f]{64})$/.exec(location.hash)?.[1] || '';
@@ -62,10 +63,6 @@ if (location.hash.startsWith('#roost-setup=')) {
   }
   history.replaceState(null, '', location.pathname + location.search);
 }`);
-  // Keep the document's no-referrer default. The same-origin claim must still
-  // send its local Origin; make that request's policy explicit across browsers.
-  source = replaceOnce(source, '    ...(body && {body: JSON.stringify(body)}),', `    ...(body && {body: JSON.stringify(body)}),
-    ...(path === 'auth/setup' && method === 'POST' && {referrerPolicy: 'same-origin'}),`);
   source = replaceOnce(source, '    const remoteSetup = setup && status.setup_code_required === true;\n', '');
   source = replaceOnce(source, `    el('setup-code').hidden = setupCode.disabled = !remoteSetup;
     setupCode.required = remoteSetup;

@@ -159,7 +159,8 @@ export async function createLocalAuth(db: DatabaseSync, baseURL: string, reads: 
   }
   const persistentCode = !windowsService && remote ? pendingSetupCode(reads) : undefined;
   const setupCode = windowsService ? () => desktopGrantCode(windowsService.grantFile) : remote ? () => persistentCode : undefined;
-  const browserRequest = (req:Request) => remote && req.url.startsWith('https://') && req.headers.get('x-roost-browser') === '1';
+  // The HTTP listener constructs this URL from the current exact Host allowlist.
+  const browserRequest = (req:Request) => req.url.startsWith('https://') && req.headers.get('x-roost-browser') === '1';
   const requireOrigin = (req:Request) => {
     if (req.headers.get('origin') !== new URL(req.url).origin) throw new Problem(403,'Cross-origin requests are not allowed');
   };

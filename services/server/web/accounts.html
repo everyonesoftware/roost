@@ -70,6 +70,24 @@
         </div>
         <p id="member-info" class="settingsbody muted" hidden>Only the owner can add household members.</p>
       </section>
+      <section id="allowed-urls" class="panel narrow" aria-labelledby="allowed-urls-title" hidden>
+        <div class="sidehead"><h2 id="allowed-urls-title">Allowed URLs</h2></div>
+        <div class="settingsbody">
+          <p class="muted">Add the exact URL you open through your private proxy, including its port if it uses a non-default port. This won’t set up a proxy or expose Roost.</p>
+          <p id="url-error" class="error" role="alert"></p>
+          <p id="url-loading" class="muted" role="status" hidden>Loading allowed URLs…</p>
+          <button id="retry-urls" type="button" class="soft" hidden>Retry</button>
+          <fieldset id="url-controls" hidden>
+            <legend class="muted">Server-configured URLs</legend>
+            <ul id="fixed-urls" class="url-list"></ul>
+            <ul id="saved-urls" class="url-list" aria-label="URLs added in Settings" hidden></ul>
+            <form id="url-form" method="post">
+              <label>Private URL<input id="allowed-url" name="url" type="url" required maxlength="512" placeholder="https://roost.example.com:8080" autocomplete="off" spellcheck="false"></label>
+              <button class="primary">Add URL</button>
+            </form>
+          </fieldset>
+        </div>
+      </section>
       <p id="home-status" class="notice" role="status"></p>
       <p id="home-error" class="notice error" role="alert"></p>
     </main>

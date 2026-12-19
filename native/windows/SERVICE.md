@@ -25,7 +25,7 @@ The installer starts the `Roost` service immediately under the dedicated `NT SER
 
 The default local dashboard is `http://127.0.0.1:8080/`. Run setup with `--port 18080`, for example, if port 8080 is occupied.
 
-Program files live under `%ProgramFiles%\Roost Service`. The restricted database and `settings.json` live under `%ProgramData%\Roost Service\data`. To change the port or origins after installation, stop `Roost`, edit `settings.json` in place as an administrator without replacing the file, and restart `Roost`.
+Program files live under `%ProgramFiles%\Roost Service`. The restricted database and `settings.json` live under `%ProgramData%\Roost Service\data`. To change the listener port or fixed `origins` in `settings.json`, stop `Roost`, edit the file in place as an administrator without replacing it, and restart `Roost`.
 
 To update a running Roost Service installation from 0.1.36 or later with the Windows tray configured, run the newer Setup EXE on the service's host and choose **Update Roost**. Do not uninstall first. The service restarts briefly; your owner account, devices, settings, port, and Windows tray account are kept. Setup refuses downgrades and does not change the settings of an existing installation. If Setup says recovery is pending, run the same installer again. Do not run an older installer with `--uninstall` or remove any Roost files while recovery is pending. This is a manual update, not an automatic updater.
 
@@ -33,7 +33,7 @@ To remove the service, choose **Settings → Apps → Installed apps → Roost S
 
 Choose **Add devices → TP-Link Kasa** as the owner. First set up hardware in the Kasa app and keep it on a LAN reachable from the Windows machine. Try **Scan local network**, or **Enter an IP address** for a known private address. Only supported legacy plugs and switches are eligible; do not weaken the device's security or assume a brand or model string alone guarantees compatibility. Once imported, the dashboard shows confirmed readback for power and updates reachability from background polling.
 
-To access Roost from another device, configure your private HTTPS proxy separately to forward to the loopback listener. Add its exact external origin to the `origins` array in `settings.json`, for example `"origins": ["https://roost.example.com:8443"]`. Preserve the original `Host` and `Origin`. A permitted origin is not itself a network listener or authentication. Never expose the service directly or publicly.
+To access Roost from another device, configure your private HTTPS proxy separately to forward to the loopback listener and preserve the original `Host` and `Origin`. On the service host, sign in as the owner and add the exact proxy URL (for example `https://roost.example.com:8443`) under **Settings → Access → Allowed URLs**. It takes effect immediately. Any URLs already in `settings.json` remain fixed and are shown separately. Never expose the service directly or publicly.
 
 ## Moving an existing Docker deployment
 

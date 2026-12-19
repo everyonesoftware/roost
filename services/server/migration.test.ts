@@ -25,6 +25,87 @@ function client(base:string) {
 }
 const setup='/api/v1/auth/setup', signIn='/api/v1/auth/sign-in', signOut='/api/v1/auth/sign-out', accounts='/api/v1/accounts', devices='/api/v1/devices', dashboard='/api/v1/dashboard', scenes='/api/v1/scenes';
 
+test('owner manages proxy URLs without changing the listener or weakening auth',async()=>{
+ const f=fixture(); let server;
+ const settings='/api/v1/settings/allowed-urls';
+ const url='https://roost.example.test:8080', host=new URL(url).host;
+ const credentials={username:'owner',password};
+ const options={dbPath:f.dbPath,port:0};
+ const remote=(path:string, method='GET', headers:Record<string,string>={}, body?:unknown)=>new Promise<{status:number;headers:import('node:http').IncomingHttpHeaders;body:string}>((resolve,reject)=>{
+  const content=body===undefined?undefined:JSON.stringify(body);
+  const req=request({hostname:'127.0.0.1',port:server!.port,path,method,headers:{Host:host,...(content!==undefined?{'Content-Type':'application/json','Content-Length':Buffer.byteLength(content)}:{}),...headers},signal:AbortSignal.timeout(5000)},async res=>{
+   try { const chunks=[]; for await (const chunk of res) chunks.push(chunk); resolve({status:res.statusCode!,headers:res.headers,body:Buffer.concat(chunks).toString()}); }
+   catch (error) { reject(error); }
+  });
+  req.on('error',reject); req.end(content);
+ });
+ try {
+  server=await startServer(options);
+  let local=client(server.url);
+  assert.equal((await remote('/')).status,403);
+  await local(settings,401);
+  await local(settings,401,'POST',{url},undefined,{Origin:server.url});
+  const owner=(await local(setup,201,'POST',credentials)).token!;
+  await local(accounts,201,'POST',{username:'member',password},owner);
+  const member=(await local(signIn,200,'POST',{username:'member',password})).token!;
+  await local(settings,403,'GET',undefined,member);
+  await local(settings,403,'POST',{url},member,{Origin:server.url});
+  await local(settings,403,'POST',{url},owner);
+  await local(settings,403,'POST',{url},owner,{Origin:url});
+  for (const bad of ['https://*.example.test','https://user@example.test','https://example.test/path','https://example.test?query','https://example.test:0',`${url}, https://other.test`]) {
+   await local(settings,422,'POST',{url:bad},owner,{Origin:server.url});
+  }
+  assert.deepEqual((await local(settings,200,'GET',undefined,owner)).data.managed_urls,[]);
+  assert.deepEqual((await local(settings,200,'POST',{url:url+'/'},owner,{Origin:server.url})).data.managed_urls,[url]);
+  await local(settings,409,'POST',{url:url.replace('https:','http:')},owner,{Origin:server.url});
+  assert.equal((await remote('/')).status,200);
+  assert.equal((await remote('/','GET',{Host:'roost.example.test:8081','X-Forwarded-Host':host})).status,403);
+  assert.equal((await remote(devices)).status,401);
+  const browser={Origin:url,'X-Roost-Browser':'1'};
+  const loggedIn=await remote(signIn,'POST',browser,credentials);
+  assert.equal(loggedIn.status,200);
+  const [cookie]=loggedIn.headers['set-cookie'] ?? [];
+  assert.match(cookie ?? '',/^__Host-roost-session=.*; Path=\/; Secure; HttpOnly; SameSite=Strict; Max-Age=604800$/);
+  const cookieHeaders={Cookie:cookie.split(';')[0],'X-Roost-Browser':'1'};
+  const session=await remote('/api/v1/auth/session','GET',cookieHeaders);
+  assert.equal(session.status,200);
+  const bound={...browser,...cookieHeaders,'X-Roost-Session-Context':JSON.parse(session.body).browser_session};
+  assert.equal((await remote(settings,'DELETE',{...browser,...cookieHeaders},{url})).status,401);
+  assert.equal((await remote(settings,'DELETE',bound,{url})).status,409);
+  await server.close(); server=await startServer(options); local=client(server.url);
+  assert.equal((await remote(devices,'GET',cookieHeaders)).status,200);
+  assert.deepEqual((await local(settings,200,'GET',undefined,owner)).data.managed_urls,[url]);
+  await local(settings,200,'DELETE',{url},owner,{Origin:server.url});
+  assert.equal((await remote('/','GET',cookieHeaders)).status,403);
+  await local('/healthz',200);
+  await server.close(); server=await startServer(options);
+  assert.equal((await remote('/')).status,403);
+ } finally {await server?.close();rmSync(f.dir,{recursive:true,force:true});}
+});
+
+test('an owner can remove a saved URL overridden by a fixed URL',async()=>{
+ const f=fixture(); let server;
+ const settings='/api/v1/settings/allowed-urls', url='https://roost.example.test:8080';
+ try {
+  server=await startServer({dbPath:f.dbPath,port:0});
+  let api=client(server.url);
+  const noReuse={Connection:'close'};
+  const token=(await api(setup,201,'POST',{username:'owner',password},undefined,noReuse)).token;
+  await api(settings,200,'POST',{url},token,{...noReuse,Origin:server.url});
+  const local=server.url, port=server.port;
+  await server.close();
+  const fixed=[local,url.replace('https:','http:')];
+  server=await startServer({dbPath:f.dbPath,port,origins:fixed.map(value=>new URL(value))});
+  api=client(server.url);
+  assert.deepEqual((await api(settings,200,'GET',undefined,token,noReuse)).data,{fixed_urls:fixed,managed_urls:[url]});
+  await api(settings,409,'DELETE',{url:fixed[1]},token,{...noReuse,Origin:local});
+  assert.deepEqual((await api(settings,200,'DELETE',{url},token,{...noReuse,Origin:local})).data,{fixed_urls:fixed,managed_urls:[]});
+  await server.close();
+  server=await startServer({dbPath:f.dbPath,port});
+  assert.deepEqual((await client(server.url)(settings,200,'GET',undefined,token,noReuse)).data.managed_urls,[]);
+ } finally {await server?.close();rmSync(f.dir,{recursive:true,force:true});}
+});
+
 test('Kasa discovery rejects a public address and checks the owner before probing',async()=>{
  const f=fixture();let server;
  try {

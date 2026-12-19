@@ -16,9 +16,9 @@ headers:{...(origin&&{Host:new URL(origin).host,Origin:origin}),...(body&&{'Cont
 let text='';r.setEncoding('utf8');for await(const chunk of r)text+=chunk;
 console.log(JSON.stringify({status:r.statusCode,body:route==='/'?text:JSON.parse(text),token:r.headers['x-roost-session']}));});
 req.on('error',()=>process.exitCode=1);req.end(body||undefined);`;
-const request = (route, method = 'GET', body, token = '') => {
+const request = (route, method = 'GET', body, token = '', origin = externalOrigin) => {
   // Send disposable credentials over stdin of the probe, not its command line.
-  const input = JSON.stringify([route, method, body === undefined ? '' : JSON.stringify(body), token, externalOrigin]);
+  const input = JSON.stringify([route, method, body === undefined ? '' : JSON.stringify(body), token, origin]);
   const script = `process.argv.splice(1,0,...JSON.parse(require('node:fs').readFileSync(0,'utf8')));${probe}`;
   return JSON.parse(execFileSync('docker', ['exec', '-i', name, 'node', '-e', script], { input, encoding: 'utf8', stdio: ['pipe', 'pipe', 'pipe'], timeout: 10000 }));
 };
@@ -30,8 +30,8 @@ async function launch() {
   }
   throw new Error(`Image never became ready: ${docker('logs', name)}`);
 }
-function expect(route, status, method, body, token) {
-  const result = request(route, method, body, token);
+function expect(route, status, method, body, token, origin) {
+  const result = request(route, method, body, token, origin);
   assert.equal(result.status, status, `${method ?? 'GET'} ${route}`);
   return result;
 }
@@ -51,6 +51,12 @@ try {
   expect(`${api}/devices`, 401);
   const { token } = expect(`${api}/auth/setup`, 201, 'POST', credentials);
   assert.ok(token);
+  const managedUrl = 'https://roost-managed.example.test:8443';
+  const settings = `${api}/settings/allowed-urls`;
+  expect('/', 403, 'GET', undefined, '', managedUrl);
+  assert.deepEqual(expect(settings, 200, 'POST', { url: managedUrl }, token, 'http://127.0.0.1:8080').body.managed_urls, [managedUrl]);
+  expect('/', 200, 'GET', undefined, '', managedUrl);
+  expect(`${api}/devices`, 401, 'GET', undefined, '', managedUrl);
   const device = { id: 'hall', name: 'Hall', provider: 'mysa', kind: 'thermostat' };
   expect(`${api}/devices`, 201, 'POST', device, token);
   docker('stop', name);
@@ -61,6 +67,8 @@ try {
   assert.deepEqual(expect(`${api}/auth/setup`, 200).body, { needs_setup: false });
   const login = expect(`${api}/auth/sign-in`, 200, 'POST', credentials);
   assert.ok(login.token);
+  assert.deepEqual(expect(settings, 200, 'GET', undefined, login.token).body, {fixed_urls:[externalOrigin], managed_urls:[managedUrl]});
+  expect('/', 200, 'GET', undefined, '', managedUrl);
   assert.equal(expect(`${api}/devices`, 200, 'GET', undefined, login.token).body[0].id, device.id);
   console.log('Container smoke passed: owner setup, anonymous denial, and sign-in through the HTTP backend with an external HTTPS origin.');
 } catch (error) {

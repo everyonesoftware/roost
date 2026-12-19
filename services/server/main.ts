@@ -14,7 +14,7 @@ import { routeHome } from './home.js';
 import { createKasaAdapter, type KasaAdapter } from './kasa.js';
 import { kasaHome } from './kasa-home.js';
 import { listenerPort } from './port.js';
-import { configuredOrigins } from './origins.js';
+import { allowedUrls, allowedUrlsPath, configuredOrigins } from './origins.js';
 import { Problem, json } from './http.js';
 
 const maxBody = 64 * 1024;
@@ -27,13 +27,13 @@ function assets() {
   ]));
 }
 
-async function httpRequest(incoming: IncomingMessage, port: number, allowed: ReadonlyMap<string, URL>) {
+async function httpRequest(incoming: IncomingMessage, port: number, byHost: (host: string) => URL | undefined, localDefault: boolean) {
   const method=incoming.method ?? 'GET';
   const host=incoming.headersDistinct.host?.length===1?incoming.headers.host:undefined;
-  const external=host ? allowed.get(host.toLowerCase()) : undefined;
-  if (incoming.socket.remoteAddress!==loopback || (allowed.size ? !external :
-    host!==`${loopback}:${port}` && host?.toLowerCase()!==`localhost:${port}`)) {
-    throw new Problem(403,allowed.size?'Unexpected Roost host':'Roost is local-only');
+  const external=host ? byHost(host.toLowerCase()) : undefined;
+  const defaultHost=localDefault && (host===`${loopback}:${port}` || host?.toLowerCase()===`localhost:${port}`);
+  if (incoming.socket.remoteAddress!==loopback || (!external && !defaultHost)) {
+    throw new Problem(403,'Unexpected Roost host');
   }
   const origin=external?.origin ?? `http://${host}`;
   const origins=incoming.headersDistinct.origin;
@@ -80,7 +80,8 @@ async function send(out:ServerResponse, method:string|undefined, response:Respon
 }
 
 export async function startServer({dbPath,port,origins=[],kasaAdapter=createKasaAdapter(),windowsServiceOwnerSetup=false,maintenance}: {dbPath:string;port:number;origins?:readonly URL[];kasaAdapter?:KasaAdapter;windowsServiceOwnerSetup?:boolean;maintenance?:()=>boolean}) {
-  const allowed=new Map(origins.map(origin=>[origin.host,origin]));
+  const configured=new Map(origins.map(origin=>[origin.host,origin]));
+  let byHost=(host: string)=>configured.get(host);
   const files=assets();
   const maintenanceActive=()=>{
     try { return maintenance?.() ?? false; }
@@ -107,7 +108,7 @@ export async function startServer({dbPath,port,origins=[],kasaAdapter=createKasa
           throw new Problem(503,'Roost is in maintenance');
         }
         const peer=incoming.socket.remoteAddress ?? '';
-        const req=await httpRequest(incoming,actualPort,allowed);
+        const req=await httpRequest(incoming,actualPort,byHost,!origins.length);
         // A hold could have been placed while the request body was arriving.
         if(requiresGate && maintenanceActive()) throw new Problem(503,'Roost is in maintenance');
         response=handle?await handle(req,peer):json({error:'Roost is starting'},503);
@@ -140,7 +141,7 @@ export async function startServer({dbPath,port,origins=[],kasaAdapter=createKasa
     actualPort=(server.address() as AddressInfo).port;
     const localOrigin=new URL(`http://${loopback}:${actualPort}`);
     const url=origins[0]?.origin ?? `http://${loopback}:${actualPort}`;
-    if (desktopSetup && allowed.get(localOrigin.host)?.origin!==localOrigin.origin) {
+    if (desktopSetup && configured.get(localOrigin.host)?.origin!==localOrigin.origin) {
       throw new Error('Windows service owner setup requires the exact HTTP listener origin');
     }
     db.exec(`PRAGMA busy_timeout=3000; PRAGMA secure_delete=ON; CREATE TABLE IF NOT EXISTS records(kind TEXT NOT NULL,id TEXT NOT NULL,body BLOB NOT NULL,PRIMARY KEY(kind,id)) WITHOUT ROWID;`);
@@ -157,6 +158,8 @@ export async function startServer({dbPath,port,origins=[],kasaAdapter=createKasa
       },
     });
     if (desktopSetup && auth.needsOwnerSetup()) writeFileSync(desktopSetup.pendingFile,'pending\n',{flag:'wx',mode:0o600});
+    const access=allowedUrls(db,origins.length ? origins : [localOrigin,new URL(`http://localhost:${actualPort}`)],!auth.needsOwnerSetup());
+    byHost=access.byHost;
     const localKasa=kasa=kasaHome(db,kasaAdapter,maintenance ? maintenanceActive : undefined);
     handle=async(req,peer)=>{
       const path=new URL(req.url).pathname, read=req.method==='GET'||req.method==='HEAD';
@@ -167,6 +170,10 @@ export async function startServer({dbPath,port,origins=[],kasaAdapter=createKasa
       if(authResponse)return authResponse;
       if(!path.startsWith('/api/v1/'))return json({error:'Not found'},404);
       const session=await auth.session(req);
+      if(path===allowedUrlsPath) {
+        if(session.role!=='owner') throw new Problem(403,'Only the owner can manage allowed URLs');
+        return access.route(req);
+      }
       const kasaResponse=await localKasa.route(req,path,session,()=>auth.session(req));
       if(kasaResponse)return kasaResponse;
       return await routeHome(db,req)??json({error:'Not found'},404);

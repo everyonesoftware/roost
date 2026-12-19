@@ -78,9 +78,16 @@ main { max-width: 1360px; margin: auto; padding: 33px clamp(15px, 4vw, 55px) 48p
 .blank p, .settingsbody p { margin: 6px 0 13px; }
 .settingsbody { padding: 14px 16px; }
 .version-panel { margin-bottom: 13px; }
-.settings-tabs { display: flex; gap: 6px; margin-bottom: 13px; }
+.settings-tabs { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 13px; }
 .narrow { max-width: 820px; }
 .account-list { padding-left: 1.25rem; overflow-wrap: anywhere; }
+#url-controls { border: 0; min-inline-size: 0; margin: 0; padding: 0; }
+#url-controls legend { padding: 0; }
+.url-list { list-style: none; margin: 4px 0 14px; padding: 0; }
+.url-list li { display: flex; gap: 10px; align-items: center; justify-content: space-between; padding: 5px 0; border-bottom: 1px solid var(--border); overflow-wrap: anywhere; }
+.url-list small { flex: none; }
+.url-list span small { display: block; }
+#url-error:empty { display: none; }
 .access-area { max-width: 520px; }
 .access-area .brand { margin: 0 0 24px; }
 form { max-width: 360px; }

@@ -269,11 +269,22 @@ test('service starts the production listener, protects owner setup and preserves
   await assert.rejects(readFile(pendingFile), { code: 'ENOENT' });
   await assert.rejects(readFile(grantFile), { code: 'ENOENT' });
   assert.equal((await first.call(setupPath, claim)).status, 409);
+  const access = '/api/v1/settings/allowed-urls';
+  const managed = 'https://roost-managed.test:8080';
+  const managedHost = new URL(managed).host;
+  assert.equal(await probe(port, { Host: managedHost }), 403);
+  assert.equal((await first.call(access, { url: 'http://roost.test:8443' }, token)).status, 409);
+  const saved = await first.call(access, { url: managed }, token);
+  assert.equal(saved.status, 200);
+  assert.deepEqual(await saved.json(), { fixed_urls: [local, 'https://roost.test:8443'], managed_urls: [managed] });
+  assert.equal(await probe(port, { Host: managedHost }), 200);
+  assert.equal(await probe(port, { Host: managedHost }, '/api/v1/devices'), 401);
   // A deliberately invalid address can't trigger physical network activity. A
   // 422 proves we reached the live Kasa input gate rather than preview's 501.
   assert.equal((await first.call('/api/v1/integrations/kasa/discover', { address: '127.0.0.1' }, token)).status, 422);
   await first.stop();
   const second = await launch(children, dir, port);
+  assert.equal(await probe(port, { Host: managedHost }), 200);
   assert.deepEqual(await (await second.call(setupPath)).json(), { needs_setup: false });
   await assert.rejects(readFile(pendingFile), { code: 'ENOENT' });
   await assert.rejects(readFile(grantFile), { code: 'ENOENT' });

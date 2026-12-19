@@ -1,13 +1,16 @@
 import assert from 'node:assert/strict';
-import { spawn } from 'node:child_process';
+import { execFileSync, spawn } from 'node:child_process';
+import { createHash, X509Certificate } from 'node:crypto';
 import { once } from 'node:events';
 import { existsSync } from 'node:fs';
 import { mkdtemp, readFile, rm } from 'node:fs/promises';
-import { createServer } from 'node:http';
+import { createServer, request } from 'node:http';
+import { createServer as createHttpsServer } from 'node:https';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { test } from 'node:test';
+import { startServer } from '../dist/main.js';
 
 const executable = process.env.ROOST_TEST_BROWSER || [
   'C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe',
@@ -18,6 +21,86 @@ const csp = "default-src 'none'; script-src 'self'; style-src 'self'; connect-sr
 const paths = new Map([['/', 'html'], ['/accounts.css', 'css'], ['/accounts.js', 'js']]);
 const expectedVersion = process.env.ROOST_BUILD_VERSION || 'Development build';
 const device = {id: 'test-plug', provider: 'kasa', name: '<Desk & lamp>', kind: 'plug', model: 'Test model', simulated: false, on: false, last_seen_at: '2026-12-16T16:00:00.000Z'};
+
+test('owner allows and removes a private HTTPS dashboard from Settings', {timeout:30_000}, async () => {
+  const scratch = await mkdtemp(join(tmpdir(), 'roost-urls-ui-'));
+  const password = 'fixture-private-passphrase';
+  let server, proxy;
+  try {
+    const keyFile = join(scratch, 'key.pem'), certFile = join(scratch, 'cert.pem');
+    execFileSync('openssl', ['req','-x509','-newkey','rsa:2048','-nodes','-days','1','-subj','/CN=localhost',
+      '-addext','subjectAltName=DNS:localhost','-keyout',keyFile,'-out',certFile], {stdio:'pipe'});
+    const cert = await readFile(certFile);
+    const pin = createHash('sha256').update(new X509Certificate(cert).publicKey.export({type:'spki',format:'der'})).digest('base64');
+    server = await startServer({dbPath:join(scratch, 'private', 'roost.sqlite'), port:0});
+    proxy = createHttpsServer({key:await readFile(keyFile), cert}, (req, res) => {
+      const upstream = request({host:'127.0.0.1', port:server.port, path:req.url, method:req.method, headers:req.headers}, response => {
+        res.writeHead(response.statusCode, response.headers);
+        response.pipe(res);
+      });
+      upstream.on('error', () => res.writeHead(502).end());
+      req.pipe(upstream);
+    });
+    proxy.listen(0, '127.0.0.1');
+    await once(proxy, 'listening');
+    const url = `https://localhost:${proxy.address().port}`;
+    await withBrowser(join(scratch, 'browser'), async ({send, until, evaluate, waitFor, click, text, key}) => {
+      const go = async url => assert.ifError((await send('Page.navigate', {url})).error);
+      const signIn = async () => {
+        await waitFor('#auth-form');
+        await evaluate(`(() => { const form = document.querySelector('#auth-form'); form.elements.username.value='owner'; form.elements.password.value=${JSON.stringify(password)}; form.requestSubmit(); })()`);
+        await waitFor('#shell');
+      };
+      const settings = async () => { await click('[data-page=settings]'); await click('[data-tab=access]'); };
+      const enter = async value => {
+        await waitFor('#allowed-url');
+        await evaluate(`document.querySelector('#allowed-url').value=${JSON.stringify(value)}; document.querySelector('#allowed-url').focus()`);
+        await key('Enter',13);
+      };
+      await go(url);
+      await text('Unexpected Roost host');
+      await go(server.url);
+      await signIn();
+      await send('Emulation.setDeviceMetricsOverride', {width:320, height:650, deviceScaleFactor:1, mobile:false});
+      await settings();
+      await enter(url+'/dashboard');
+      await text('no path, query, fragment, or credentials');
+      await enter(url+'/');
+      await waitFor('[data-remove-url]');
+      assert.equal(await evaluate('document.activeElement.id'), 'allowed-url');
+      assert.equal(await evaluate('document.documentElement.scrollWidth <= innerWidth'), true);
+      await go(url);
+      await waitFor('#auth-form');
+      await evaluate(`(() => {
+        const fetch = window.fetch;
+        window.fetch = (input, init) => {
+          if (input === '/api/v1/auth/sign-in') window.signInReferrerPolicy = init.referrerPolicy;
+          return fetch(input, init);
+        };
+      })()`);
+      await signIn();
+      assert.equal(await evaluate('window.signInReferrerPolicy'), 'same-origin');
+      await send('Page.reload');
+      await waitFor('#shell');
+      await settings();
+      await text('In use');
+      assert.equal(await evaluate('document.querySelectorAll("[data-remove-url]").length'), 0);
+      await go(server.url);
+      await signIn();
+      await settings();
+      await click('[data-remove-url]');
+      await until('Removed URL disappeared from the saved list', () => evaluate('!document.querySelector("[data-remove-url]")'));
+      await go(url);
+      await text('Unexpected Roost host');
+    }, [`--ignore-certificate-errors-spki-list=${pin}`]);
+  } finally {
+    if (proxy?.listening) { proxy.closeAllConnections(); await new Promise(resolve => proxy.close(resolve)); }
+    await server?.close();
+    await rm(scratch, {recursive:true, force:true, maxRetries:10, retryDelay:100}).catch(error => {
+      if (!['EBUSY','EPERM'].includes(error.code)) throw error;
+    });
+  }
+});
 
 test('owner discovers, reviews and imports a Kasa device, then switches it by keyboard', {timeout:30_000}, async () => {
   assert.ok(executable, 'Set ROOST_TEST_BROWSER to a Chromium executable');
@@ -83,49 +166,10 @@ test('owner discovers, reviews and imports a Kasa device, then switches it by ke
   });
   server.listen(0, '127.0.0.1');
   await once(server, 'listening');
-  const browser = spawn(executable, ['--headless=new', '--disable-gpu', '--disable-background-networking', '--no-first-run', '--no-default-browser-check', '--no-sandbox', '--remote-debugging-port=0', `--user-data-dir=${scratch}`, 'about:blank'], {stdio:'ignore'});
-  let socket;
-  try {
-    const until = async (description, fn) => {
-      for (let i = 0; i < 140; i++) { const value = await fn(); if (value) return value; await sleep(50); }
-      assert.fail(description);
-    };
-    const port = await until('Chromium did not start', async () => (await readFile(join(scratch, 'DevToolsActivePort'), 'utf8').catch(() => '')).split('\n')[0]);
-    const target = await until('Chromium page did not start', async () => {
-      const pages = await (await fetch(`http://127.0.0.1:${port}/json/list`)).json();
-      return pages.find(page => page.type === 'page' && page.url === 'about:blank');
-    });
-    socket = new WebSocket(target.webSocketDebuggerUrl);
-    await once(socket, 'open');
-    let next = 0;
-    const pending = new Map();
-    socket.addEventListener('message', event => {
-      const message = JSON.parse(event.data);
-      pending.get(message.id)?.(message);
-      pending.delete(message.id);
-    });
-    const send = (method, params) => new Promise(resolve => {
-      pending.set(++next, resolve);
-      socket.send(JSON.stringify({id:next, method, params}));
-    });
-    const evaluate = async expression => {
-      const {result, error} = await send('Runtime.evaluate', {expression, returnByValue:true});
-      assert.ok(!error && !result.exceptionDetails, JSON.stringify(error || result.exceptionDetails));
-      return result.result.value;
-    };
-    const visible = selector => `document.querySelector(${JSON.stringify(selector)})?.getClientRects().length`;
-    const waitFor = (selector, message) => until(message || `Expected visible ${selector}`, () => evaluate(visible(selector)));
-    const click = async selector => { await waitFor(selector); await evaluate(`document.querySelector(${JSON.stringify(selector)}).click()`); };
-    const text = phrase => until(`Expected visible text: ${phrase}`, () => evaluate(`document.body.innerText.includes(${JSON.stringify(phrase)})`));
+  await withBrowser(scratch, async ({send, until, evaluate, visible, waitFor, click, text, key}) => {
     const signIn = async (setup = false) => {
       await waitFor('#auth-form');
       await evaluate(`document.querySelector('#auth-form [name=username]').value='test-user'; document.querySelector('#auth-form [name=password]').value='sample-passphrase'; ${setup ? "document.querySelector('#auth-form [name=setup_code]').value='test-code';" : ''} document.querySelector('#auth-form').requestSubmit()`);
-    };
-    const key = async (key, windowsVirtualKeyCode) => {
-      for (const type of ['keyDown', 'keyUp']) {
-        const reply = await send('Input.dispatchKeyEvent', {type, key, code:key, windowsVirtualKeyCode, ...(key === 'Enter' && type === 'keyDown' && {text:'\r'})});
-        assert.ifError(reply.error);
-      }
     };
     await send('Emulation.setDeviceMetricsOverride', {width:1280, height:850, deviceScaleFactor:1, mobile:false});
     await send('Page.navigate', {url:`http://127.0.0.1:${server.address().port}/`});
@@ -212,20 +256,69 @@ test('owner discovers, reviews and imports a Kasa device, then switches it by ke
     await waitFor('[data-power]');
     assert.equal(await evaluate('!!document.querySelector("[data-open]")'), false);
     await click('[data-page=settings]');
+    assert.equal(await evaluate('!!document.querySelector("[data-tab=access]")'), false);
     await click('[data-tab=household]');
     await text('Only the owner can add household members.');
     await text(expectedVersion);
     assert.equal(await evaluate(visible('#member-details summary')), 0);
     assert.equal(await evaluate('localStorage.length + sessionStorage.length'), 0);
-  } finally {
+  }).finally(async () => {
     releaseScan();
     releaseImport();
-    socket?.close();
-    if (browser.exitCode === null && browser.pid) { const exited = once(browser, 'exit'); browser.kill(); await exited; }
     server.closeAllConnections();
     await new Promise(resolve => server.close(resolve));
     await rm(scratch, {recursive:true, force:true, maxRetries:10, retryDelay:100}).catch(error => {
       if (!['EBUSY','EPERM'].includes(error.code)) throw error;
     });
-  }
+  });
 });
+
+async function withBrowser(scratch, run, flags = []) {
+  assert.ok(executable, 'Set ROOST_TEST_BROWSER to a Chromium executable');
+  const browser = spawn(executable, ['--headless=new', '--disable-gpu', '--disable-background-networking', '--no-first-run', '--no-default-browser-check', '--no-sandbox', '--remote-debugging-port=0', `--user-data-dir=${scratch}`, ...flags, 'about:blank'], {stdio:'ignore'});
+  let socket, spawnError;
+  browser.on('error', error => { spawnError = error; });
+  try {
+    const until = async (description, fn) => {
+      for (let i = 0; i < 140; i++) { assert.ifError(spawnError); const value = await fn(); if (value) return value; await sleep(50); }
+      assert.fail(description);
+    };
+    const port = await until('Chromium did not start', async () => (await readFile(join(scratch, 'DevToolsActivePort'), 'utf8').catch(() => '')).split('\n')[0]);
+    const target = await until('Chromium page did not start', async () => {
+      const pages = await (await fetch(`http://127.0.0.1:${port}/json/list`)).json();
+      return pages.find(page => page.type === 'page' && page.url === 'about:blank');
+    });
+    socket = new WebSocket(target.webSocketDebuggerUrl);
+    await once(socket, 'open');
+    let next = 0;
+    const pending = new Map();
+    socket.addEventListener('message', event => {
+      const message = JSON.parse(event.data);
+      pending.get(message.id)?.(message);
+      pending.delete(message.id);
+    });
+    const send = (method, params) => new Promise(resolve => {
+      pending.set(++next, resolve);
+      socket.send(JSON.stringify({id:next, method, params}));
+    });
+    const evaluate = async expression => {
+      const {result, error} = await send('Runtime.evaluate', {expression, returnByValue:true});
+      assert.ok(!error && !result.exceptionDetails, JSON.stringify(error || result.exceptionDetails));
+      return result.result.value;
+    };
+    const visible = selector => `document.querySelector(${JSON.stringify(selector)})?.getClientRects().length`;
+    const waitFor = (selector, message) => until(message || `Expected visible ${selector}`, () => evaluate(visible(selector)));
+    const click = async selector => { await waitFor(selector); await evaluate(`document.querySelector(${JSON.stringify(selector)}).click()`); };
+    const text = phrase => until(`Expected visible text: ${phrase}`, () => evaluate(`document.body.innerText.includes(${JSON.stringify(phrase)})`));
+    const key = async (key, windowsVirtualKeyCode) => {
+      for (const type of ['keyDown', 'keyUp']) {
+        const reply = await send('Input.dispatchKeyEvent', {type, key, code:key, windowsVirtualKeyCode, ...(key === 'Enter' && type === 'keyDown' && {text:'\r'})});
+        assert.ifError(reply.error);
+      }
+    };
+    await run({send, until, evaluate, visible, waitFor, click, text, key});
+  } finally {
+    socket?.close();
+    if (browser.exitCode === null && browser.pid) { const exited = once(browser, 'exit'); browser.kill(); await exited; }
+  }
+}

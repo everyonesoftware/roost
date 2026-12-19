@@ -5,6 +5,10 @@ const buildVersion = document.querySelector('meta[name="roost-version"]')?.conte
 const wizard = el('wizard');
 const authForm = el('auth-form');
 const memberForm = el('member-form');
+const urlForm = el('url-form');
+const urlControls = el('url-controls');
+const urlSettings = 'settings/allowed-urls';
+const proxySettingsSupported = true;
 const setupCode = authForm.elements.setup_code;
 let setup = false;
 let session = '';
@@ -21,6 +25,7 @@ let devices = null;
 let scenes = null;
 let accountListLoaded = false;
 let accountLoading = false;
+let urlsBusy = false;
 let homeLoading = false;
 let mutation = null;
 let flow = null;
@@ -47,6 +52,8 @@ async function api(path, method = 'GET', body, context = profile?.browser_sessio
   const response = await fetch('/api/v1/' + path, {
     method, headers, mode: 'same-origin', credentials: rememberSignIn ? 'same-origin' : 'omit', cache: 'no-store', redirect: 'error',
     ...(body && {body: JSON.stringify(body)}),
+    // Keep the document's no-referrer policy without suppressing Origin on writes.
+    ...(method !== 'GET' && {referrerPolicy: 'same-origin'}),
   });
   if (response.status === 204) return;
   const data = await response.json().catch(() => null);
@@ -79,6 +86,10 @@ async function revokeBrowserSession(context) {
 
 function resetView() {
   memberForm.reset();
+  urlForm.reset(); urlControls.disabled = false;
+  urlsBusy = false;
+  for (const id of ['allowed-urls', 'url-controls', 'retry-urls', 'url-loading']) el(id).hidden = true;
+  for (const id of ['fixed-urls', 'saved-urls', 'url-error']) text(id);
   profile = devices = scenes = mutation = null;
   accountListLoaded = accountLoading = homeLoading = false;
   page = 'home'; tab = 'integrations';
@@ -169,6 +180,69 @@ async function loadAccounts() {
     el('retry-accounts').hidden = false;
   } finally { if (turn === generation) accountLoading = false; }
 }
+
+function urlRow(url, removable, overridden = false) {
+  const row = document.createElement('li');
+  const address = document.createElement('span'); address.textContent = url;
+  row.append(address);
+  if (overridden) {
+    const note = document.createElement('small'); note.textContent = 'Overridden by server configuration';
+    address.append(note);
+  }
+  if (!overridden && url === location.origin) {
+    const current = document.createElement('small'); current.textContent = 'In use';
+    row.append(current);
+  } else if (removable) {
+    const remove = document.createElement('button');
+    remove.type = 'button'; remove.className = 'soft'; remove.textContent = 'Remove';
+    remove.dataset.removeUrl = url;
+    remove.setAttribute('aria-label', `Remove ${url}`);
+    row.append(remove);
+  }
+  return row;
+}
+
+async function changeUrls(method = 'GET', url) {
+  if (!owner() || urlsBusy || el('allowed-urls').hidden) return;
+  const turn = generation;
+  const focused = document.activeElement;
+  const reading = method === 'GET';
+  urlsBusy = urlControls.disabled = true;
+  el('url-loading').hidden = !reading;
+  el('retry-urls').hidden = true;
+  text('url-error');
+  try {
+    const {fixed_urls, managed_urls} = await api(urlSettings, method, reading ? undefined : {url});
+    if (turn !== generation) return;
+    el('fixed-urls').replaceChildren(...fixed_urls.map(url => urlRow(url, false)));
+    const fixedHosts = new Set(fixed_urls.map(url => new URL(url).host));
+    el('saved-urls').replaceChildren(...managed_urls.map(url => urlRow(url, true, fixedHosts.has(new URL(url).host))));
+    el('saved-urls').hidden = !managed_urls.length;
+    urlControls.hidden = false;
+    if (method === 'POST') urlForm.reset();
+  } catch (e) {
+    if (turn !== generation) return;
+    if (e.status === 401) return refresh(true);
+    text('url-error', message(e));
+    el('retry-urls').hidden = !reading;
+  } finally {
+    if (turn === generation) {
+      urlsBusy = urlControls.disabled = false;
+      el('url-loading').hidden = true;
+      if (!reading && !el('allowed-urls').hidden &&
+          (document.activeElement === focused || document.activeElement === document.body)) el('allowed-url').focus();
+    }
+  }
+}
+urlForm.addEventListener('submit', event => {
+  event.preventDefault();
+  changeUrls('POST', urlForm.elements.url.value.trim());
+});
+el('saved-urls').addEventListener('click', event => {
+  const url = event.target.closest('[data-remove-url]')?.dataset.removeUrl;
+  if (url) changeUrls('DELETE', url);
+});
+el('retry-urls').addEventListener('click', () => changeUrls());
 
 async function submit(form, action) {
   const button = form.querySelector('button');
@@ -348,7 +422,10 @@ function render(focus = false) {
     else button.removeAttribute('aria-current');
   }
   const household = page === 'settings' && tab === 'household';
+  const access = page === 'settings' && tab === 'access' && owner() && proxySettingsSupported;
+  const enteringAccess = access && el('allowed-urls').hidden;
   el('household').hidden = !household;
+  el('allowed-urls').hidden = !access;
   el('manage').hidden = !owner();
   el('member-info').hidden = owner();
   let roomContent;
@@ -371,10 +448,11 @@ function render(focus = false) {
   else view.innerHTML = header(owner() ? 'Owner workspace' : 'Household', 'Settings', 'Manage connections and household access.') +
     `<div class="narrow">
       <section class="panel version-panel" aria-labelledby="current-version"><h2 id="current-version">Current version</h2><span class="muted">${escape(buildVersion)}</span></section>
-      <div class="settings-tabs" role="group" aria-label="Settings sections">${['integrations', 'household'].map(name => `<button type="button" class="ghost" data-tab="${name}" aria-pressed="${tab === name}">${name === 'integrations' ? 'Integrations' : 'Household'}</button>`).join('')}</div>${household ? '' : `<section class="panel"><div class="sidehead"><h2>Integrations</h2>${addButton()}</div><div class="settingsbody">${connections()}<p class="muted">Compatible legacy Kasa plugs and switches only.</p></div></section>`}
+      <div class="settings-tabs" role="group" aria-label="Settings sections">${Object.entries({integrations:'Integrations', household:'Household', ...(owner() && proxySettingsSupported && {access:'Access'})}).map(([name, label]) => `<button type="button" class="ghost" data-tab="${name}" aria-pressed="${tab === name}">${label}</button>`).join('')}</div>${tab === 'integrations' ? `<section class="panel"><div class="sidehead"><h2>Integrations</h2>${addButton()}</div><div class="settingsbody">${connections()}<p class="muted">Compatible legacy Kasa plugs and switches only.</p></div></section>` : ''}
     </div>`;
   document.title = `${view.querySelector('h1').textContent} · Roost`;
   if (household) loadAccounts();
+  if (enteringAccess) changeUrls();
   if (focus) {
     view.querySelector('h1').focus();
     window.scrollTo(0, 0);
