@@ -366,7 +366,6 @@ func summarizePowerShellFailure(output []byte) string {
 		{"is not this distribution", "the SCM registration does not belong to this Roost distribution"},
 		{"Refusing unexpected owner or ACL", "the service script refused an unsafe owner or ACL"},
 		{"is marked for deletion but still registered", "Roost is marked for deletion; close Services Manager and retry"},
-		{"Could not finish rolling back Roost registration", "registration rollback did not finish; retry with --uninstall"},
 		{"SCM operation '", "an operation against Windows Service Control Manager failed"},
 	} {
 		if bytes.Contains(output, []byte(known.text)) {
@@ -379,7 +378,11 @@ func summarizePowerShellFailure(output []byte) string {
 		if ok && colon && len(number) > 0 && len(number) <= 4 && strings.IndexFunc(number, func(r rune) bool { return r < '0' || r > '9' }) < 0 {
 			switch kind {
 			case "RuntimeException", "InvalidOperationException", "MethodInvocationException", "CommandNotFoundException", "UnauthorizedAccessException", "IOException", "ParameterBindingException", "ArgumentException", "Win32Exception":
-				return "service-install.ps1 failed: " + kind + " at line " + number
+				message := "service-install.ps1 failed: " + kind + " at line " + number
+				if bytes.Contains(output, []byte("Could not finish rolling back Roost registration")) {
+					message += "; registration rollback did not finish; retry with --uninstall"
+				}
+				return message
 			}
 		}
 	}

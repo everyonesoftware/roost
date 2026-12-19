@@ -82,19 +82,9 @@ function Open-RoostSnapshot([string] $Path) {
 }
 
 function Invoke-RoostSc([string[]] $Arguments) {
-    # These internal arguments are fixed tokens. Wait for sc.exe explicitly:
-    # Windows PowerShell can return early when launched without a console.
-    foreach ($argument in $Arguments) {
-        if ($argument -cnotmatch '\A[a-zA-Z]+=?\z') { throw 'Unexpected SCM argument.' }
-    }
-    $info = [Diagnostics.ProcessStartInfo]::new([IO.Path]::Combine([Environment]::SystemDirectory, 'sc.exe'), ($Arguments -join ' '))
-    $info.UseShellExecute = $false
-    $info.CreateNoWindow = $true
-    $child = [Diagnostics.Process]::Start($info)
-    try {
-        if (-not $child.WaitForExit(15000)) { $child.Kill(); throw "SCM operation '$($Arguments[0])' timed out." }
-        if ($child.ExitCode -ne 0) { throw "SCM operation '$($Arguments[0])' failed ($($child.ExitCode))." }
-    } finally { $child.Dispose() }
+    Initialize-RoostNative
+    try { [RoostInstallerNative]::ChangeService($Arguments[0]) }
+    catch [ComponentModel.Win32Exception] { throw "SCM operation '$($Arguments[0])' failed ($($_.Exception.NativeErrorCode))." }
 }
 
 function Get-RoostServiceSid {
@@ -184,6 +174,19 @@ public static class RoostInstallerNative {
         string account, string password);
     [DllImport("advapi32.dll")]
     private static extern bool CloseServiceHandle(IntPtr handle);
+    [StructLayout(LayoutKind.Sequential)]
+    private struct ServiceStatus { public uint Type, State, Accepted, ExitCode, SpecificCode, Checkpoint, WaitHint; }
+    [DllImport("advapi32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    private static extern IntPtr OpenService(IntPtr manager, string name, uint access);
+    [DllImport("advapi32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    private static extern bool ChangeServiceConfig(IntPtr service, uint type, uint start, uint error,
+        string image, string group, IntPtr tag, string dependencies, string account, string password, string displayName);
+    [DllImport("advapi32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    private static extern bool StartService(IntPtr service, uint count, IntPtr args);
+    [DllImport("advapi32.dll", SetLastError = true)]
+    private static extern bool ControlService(IntPtr service, uint control, out ServiceStatus status);
+    [DllImport("advapi32.dll", SetLastError = true)]
+    private static extern bool DeleteService(IntPtr service);
 
     public static void CreatePrivateDirectory(string path, byte[] descriptor, bool assignVirtualOwner) {
         using (var identity = WindowsIdentity.GetCurrent(TokenAccessLevels.Query | TokenAccessLevels.AdjustPrivileges)) {
@@ -218,6 +221,43 @@ public static class RoostInstallerNative {
                 image, null, IntPtr.Zero, null, @"NT SERVICE\Roost", null);
             if (service == IntPtr.Zero) throw new Win32Exception(Marshal.GetLastWin32Error());
             CloseServiceHandle(service);
+        } finally { CloseServiceHandle(manager); }
+    }
+
+    public static void ChangeService(string operation) {
+        uint access;
+        switch (operation) {
+            case "config": access = 0x0002; break;
+            case "start": access = 0x0010; break;
+            case "stop": access = 0x0020; break;
+            case "delete": access = 0x10000; break;
+            default: throw new ArgumentException("Unexpected SCM operation.");
+        }
+        var manager = OpenSCManager(null, null, 0x0001);
+        if (manager == IntPtr.Zero) throw new Win32Exception(Marshal.GetLastWin32Error());
+        try {
+            var service = OpenService(manager, "Roost", access);
+            if (service == IntPtr.Zero) {
+                int error = Marshal.GetLastWin32Error();
+                if (operation == "delete" && (error == 1060 || error == 1072)) return;
+                throw new Win32Exception(error);
+            }
+            try {
+                bool ok;
+                switch (operation) {
+                    case "config":
+                        ok = ChangeServiceConfig(service, uint.MaxValue, 2, uint.MaxValue, null, null, IntPtr.Zero, null, null, null, null);
+                        break;
+                    case "start": ok = StartService(service, 0, IntPtr.Zero); break;
+                    case "stop": ServiceStatus status; ok = ControlService(service, 1, out status); break;
+                    default: ok = DeleteService(service); break;
+                }
+                if (!ok) {
+                    int error = Marshal.GetLastWin32Error();
+                    if (operation == "stop" && error == 1062 || operation == "delete" && error == 1072) return;
+                    throw new Win32Exception(error);
+                }
+            } finally { CloseServiceHandle(service); }
         } finally { CloseServiceHandle(manager); }
     }
 }
