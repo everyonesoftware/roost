@@ -56,7 +56,7 @@ function payload() {
     ['RoostService.exe', pe()], ['runtime/node.exe', pe()], ['runtime/LICENSE', 'Node license'],
     ['SERVICE.md', '# Roost Windows Service'], ['service-install.ps1', 'param([switch]$Install, [switch]$Uninstall)'],
     ['RoostTray.exe', pe(0x8664, 2)],
-    ...['service.mjs', 'main.js', 'home.js', 'http.js', 'kasa-home.js', 'kasa.js', 'local-auth.js', 'origins.js', 'port.js', 'storage.js', 'web/accounts.js', 'web/accounts.css'].map(name => [`backend/${name}`, 'fixture']),
+    ...['service.mjs', 'main.js', 'home.js', 'http.js', 'kasa-home.js', 'kasa.js', 'local-auth.js', 'origins.js', 'port.js', 'smartthings-home.js', 'smartthings.js', 'storage.js', 'web/accounts.js', 'web/accounts.css'].map(name => [`backend/${name}`, 'fixture']),
     ['backend/package.json', '{"name":"roost","type":"module","dependencies":{"better-auth":"1.0.0"}}'],
     ['backend/package-lock.json', '{}'],
     ['backend/node_modules/better-auth/package.json', '{"name":"better-auth","version":"1.0.0"}'],
