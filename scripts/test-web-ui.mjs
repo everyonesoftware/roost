@@ -102,7 +102,7 @@ test('owner allows and removes a private HTTPS dashboard from Settings', {timeou
   }
 });
 
-test('owner discovers, reviews and imports a Kasa device, then switches it by keyboard', {timeout:30_000}, async () => {
+test('owner discovers Kasa and SmartThings independently and imports reviewed devices', {timeout:40_000}, async () => {
   assert.ok(executable, 'Set ROOST_TEST_BROWSER to a Chromium executable');
   const scratch = await mkdtemp(join(tmpdir(), 'roost-ui-'));
   let added, signedIn = false, role = 'owner', conflict = true, scanCount = 0, claimed = false;
@@ -110,6 +110,11 @@ test('owner discovers, reviews and imports a Kasa device, then switches it by ke
   const scanGate = new Promise(resolve => { releaseScan = resolve; });
   const importGate = new Promise(resolve => { releaseImport = resolve; });
   const writes = [];
+  const token = 'synthetic-roost-pat-not-a-real-token';
+  const rejectedToken = 'synthetic-rejected-pat';
+  const cloudDevice = {...device, id:'cloud-switch', name:'Cloud lights', provider:'smartthings', kind:'switch'};
+  const garden = {...device, id:'garden', name:'Garden lights', kind:'switch'};
+  let cloudConnected = false, cloudScans = 0, cloudAdded, gardenAdded, cloudConflict = true;
   const accounts = [{username:'test-user', role:'owner'}];
   const server = createServer(async (req, res) => {
     const respond = (code, value, headers) => res.writeHead(code, {'Content-Type': 'application/json', ...headers}).end(JSON.stringify(value));
@@ -123,7 +128,8 @@ test('owner discovers, reviews and imports a Kasa device, then switches it by ke
       if (paths.has(req.url)) {
         const ext = paths.get(req.url);
         res.writeHead(200, {'Content-Type': `text/${ext === 'js' ? 'javascript' : ext}`, 'Content-Security-Policy': csp});
-        res.end(await readFile(new URL(`../dist/web/accounts.${ext}`, import.meta.url)));
+        const directory = process.env.ROOST_TEST_WEB_SOURCE ? 'services/server' : 'dist';
+        res.end(await readFile(new URL(`../${directory}/web/accounts.${ext}`, import.meta.url)));
         return;
       }
       const path = req.url.replace('/api/v1/', '');
@@ -137,7 +143,7 @@ test('owner discovers, reviews and imports a Kasa device, then switches it by ke
       if (!signedIn || req.headers.authorization !== 'Bearer test-session' || req.headers.cookie) return respond(401, {error: 'Sign in required'});
       if (path === 'auth/sign-out') { signedIn = false; role = 'member'; return res.writeHead(204).end(); }
       if (path === 'auth/session') return respond(200, {role, username:'test-user'});
-      if (path === 'devices' && req.method === 'GET') return respond(200, added ? [added] : []);
+      if (path === 'devices' && req.method === 'GET') return respond(200, [added, gardenAdded, cloudAdded].filter(Boolean));
       if (path === 'accounts') {
         if (role !== 'owner') return respond(403, {error:'Owner only'});
         if (req.method === 'GET') return respond(200, accounts);
@@ -147,20 +153,43 @@ test('owner discovers, reviews and imports a Kasa device, then switches it by ke
       }
       if (path === 'scenes') return respond(200, []);
       if (path === 'integrations') return respond(200, {mode:'simulation', providers:[{id:'kasa', name:'TP-Link Kasa'}]});
+      if (path === 'integrations/kasa/networks') return respond(200, {networks:[{id:'eth',name:'Ethernet',subnet:'192.168.1.0/24'}, {id:'iot',name:'IoT VLAN',subnet:'192.168.20.0/24'}]});
+      if (path.startsWith('integrations/smartthings/') && role !== 'owner') return respond(403, {error:'Owner only'});
+      if (path === 'integrations/smartthings/connection' && req.method === 'GET') return respond(200, {connected:cloudConnected});
       const body = await requestBody();
       writes.push([req.method, path, body]);
+      if (path === 'integrations/smartthings/connection') {
+        if (req.method === 'POST' && body?.token !== token) return respond(400, {error:`Invalid token: ${body?.token}`});
+        cloudConnected = req.method === 'POST';
+        return respond(200, {connected:cloudConnected});
+      }
+      if (path === 'integrations/smartthings/discover') {
+        if (!cloudConnected) return respond(409, {error:'Connect SmartThings first.'});
+        return respond(200, {scan_id:`cloud-${++cloudScans}`, devices:[{...cloudDevice, added:!!cloudAdded}, {...cloudDevice, id:'cloud-spare', name:'Cloud spare', added:false}]});
+      }
+      if (path === 'integrations/smartthings/import') {
+        if (cloudConflict) { cloudConflict = false; return respond(409, {error:'Discovery expired'}); }
+        cloudAdded = {...cloudDevice, room:body.devices[0].room};
+        return respond(201, {devices:[cloudAdded]});
+      }
       if (path.endsWith('/discover')) {
         if (++scanCount === 1) await scanGate;
-        return respond(200, {scan_id:`fixture-scan-${scanCount}`, devices:[{id:device.id, name:device.name, kind:device.kind, model:'EP40(US)', added:!!added, group_id:'fixture-group',outlet:1},{id:'garden',name:'Garden lights',kind:'switch',model:'EP40(US)',added:false,group_id:'fixture-group',outlet:2}], expires_in_seconds:30});
+        return respond(200, {scan_id:`fixture-scan-${scanCount}`, devices:[{id:device.id, name:device.name, kind:device.kind, model:'EP40(US)', added:!!added, group_id:'fixture-group',outlet:1},{id:garden.id,name:garden.name,kind:garden.kind,model:'EP40(US)',added:!!gardenAdded,group_id:'fixture-group',outlet:2}], expires_in_seconds:30});
       }
       if (path.endsWith('/import')) {
         if (conflict) { conflict = false; return respond(409, {error:'Discovery expired'}); }
         await importGate;
+        if (body.devices[0].id === garden.id) {
+          gardenAdded = {...garden, room:body.devices[0].room};
+          return respond(201, {devices:[gardenAdded]});
+        }
         added = {...device, room:body.devices[0].room};
         return respond(201, {devices:[added]});
       }
       if (path === 'devices/test-plug') { added.on = body.on; return respond(200, added); }
       if (path === 'devices/test-plug/refresh') { added.on = false; return respond(200, added); }
+      if (path === 'devices/cloud-switch') { cloudAdded.on = body.on; return respond(200, cloudAdded); }
+      if (path === 'devices/cloud-switch/refresh') { cloudAdded.on = false; return respond(200, cloudAdded); }
       respond(404, {error:'Unexpected fixture route'});
     } catch (e) { res.destroy(e); }
   });
@@ -189,32 +218,45 @@ test('owner discovers, reviews and imports a Kasa device, then switches it by ke
     await key('Escape', 27);
     assert.equal(await evaluate('document.activeElement.hasAttribute("data-open")'), true);
     await click('[data-open]');
-    await click('[data-kasa]');
+    assert.equal(await evaluate(visible('#local-options')), 0);
+    await click('#integration summary');
+    assert.deepEqual(await evaluate('[...document.querySelectorAll("[data-source]")].map(input => input.dataset.source)'), ['kasa','smartthings']);
+    await evaluate(`document.querySelector('[data-source=kasa]').focus()`);
+    await key(' ', 32);
     await text('legacy Kasa plugs and switches');
+    assert.equal(await evaluate('document.activeElement.dataset.source'), 'kasa');
     assert.equal(await evaluate('!!document.querySelector("#wizard input[type=password]")'), false);
-    await click('[data-scan="normal"]');
     await text('Checking the local network');
-    assert.equal(await evaluate('!!document.querySelector("[data-review]")'), false);
+    await text('Automatic · All eligible networks');
+    assert.equal(await evaluate('!!document.querySelector("#steps, [data-review], [data-room]")'), false);
+    await until('Automatic discovery starts before changing scope', () => scanCount === 1);
+    await click('#network summary');
+    assert.equal(await evaluate('document.querySelector("[data-automatic]").checked'), true);
+    await click('[data-network=eth]');
+    await click('[data-network=iot]');
+    assert.equal(await evaluate('document.querySelector("[data-automatic]").checked'), false);
+    await evaluate(`document.querySelector('[data-network=iot]').focus()`);
+    await key('Escape', 27);
+    assert.equal(await evaluate('document.querySelector("#wizard").open && !document.querySelector("#network").open && document.activeElement === document.querySelector("#network summary")'), true);
     releaseScan();
-    await waitFor('[data-select]');
+    await waitFor('#live-kasa [data-select]');
+    assert.deepEqual(await evaluate('[...document.querySelectorAll("#network-chips .chip")].map(chip => chip.textContent)'), ['Ethernet','IoT VLAN']);
     await text(device.name);
     await text('Kasa Outdoor Plug');
     assert.equal(await evaluate('document.querySelectorAll(".outlet-group [data-select]").length'),2);
-    await click('[data-select]');
-    await click('[data-review]');
-    await evaluate(`document.querySelector('[data-room]').value='Office'; document.querySelector('[data-room]').dispatchEvent(new Event('input', {bubbles:true}))`);
+    await send('Emulation.setDeviceMetricsOverride', {width:320, height:600, deviceScaleFactor:1, mobile:false});
+    assert.equal(await evaluate('document.querySelector("#wizard").scrollWidth <= document.querySelector("#wizard").clientWidth'), true);
+    await click('#live-kasa [data-select]');
+    await text('Add 1 device');
     await click('[data-import]');
     await text('Discovery expired');
-    await click('[data-back]');
-    await click('.options summary');
+    assert.equal(await evaluate('!!document.querySelector("[data-power]")'), false);
+    await click('[data-manual]');
+    await click('[data-scan="manual"]');
+    await text('Enter a valid IPv4 address');
     await evaluate(`document.querySelector('#address').value='192.168.1.24'; document.querySelector('#address').dispatchEvent(new Event('input', {bubbles:true}))`);
     await click('[data-scan="manual"]');
     await click('[data-select]');
-    await click('[data-review]');
-    await evaluate(`document.querySelector('[data-room]').value='界'.repeat(27); document.querySelector('[data-room]').dispatchEvent(new Event('input', {bubbles:true}))`);
-    await click('[data-import]');
-    await text('80 UTF-8 bytes maximum');
-    await evaluate(`document.querySelector('[data-room]').value='Office'; document.querySelector('[data-room]').dispatchEvent(new Event('input', {bubbles:true}))`);
     await click('[data-import]');
     await text('Adding devices…');
     await key('Escape', 27);
@@ -222,7 +264,7 @@ test('owner discovers, reviews and imports a Kasa device, then switches it by ke
     assert.equal(await evaluate('!!document.querySelector("[data-power]")'), false);
     releaseImport();
     await waitFor('[data-power]');
-    await text('Office');
+    await text('Unassigned');
     await text('Last reported');
     await evaluate('document.querySelector("[data-power]").focus()');
     await key('Enter', 13);
@@ -237,14 +279,78 @@ test('owner discovers, reviews and imports a Kasa device, then switches it by ke
     assert.equal(await evaluate('document.documentElement.scrollWidth <= innerWidth'), true);
     assert.deepEqual(writes, [
       ['POST','integrations/kasa/discover',{}],
-      ['POST','integrations/kasa/import',{scan_id:'fixture-scan-1',devices:[{id:device.id,room:'Office'}]}],
+      ['POST','integrations/kasa/discover',{network_ids:['eth','iot']}],
+      ['POST','integrations/kasa/import',{scan_id:'fixture-scan-2',devices:[{id:device.id,room:'Unassigned'}]}],
       ['POST','integrations/kasa/discover',{address:'192.168.1.24'}],
-      ['POST','integrations/kasa/import',{scan_id:'fixture-scan-2',devices:[{id:device.id,room:'Office'}]}],
+      ['POST','integrations/kasa/import',{scan_id:'fixture-scan-3',devices:[{id:device.id,room:'Unassigned'}]}],
       ['PATCH','devices/test-plug',{on:true}],
       ['POST','devices/test-plug/refresh',undefined],
     ]);
+    const smartStart = writes.length;
+    await click('[data-open]');
+    await click('#integration summary');
+    await evaluate('document.querySelector("[data-source=smartthings]").focus()');
+    await key(' ', 32);
+    await waitFor('#smartthings-token');
+    assert.equal(await evaluate('document.activeElement.dataset.source'), 'smartthings');
+    assert.equal(await evaluate(visible('#local-options')), 0);
+    assert.equal(cloudScans, 0);
+    await text('24 hours');
+    await text('restart');
+    assert.deepEqual(await evaluate('((input) => [input.type, input.autocomplete, input.labels.length])(document.querySelector("#smartthings-token"))'), ['password','off',1]);
+    const submitToken = value => evaluate(`document.querySelector('#smartthings-token').value=${JSON.stringify(value)}; document.querySelector('[data-smartthings-form]').requestSubmit()`);
+    await submitToken(rejectedToken);
+    await text('Could not connect to SmartThings');
+    assert.equal(await evaluate(`document.querySelector('#smartthings-token').value === '' && !document.documentElement.outerHTML.includes(${JSON.stringify(rejectedToken)})`), true);
+    await submitToken(token);
+    await waitFor('#live-smartthings [data-select=cloud-switch]');
+    assert.equal(await evaluate(`!document.documentElement.outerHTML.includes(${JSON.stringify(token)}) && localStorage.length + sessionStorage.length === 0`), true);
+    assert.equal(await evaluate('document.querySelector("#wizard").scrollWidth <= document.querySelector("#wizard").clientWidth'), true);
+    await click('#live-smartthings [data-select=cloud-switch]');
+    await click('#integration summary');
+    await click('[data-source=kasa]');
+    await waitFor('#live-kasa [data-select=garden]');
+    await click('#network summary');
+    await click('[data-network=eth]');
+    await waitFor('#live-kasa [data-select=garden]');
+    assert.equal(await evaluate('document.querySelector("[data-select=cloud-switch]").checked'), true);
+    assert.equal(cloudScans, 1);
+    await click('#live-kasa [data-select=garden]');
+    await click('[data-import]');
+    await text('Added 1 device. Samsung SmartThings: Discovery expired');
+    assert.equal(await evaluate('document.querySelector("[data-select=garden]").disabled && !document.querySelector("[data-select=cloud-switch]")'), true);
+    await click('[data-rescan=smartthings]');
+    await click('[data-select=cloud-switch]');
+    await click('[data-import]');
+    await waitFor('[data-power=cloud-switch]');
+    await text('Samsung SmartThings');
+    await click('[data-power=cloud-switch]');
+    await until('SmartThings power is confirmed', () => evaluate('document.querySelector("[data-power=cloud-switch]").getAttribute("aria-pressed") === "true"'));
+    await click('[data-refresh-device=cloud-switch]');
+    await until('SmartThings refresh reports external state', () => evaluate('document.querySelector("[data-power=cloud-switch]").getAttribute("aria-pressed") === "false"'));
+    await click('[data-open]');
+    await click('#integration summary');
+    await click('[data-source=smartthings]');
+    await waitFor('#live-smartthings [data-select=cloud-switch]:disabled');
+    await click('[data-smartthings-disconnect]');
+    await waitFor('#smartthings-token');
+    assert.equal(await evaluate('!!document.querySelector("#live-smartthings [data-select]")'), false);
+    assert.equal(cloudConnected, false);
+    await key('Escape', 27);
+    assert.deepEqual(writes.slice(smartStart).filter(([, path]) => path.includes('smartthings') || path.includes('cloud-switch')), [
+      ['POST','integrations/smartthings/connection',{token:rejectedToken}],
+      ['POST','integrations/smartthings/connection',{token}],
+      ['POST','integrations/smartthings/discover',{}],
+      ['POST','integrations/smartthings/import',{scan_id:'cloud-1',devices:[{id:cloudDevice.id,room:'Unassigned'}]}],
+      ['POST','integrations/smartthings/discover',{}],
+      ['POST','integrations/smartthings/import',{scan_id:'cloud-2',devices:[{id:cloudDevice.id,room:'Unassigned'}]}],
+      ['PATCH','devices/cloud-switch',{on:true}],
+      ['POST','devices/cloud-switch/refresh',undefined],
+      ['POST','integrations/smartthings/discover',{}],
+      ['DELETE','integrations/smartthings/connection',undefined],
+    ]);
     await click('[data-page=settings]');
-    await text('1 connected device');
+    await text('2 connected devices');
     await text(expectedVersion);
     assert.equal(await evaluate('document.documentElement.scrollWidth <= innerWidth'), true);
     await click('[data-tab=household]');
@@ -256,13 +362,26 @@ test('owner discovers, reviews and imports a Kasa device, then switches it by ke
     await waitFor('[data-power]');
     assert.equal(await evaluate('!!document.querySelector("[data-open]")'), false);
     await click('[data-page=settings]');
+    assert.equal(await evaluate('!!document.querySelector("[data-smartthings-form], [data-smartthings-disconnect]")'), false);
     assert.equal(await evaluate('!!document.querySelector("[data-tab=access]")'), false);
     await click('[data-tab=household]');
     await text('Only the owner can add household members.');
     await text(expectedVersion);
     assert.equal(await evaluate(visible('#member-details summary')), 0);
     assert.equal(await evaluate('localStorage.length + sessionStorage.length'), 0);
-  }).finally(async () => {
+    role = 'owner';
+    const unsafeOrigin = `http://roost-ui.invalid:${server.address().port}`;
+    const postCount = writes.length;
+    await send('Page.navigate', {url:unsafeOrigin});
+    await signIn();
+    assert.equal(await evaluate('location.origin'), unsafeOrigin);
+    await click('[data-open]');
+    await click('#integration summary');
+    await click('[data-source=smartthings]');
+    await text('Open Roost over HTTPS');
+    assert.equal(await evaluate('!!document.querySelector("#smartthings-token")'), false);
+    assert.equal(writes.length, postCount);
+  }, ['--host-resolver-rules=MAP roost-ui.invalid 127.0.0.1', '--no-proxy-server']).finally(async () => {
     releaseScan();
     releaseImport();
     server.closeAllConnections();
@@ -271,6 +390,103 @@ test('owner discovers, reviews and imports a Kasa device, then switches it by ke
       if (!['EBUSY','EPERM'].includes(error.code)) throw error;
     });
   });
+});
+
+test('compiled Roost lists and enrolls SmartThings over its real listener', {timeout:30_000}, async () => {
+  const scratch = await mkdtemp(join(tmpdir(), 'roost-smartthings-ui-'));
+  const password = 'disposable Browser SmartThings password';
+  const token = 'synthetic-smartthings-browser-token';
+  const ids = ['1b2feeab-1cbd-4b31-a47a-9977dfcbf914', '072ce776-4626-4b99-b8da-a823f94c7e75'];
+  const leaf = (id, label) => ({deviceId:id, label, name:'Fixture', deviceTypeName:'Test plug', components:[{id:'main', capabilities:[{id:'switch', version:1}]}]});
+  const items = [leaf(ids[0], 'Cloud desk lamp'), leaf(ids[1], 'Cloud spare lamp')];
+  const outboundCalls = [];
+  const commandBodies = [];
+  let power = 'off';
+  let releaseConnect, releaseDiscover;
+  const connectGate = new Promise(resolve => { releaseConnect = resolve; });
+  const discoverGate = new Promise(resolve => { releaseDiscover = resolve; });
+  const dbPath = join(scratch, 'private', 'roost.sqlite');
+  const options = {dbPath, port:0, smartThingsFetch:async (url, init) => {
+    assert.equal(new Headers(init.headers).get('authorization'), `Bearer ${token}`);
+    assert.equal(init.redirect, 'error');
+    const target = new URL(url);
+    assert.equal(target.origin, 'https://api.smartthings.com');
+    outboundCalls.push([init.method, target.pathname + target.search]);
+    if (target.pathname === '/v1/devices') {
+      await (outboundCalls.length === 1 ? connectGate : discoverGate);
+      return Response.json({items});
+    }
+    if (target.pathname === `/v1/devices/${ids[0]}`) return Response.json(items[0]);
+    if (target.pathname === `/v1/devices/${ids[0]}/components/main/capabilities/switch/status`) return Response.json({switch:{value:power,timestamp:new Date().toISOString()}});
+    if (target.pathname === `/v1/devices/${ids[0]}/commands` && init.method === 'POST') {
+      const body = JSON.parse(init.body);
+      commandBodies.push(body);
+      power = body.commands[0].command;
+      return Response.json({results:[{id:'synthetic-command', status:'ACCEPTED'}]});
+    }
+    throw new Error('Unexpected synthetic SmartThings request');
+  }};
+  let server;
+  try {
+    server = await startServer(options);
+    await withBrowser(join(scratch, 'browser'), async ({send, until, evaluate, waitFor, click, text}) => {
+      const signIn = async () => {
+        await waitFor('#auth-form');
+        await evaluate(`(() => { const form = document.querySelector('#auth-form'); form.elements.username.value='owner'; form.elements.password.value=${JSON.stringify(password)}; form.requestSubmit(); })()`);
+        await waitFor('[data-open][aria-disabled=false]');
+      };
+      const select = async () => {
+        await click('[data-open]');
+        await click('#integration summary');
+        await click('[data-source=smartthings]');
+      };
+      await send('Page.navigate', {url:server.url});
+      await signIn();
+      await select();
+      await waitFor('#smartthings-token');
+      await evaluate(`document.querySelector('#smartthings-token').value=${JSON.stringify(token)}; document.querySelector('[data-smartthings-form]').requestSubmit()`);
+      await until('Token validation reaches synthetic transport', () => outboundCalls.length === 1);
+      await text('Checking SmartThings connection');
+      assert.equal(await evaluate('!!document.querySelector("#smartthings-token, [data-select]")'), false);
+      releaseConnect();
+      await until('Device list reaches synthetic transport', () => outboundCalls.length === 2);
+      await text('Checking SmartThings…');
+      assert.equal(await evaluate('!!document.querySelector("[data-select]")'), false);
+      releaseDiscover();
+      await text('Cloud spare lamp');
+      await click('#live-smartthings [data-select]');
+      await click('[data-import]');
+      await waitFor('[data-power]');
+      await text('Unassigned');
+      await text('Cloud desk lamp');
+      assert.equal(await evaluate('document.querySelectorAll("[data-power]").length'), 1);
+      await click('[data-power]');
+      await waitFor('[data-power][aria-pressed=true]');
+      assert.deepEqual(commandBodies, [{commands:[{component:'main', capability:'switch', command:'on', arguments:[]}]}]);
+      power = 'off';
+      await click('[data-refresh-device]');
+      await waitFor('[data-power][aria-pressed=false]');
+      assert.equal(commandBodies.length, 1);
+      await server.close();
+      server = undefined;
+      assert.equal((await readFile(dbPath)).includes(token), false);
+      const calls = outboundCalls.length;
+      server = await startServer(options);
+      await send('Page.navigate', {url:server.url});
+      await signIn();
+      await text('Cloud desk lamp');
+      await select();
+      await waitFor('#smartthings-token');
+      assert.equal(outboundCalls.length, calls);
+    });
+  } finally {
+    releaseConnect();
+    releaseDiscover();
+    await server?.close();
+    await rm(scratch, {recursive:true, force:true, maxRetries:10, retryDelay:100}).catch(error => {
+      if (!['EBUSY','EPERM'].includes(error.code)) throw error;
+    });
+  }
 });
 
 async function withBrowser(scratch, run, flags = []) {
@@ -312,7 +528,8 @@ async function withBrowser(scratch, run, flags = []) {
     const text = phrase => until(`Expected visible text: ${phrase}`, () => evaluate(`document.body.innerText.includes(${JSON.stringify(phrase)})`));
     const key = async (key, windowsVirtualKeyCode) => {
       for (const type of ['keyDown', 'keyUp']) {
-        const reply = await send('Input.dispatchKeyEvent', {type, key, code:key, windowsVirtualKeyCode, ...(key === 'Enter' && type === 'keyDown' && {text:'\r'})});
+        const text = key === 'Enter' ? '\r' : key === ' ' ? ' ' : '';
+        const reply = await send('Input.dispatchKeyEvent', {type, key, code:key === ' ' ? 'Space' : key, windowsVirtualKeyCode, ...(text && type === 'keyDown' && {text})});
         assert.ifError(reply.error);
       }
     };

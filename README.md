@@ -22,12 +22,16 @@ curl http://127.0.0.1:8080/healthz
 ## Add TP-Link Kasa devices
 
 1. Set up the device in the Kasa app first. The **Roost server**, not the browser, must be able to reach the device's local network.
-2. Sign in as the Roost owner and choose **Add devices → TP-Link Kasa**. Scan the local network, or enter a known private IPv4 address if broadcast discovery cannot reach the device.
-3. Select the devices or individual outlets to add, assign rooms, and confirm. Roost checks the selected endpoints again before saving. An EP40 appears as one plug in setup, but each added outlet has independent power and refresh controls.
+2. Sign in as the Roost owner, open **Add devices**, and select **TP-Link Kasa** under **Integrations**. Leave **Local networks to scan** on **Automatic**, choose specific server networks, or use **Enter an IP address** if broadcast discovery cannot reach the device.
+3. Select the devices or individual outlets and choose **Add**. Roost verifies the selected endpoints before saving them under **Unassigned**. An EP40 appears as one plug in setup, but each added outlet has independent power and refresh controls.
 
 Roost starts a read-only poll of enrolled Kasa hardware every five seconds, even with no browser open. It reads an EP40 once per cycle for both outlets. Slow rounds do not overlap. Home and Devices automatically reread the server's cached state; the per-device refresh remains available. An unsuccessful read preserves the last confirmed state and timestamp and marks the device unconfirmed. Power controls read back the actual result before reporting success.
 
 This connector supports compatible single-outlet Kasa plugs and switches and the legacy EP40 two-outlet outdoor plug using the older local protocol. It does not use a TP-Link account, support newer authenticated models, or control physical devices through scenes. Model names alone do not guarantee compatibility because revisions can use different protocols. Roost refuses to reconnect between identity verification and a power command, so devices that close the connection after every request are not controllable. Do not weaken device security settings to make a device appear. Discovery uses UDP port 9999 and control uses TCP port 9999 on a trusted local network; the legacy protocol does not authenticate devices. Do not forward these ports publicly. Reserve the imported device's IP address in DHCP; automatic address recovery is not implemented.
+
+## Add Samsung SmartThings switches
+
+In **Add devices → Integrations**, select **Samsung SmartThings**. Connect using a SmartThings personal access token with device read and execute permissions. Enter it only in Roost over private HTTPS or direct loopback HTTP. Roost keeps the token in memory; disconnecting or restarting clears it, and SmartThings tokens expire after 24 hours. Enrolled devices remain saved. This pilot uses Samsung's API over the internet, not LAN discovery, and supports the main on/off switch only. A command is shown as confirmed only after Roost reads back the requested state.
 
 ## Local accounts
 
@@ -92,11 +96,14 @@ Requests with a JSON body use `Content-Type: application/json`. Successful mutat
 | --- | --- | --- |
 | `GET` | `/healthz` | Database readiness |
 | `GET` | `/api/v1/integrations` | Simulation mode and candidate provider IDs |
-| `POST` | `/api/v1/integrations/kasa/discover` | Owner only; send `{}` or `{"address":"192.168.1.40"}`. Returns `{scan_id, devices, expires_in_seconds}`; candidates include an opaque `id` and an `added` flag |
+| `GET` | `/api/v1/integrations/kasa/networks` | Owner only; lists server networks as `{networks:[{id,name,subnet}]}` |
+| `POST` | `/api/v1/integrations/kasa/discover` | Owner only; send `{}` for automatic discovery, `{"network_ids":["<id>"]}` for selected networks, or `{"address":"192.168.1.40"}` for a direct lookup. Returns `{scan_id, devices, expires_in_seconds}`; candidates include an opaque `id` and an `added` flag |
 | `POST` | `/api/v1/integrations/kasa/import` | Owner only; send `{"scan_id":"<reviewed scan>","devices":[{"id":"<candidate id>","room":"Office"}]}` with up to 16 devices from the latest unexpired discovery |
 | `GET`, `POST` | `/api/v1/devices` | List the home's devices or explicitly add a simulated device |
-| `PATCH` | `/api/v1/devices/{id}` | Change simulated settings or set Kasa power with `{"on":true}` / `{"on":false}` |
-| `POST` | `/api/v1/devices/{id}/refresh` | Recheck a physical Kasa device's power state |
+| `GET`, `POST`, `DELETE` | `/api/v1/integrations/smartthings/connection` | Owner only; check connection status, connect with `{"token":"<personal access token>"}`, or disconnect |
+| `POST` | `/api/v1/integrations/smartthings/discover`, `/api/v1/integrations/smartthings/import` | Owner only; same scan and import shapes as Kasa, with `{}` for account discovery |
+| `PATCH` | `/api/v1/devices/{id}` | Change simulated settings or set physical switch power with `{"on":true}` / `{"on":false}` |
+| `POST` | `/api/v1/devices/{id}/refresh` | Recheck a physical switch's power state |
 | `GET`, `PUT` | `/api/v1/dashboard` | Read or replace the ordered dashboard |
 | `GET` | `/api/v1/scenes` | List scenes |
 | `PUT` | `/api/v1/scenes/{id}` | Create or replace a scene |

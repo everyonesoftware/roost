@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { createSocket } from "node:dgram";
 import type { Socket as UdpSocket } from "node:dgram";
 import { createConnection, isIPv4 } from "node:net";
@@ -5,10 +6,14 @@ import type { Socket } from "node:net";
 import { networkInterfaces } from "node:os";
 
 export type KasaCandidate = { key: string; address: string; name: string; model: string; kind: "switch"; on: boolean; outlet?: number; parentKey?: string };
+export type KasaNetwork = { id: string; name: string; subnet: string };
 type Target = KasaCandidate & { childId?: string };
+type InterfaceInventory = ReturnType<typeof networkInterfaces>;
+type NetworkScope = KasaNetwork & { source: string; destination: string; network: number; mask: number };
 
 export interface KasaAdapter {
-  discover(address?: string): Promise<KasaCandidate[]>;
+  discover(address?: string, networkIds?: readonly string[]): Promise<KasaCandidate[]>;
+  listNetworks?(): KasaNetwork[];
   read(address: string, key?: string): Promise<KasaCandidate>;
   readAll?(address: string): Promise<KasaCandidate[]>;
   power(address: string, key: string, on: boolean): Promise<KasaCandidate>;
@@ -18,10 +23,12 @@ const port = 9999;
 const maxPayload = 16 * 1024;
 const tcpDeadlineMs = 1500;
 const udpDeadlineMs = 900;
+export const maxKasaNetworks = 16;
 const maxDiscoveryPackets = 256;
 const maxDiscoveryDevices = 64;
 const maxConcurrentTcp = 32;
 export class KasaTcpCapacity extends Error {}
+export class KasaNetworkSelection extends Error {}
 const sysinfo = { system: { get_sysinfo: {} } };
 const utf8 = new TextDecoder("utf-8", { fatal: true });
 
@@ -31,23 +38,68 @@ function ipv4Number(address: string): number {
   return address.split(".").reduce((value, octet) => (value << 8) | Number(octet), 0);
 }
 
-export function isKasaAddress(value: unknown): value is string {
+function privateIPv4(value: unknown): value is string {
   if (typeof value !== "string" || !isIPv4(value)) return false;
-  const [a, b, , d] = value.split(".").map(Number);
-  if (!(a === 10 || (a === 172 && b >= 16 && b <= 31) || (a === 192 && b === 168))) return false;
+  const [a, b] = value.split(".").map(Number);
+  return a === 10 || (a === 172 && b >= 16 && b <= 31) || (a === 192 && b === 168);
+}
+
+function kasaHost(value: unknown): value is string {
   // Be conservative where the destination subnet mask is not known.
-  if (d === 0 || d === 255) return false;
-  const target = ipv4Number(value);
-  for (const interfaces of Object.values(networkInterfaces())) {
+  return privateIPv4(value) && !value.endsWith(".0") && !value.endsWith(".255");
+}
+
+function interfaceBoundaries(inventory: InterfaceInventory): Set<number> {
+  const boundaries = new Set<number>();
+  for (const interfaces of Object.values(inventory)) {
     for (const iface of interfaces ?? []) {
       if (iface.family !== "IPv4") continue;
       const mask = ipv4Number(iface.netmask);
       if (mask === 0 || mask === -1 || mask === -2) continue; // Ignore /0, /32, and /31.
       const network = ipv4Number(iface.address) & mask;
-      if (target === network || target === (network | ~mask)) return false;
+      boundaries.add(network);
+      boundaries.add(network | ~mask);
     }
   }
-  return true;
+  return boundaries;
+}
+
+export function isKasaAddress(value: unknown): value is string {
+  return kasaHost(value) && !interfaceBoundaries(networkInterfaces()).has(ipv4Number(value));
+}
+
+function ipv4String(value: number): string {
+  return [24, 16, 8, 0].map(shift => (value >>> shift) & 255).join(".");
+}
+
+function networkScopes(inventory: InterfaceInventory): NetworkScope[] {
+  const scopes: NetworkScope[] = [];
+  for (const [name, entries] of Object.entries(inventory)) {
+    for (const iface of entries ?? []) {
+      if (iface.family !== "IPv4" || iface.internal || !privateIPv4(iface.address) || !isIPv4(iface.netmask)) continue;
+      const source = ipv4Number(iface.address);
+      const mask = ipv4Number(iface.netmask);
+      const prefix = Math.clz32(~mask);
+      // Only contiguous /16–/30 masks: bound the scope and require a real broadcast address.
+      if (prefix < 16 || prefix > 30 || mask !== (-1 << (32 - prefix))) continue;
+      const network = source & mask;
+      const broadcast = network | ~mask;
+      if (source === network || source === broadcast) continue;
+      const destination = ipv4String(broadcast);
+      const subnet = `${ipv4String(network)}/${prefix}`;
+      const id = createHash("sha256").update(JSON.stringify([name, iface.address, subnet])).digest("hex").slice(0, 32);
+      scopes.push({ id, name, subnet, source: iface.address, destination, network, mask });
+    }
+  }
+  // One probe per interface/subnet. Select the same source even if the OS changes address order.
+  const unique = new Map<string, NetworkScope>();
+  for (const scope of scopes.sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0) ||
+    (a.network >>> 0) - (b.network >>> 0) || a.mask - b.mask || (ipv4Number(a.source) >>> 0) - (ipv4Number(b.source) >>> 0))) {
+    const key = JSON.stringify([scope.name, scope.subnet]);
+    if (!unique.has(key)) unique.set(key, scope);
+    if (unique.size === maxKasaNetworks) break;
+  }
+  return [...unique.values()];
 }
 
 // Legacy Kasa uses chained XOR with seed 0xAB, not encryption or authentication.
@@ -203,12 +255,10 @@ async function withConnection<T>(connect: ConnectTcp, address: string, operation
   finally { socket.destroy(); }
 }
 
-function broadcast(createUdpSocket: () => UdpSocket): Promise<KasaCandidate[]> {
+function broadcast(createUdpSocket: () => UdpSocket, scope: NetworkScope, boundaries: ReadonlySet<number>): Promise<Map<string, KasaCandidate[]>> {
   return new Promise((resolve, reject) => {
     const socket = createUdpSocket();
     const devices = new Map<string, KasaCandidate[]>();
-    const keys = new Map<string, number>();
-    const addresses = new Map<string, number>();
     let received = 0;
     let done = false;
     let sent = false;
@@ -220,7 +270,7 @@ function broadcast(createUdpSocket: () => UdpSocket): Promise<KasaCandidate[]> {
       clearTimeout(timer);
       try { socket.close(); } catch { /* An unbound or closed socket has no handle to release. */ }
       if (error) reject(error);
-      else resolve([...devices.values()].filter(group => keys.get(group[0].parentKey ?? group[0].key) === 1 && addresses.get(group[0].address) === 1).flat());
+      else resolve(devices);
     }
 
     socket.on("error", () => finish(new Error("Kasa UDP discovery failed")));
@@ -228,24 +278,22 @@ function broadcast(createUdpSocket: () => UdpSocket): Promise<KasaCandidate[]> {
     socket.on("message", (message, peer) => {
       if (done) return;
       if (++received > maxDiscoveryPackets) return finish(new Error("Kasa discovery datagram limit exceeded"));
-      if (peer.family !== "IPv4" || !message.length || message.length > maxPayload || !isKasaAddress(peer.address)) return;
+      if (peer.family !== "IPv4" || !message.length || message.length > maxPayload || !kasaHost(peer.address) || peer.address === scope.source) return;
+      const peerAddress = ipv4Number(peer.address);
+      if ((peerAddress & scope.mask) !== scope.network || boundaries.has(peerAddress)) return;
       let group: KasaCandidate[];
       try { group = candidates(decode(message), peer.address); } catch { return; }
-      const {address, key, parentKey} = group[0];
-      const identity = parentKey ?? key;
-      const pair = JSON.stringify([address, group.map(device => device.key)]);
+      const pair = JSON.stringify([peer.address, group.map(device => device.key)]);
       if (devices.has(pair)) return;
       if (devices.size >= maxDiscoveryDevices) return finish(new Error("Kasa discovery device limit exceeded"));
       devices.set(pair, group);
-      keys.set(identity, (keys.get(identity) ?? 0) + 1);
-      addresses.set(address, (addresses.get(address) ?? 0) + 1);
     });
     socket.once("listening", () => {
       if (done) return;
       try {
         socket.setBroadcast(true);
-        // The only non-unicast destination: one fixed IPv4 local broadcast carrying a read probe.
-        socket.send(encode(sysinfo), port, "255.255.255.255", (error) => {
+        // Exactly one read probe; the destination is derived from the bound interface's mask.
+        socket.send(encode(sysinfo), port, scope.destination, (error) => {
           if (error) finish(new Error("Kasa UDP discovery send failed"));
           else sent = true;
         });
@@ -253,15 +301,40 @@ function broadcast(createUdpSocket: () => UdpSocket): Promise<KasaCandidate[]> {
         finish(new Error("Kasa UDP discovery send failed"));
       }
     });
-    try { socket.bind(0, "0.0.0.0"); } catch { finish(new Error("Kasa UDP discovery bind failed")); }
+    try { socket.bind(0, scope.source); } catch { finish(new Error("Kasa UDP discovery bind failed")); }
   });
 }
 
+async function scanNetworks(openUdp: () => UdpSocket, scopes: NetworkScope[], boundaries: ReadonlySet<number>): Promise<KasaCandidate[]> {
+  if (!scopes.length) return [];
+  const reports = await Promise.allSettled(scopes.map(scope => broadcast(openUdp, scope, boundaries)));
+  const groups = new Map<string, KasaCandidate[]>();
+  let completed = false;
+  for (const report of reports) {
+    if (report.status === "rejected") continue;
+    completed = true;
+    for (const [pair, group] of report.value) if (!groups.has(pair)) groups.set(pair, group);
+  }
+  if (!completed) throw (reports[0] as PromiseRejectedResult).reason;
+  // Resolve conflicts once across all successful interfaces, including ambiguity
+  // already observed inside a single interface. Exact repeated reports count once.
+  const identities = new Map<string, number>();
+  const addresses = new Map<string, number>();
+  for (const [{ key, parentKey, address }] of groups.values()) {
+    const identity = parentKey ?? key;
+    identities.set(identity, (identities.get(identity) ?? 0) + 1);
+    addresses.set(address, (addresses.get(address) ?? 0) + 1);
+  }
+  return [...groups.values()].filter(([{ key, parentKey, address }]) =>
+    identities.get(parentKey ?? key) === 1 && addresses.get(address) === 1).slice(0, maxDiscoveryDevices).flat();
+}
+
 // Socket factories are exercised by disposable fixtures; callers cannot choose a port or a broadcast destination.
-export function createKasaAdapter(io: { connectTcp?: ConnectTcp; createUdpSocket?: () => UdpSocket } = {}): KasaAdapter {
+export function createKasaAdapter(io: { connectTcp?: ConnectTcp; createUdpSocket?: () => UdpSocket; networkInterfaces?: typeof networkInterfaces } = {}): KasaAdapter & { listNetworks(): KasaNetwork[] } {
   const connect = io.connectTcp ?? ((host, port) => createConnection({ host, port, family: 4 }));
   const openUdp = io.createUdpSocket ?? (() => createSocket("udp4"));
-  let scan: Promise<KasaCandidate[]> | undefined;
+  const inventory = io.networkInterfaces ?? networkInterfaces;
+  let scan: { key: string; result: Promise<KasaCandidate[]> } | undefined;
   let tcpInFlight = 0;
 
   async function withTcpSlot<T>(operation: () => Promise<T>): Promise<T> {
@@ -295,10 +368,24 @@ export function createKasaAdapter(io: { connectTcp?: ConnectTcp; createUdpSocket
     }));
   }
 
-  async function discover(address?: string): Promise<KasaCandidate[]> {
-    if (address !== undefined) return readAll(address);
-    scan ??= broadcast(openUdp).finally(() => { scan = undefined; });
-    return (await scan).map((device) => ({ ...device }));
+  function listNetworks(): KasaNetwork[] {
+    return networkScopes(inventory()).map(({ id, name, subnet }) => ({ id, name, subnet }));
   }
-  return { read, readAll, discover, power };
+
+  async function discover(address?: string, networkIds?: readonly string[]): Promise<KasaCandidate[]> {
+    if (address !== undefined && networkIds !== undefined) throw new KasaNetworkSelection("Choose a device address or networks, not both");
+    if (address !== undefined) return readAll(address);
+    const interfaces = inventory();
+    let scopes = networkScopes(interfaces);
+    if (networkIds !== undefined) {
+      const selected = new Set(networkIds);
+      scopes = scopes.filter(({ id }) => selected.has(id));
+      if (!scopes.length || scopes.length !== networkIds.length) throw new KasaNetworkSelection("Select current Kasa networks from this server");
+    }
+    const key = JSON.stringify(scopes.map(({ id }) => id));
+    if (scan && scan.key !== key) throw new Error("A Kasa discovery is already in progress");
+    scan ??= { key, result: scanNetworks(openUdp, scopes, interfaceBoundaries(interfaces)).finally(() => { scan = undefined; }) };
+    return (await scan.result).map((device) => ({ ...device }));
+  }
+  return { read, readAll, discover, power, listNetworks };
 }

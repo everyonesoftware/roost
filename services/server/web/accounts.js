@@ -32,8 +32,6 @@ let flow = null;
 
 const owner = () => profile?.role === 'owner';
 const selectionLimit = 16;
-const roomBytes = 80;
-const encoder = new TextEncoder();
 const roleName = role => role === 'owner' ? 'Owner' : 'Member';
 const text = (id, value = '') => { el(id).textContent = value; };
 const entities = {'&':'&amp;', '<':'&lt;', '>':'&gt;', '"':'&quot;', "'":'&#39;'};
@@ -325,7 +323,7 @@ const retryHome = '<button type="button" class="soft" data-retry-home>Retry</but
 const isReal = device => device.simulated === false;
 const roomFor = device => device.room || 'Unassigned';
 const kind = device => device.kind === 'plug' ? 'Smart plug' : device.kind === 'switch' ? 'On/off device' : device.kind;
-const provider = device => device.provider === 'kasa' ? 'TP-Link Kasa' : device.provider;
+const provider = device => sources.find(source => source.id === device.provider)?.name ?? device.provider;
 const unavailable = '<p class="muted">Could not load devices.</p>';
 
 async function loadHome(focus = false) {
@@ -383,7 +381,7 @@ document.addEventListener('visibilitychange', readStatus);
 function deviceRow(device) {
   const sub = [device.outlet ? `Outlet ${device.outlet}` : kind(device), provider(device), device.model].filter(Boolean).join(' · ');
   const disabled = !!mutation || homeLoading;
-  const refreshButton = device.provider === 'kasa' ? `<button type="button" class="ghost icon" data-refresh-device="${escape(device.id)}" aria-label="Refresh ${escape(device.name)}" title="Refresh device state" aria-disabled="${disabled}">${icon('refresh')}</button>` : '';
+  const refreshButton = sources.some(source => source.id === device.provider) ? `<button type="button" class="ghost icon" data-refresh-device="${escape(device.id)}" aria-label="Refresh ${escape(device.name)}" title="Refresh device state" aria-disabled="${disabled}">${icon('refresh')}</button>` : '';
   const powerButton = typeof device.on === 'boolean' ? `<button type="button" class="power" data-power="${escape(device.id)}" aria-label="Power for ${escape(device.name)} (last reported)" aria-pressed="${device.on}" aria-disabled="${disabled || device.reachable === false}">${icon('power')}${device.on ? 'On' : 'Off'}</button>` : '';
   return `<div class="item"><span class="symbol">${icon(device.outlet || device.kind === 'plug' ? 'plug' : 'switch')}</span><div class="itemtext"><strong>${escape(device.name)}</strong><small>${escape(sub)}</small><small data-reported="${escape(device.id)}">${escape(reportedState(device))}</small></div><div class="device-actions">${refreshButton}${powerButton}</div></div>`;
 }
@@ -408,7 +406,8 @@ function savedScenes() {
 function connections() {
   if (!devices) return homeLoading ? '<p class="muted">Loading connections…</p>' : unavailable + retryHome;
   const connected = devices.filter(device => device.provider === 'kasa').length;
-  return `<p><strong>TP-Link Kasa</strong></p><small>Local network · ${count(connected, 'connected device')}</small>`;
+  const cloud = devices.filter(device => device.provider === 'smartthings').length;
+  return `<p><strong>TP-Link Kasa</strong></p><small>Local network · ${count(connected, 'connected device')}</small>${cloud ? `<p><strong>Samsung SmartThings</strong></p><small>Cloud · ${count(cloud, 'added device')}</small>` : ''}`;
 }
 function render(focus = false) {
   if (!profile) return;
@@ -448,7 +447,7 @@ function render(focus = false) {
   else view.innerHTML = header(owner() ? 'Owner workspace' : 'Household', 'Settings', 'Manage connections and household access.') +
     `<div class="narrow">
       <section class="panel version-panel" aria-labelledby="current-version"><h2 id="current-version">Current version</h2><span class="muted">${escape(buildVersion)}</span></section>
-      <div class="settings-tabs" role="group" aria-label="Settings sections">${Object.entries({integrations:'Integrations', household:'Household', ...(owner() && proxySettingsSupported && {access:'Access'})}).map(([name, label]) => `<button type="button" class="ghost" data-tab="${name}" aria-pressed="${tab === name}">${label}</button>`).join('')}</div>${tab === 'integrations' ? `<section class="panel"><div class="sidehead"><h2>Integrations</h2>${addButton()}</div><div class="settingsbody">${connections()}<p class="muted">Compatible legacy Kasa plugs and switches only.</p></div></section>` : ''}
+      <div class="settings-tabs" role="group" aria-label="Settings sections">${Object.entries({integrations:'Integrations', household:'Household', ...(owner() && proxySettingsSupported && {access:'Access'})}).map(([name, label]) => `<button type="button" class="ghost" data-tab="${name}" aria-pressed="${tab === name}">${label}</button>`).join('')}</div>${tab === 'integrations' ? `<section class="panel"><div class="sidehead"><h2>Integrations</h2>${addButton()}</div><div class="settingsbody">${connections()}${owner() ? '<p class="muted">To connect or disconnect Samsung SmartThings, choose it in Add devices.</p>' : ''}</div></section>` : ''}
     </div>`;
   document.title = `${view.querySelector('h1').textContent} · Roost`;
   if (household) loadAccounts();
@@ -495,13 +494,34 @@ async function control(button, check = false) {
   }
 }
 
+const sources = [
+  {id:'kasa', name:'TP-Link Kasa', note:'Scans the local network', pending:'Checking the local network…'},
+  {id:'smartthings', name:'Samsung SmartThings', note:'Lists devices from your SmartThings account', pending:'Checking SmartThings…'},
+];
+const [kasa, smartthings] = sources;
+const sourceFor = key => key === 'direct' ? kasa : sources.find(source => source.id === key);
+const integrationPath = source => `integrations/${source.id}/`;
+const scanQueues = new Map();
 const back = '<button type="button" class="soft" data-back>Back</button>';
-const scan = '<button type="button" class="primary" data-scan="normal">Scan local network</button>';
-const kasaPath = 'integrations/kasa/';
+const add = '<button type="button" class="primary" data-import disabled>Add devices</button>';
+const kasaInfo = '<p class="info">Roost supports compatible legacy Kasa plugs and switches already set up in the Kasa app. No TP-Link account credentials are needed.</p>';
+const tokenOrigin = location.protocol === 'https:' || (location.protocol === 'http:' && ['localhost', '127.0.0.1'].includes(location.hostname));
+const connectionPath = integrationPath(smartthings) + 'connection';
+const flowLocked = () => flow?.busy || flow?.changingConnection;
+const tokenHelp = '<p id="smartthings-token-help" class="muted">This temporary personal access token expires after 24 hours. Roost holds it only in memory and removes it when the server restarts. Disconnect to remove it sooner.</p>';
+
+function clearSmartThingsToken() {
+  const input = el('smartthings-token');
+  if (input) input.value = '';
+}
+window.addEventListener('pagehide', clearSmartThingsToken);
+
 function closeWizard(restore = true) {
   const launch = flow?.launch;
+  clearSmartThingsToken();
   flow = null;
   if (wizard.open) wizard.close();
+  el('flow').replaceChildren();
   if (restore) {
     if (launch?.isConnected) launch.focus();
     else (view.querySelector('[data-open]') || view.querySelector('h1'))?.focus();
@@ -509,117 +529,282 @@ function closeWizard(restore = true) {
 }
 function openWizard(launch) {
   if (!owner() || wizard.open || mutation || homeLoading) return;
-  flow = {stage:'source', launch, found:[], selected:new Set(), rooms:new Map(), address:'', request:null, message:''};
+  flow = {launch, manual:false, address:'', included:new Set(), checks:new Map(), scope:new Set(), networks:null, busy:false};
   renderWizard();
   wizard.showModal();
   el('wizard-title').focus();
 }
-function renderWizard(focus = false) {
-  const {stage, found, selected, rooms, address, message} = flow;
-  const step = stage === 'source' ? 0 : ['review', 'importing', 'stale'].includes(stage) ? 2 : 1;
-  const titles = ['Add devices', 'Find Kasa devices', 'Review devices'];
-  text('wizard-title', titles[step]);
-  el('steps').innerHTML = ['Source', 'Find &amp; select', 'Review'].map((name, index) => `<li class="step${index < step ? ' done' : ''}"${index === step ? ' aria-current="step"' : ''}>${index + 1}. ${name}</li>`).join('');
-  const body = el('flow');
-  const foot = el('foot');
-  wizard.querySelector('[data-close]').setAttribute('aria-disabled', String(stage === 'importing'));
-  wizard.setAttribute('closedby', stage === 'importing' ? 'none' : 'closerequest');
-  text('wizard-error', message);
-  if (stage === 'source') {
-    body.innerHTML = `<h3>How do you want to add devices?</h3><p class="muted">Choose a connection. You can review devices before adding them.</p><button type="button" class="choice" data-kasa><span class="symbol">${icon('plug')}</span><span><strong>TP-Link Kasa</strong><small>Find devices on your local network</small></span><span class="chev">${icon('arrow')}</span></button>`;
-    foot.innerHTML = '<button type="button" class="soft" data-close>Cancel</button>';
-  } else if (stage === 'prepare') {
-    body.innerHTML = `<h3>Find devices already set up in Kasa</h3><p class="muted">Set up new hardware in the Kasa app first. Keep devices powered on and reachable from the Roost server’s local network.</p><p class="info">This first version supports legacy Kasa plugs and switches only. No TP-Link account credentials are needed.</p><details class="options"${address ? ' open' : ''}><summary>Can’t use discovery? Enter an IP address</summary><div class="entry"><label for="address">Device IP address<input id="address" value="${escape(address)}" inputmode="decimal" autocomplete="off" spellcheck="false" maxlength="15" placeholder="192.168.1.24"></label><button type="button" class="soft" data-scan="manual">Check address</button></div></details>`;
-    foot.innerHTML = back + scan;
-  } else if (stage === 'scanning') {
-    body.innerHTML = '<h3 role="status">Checking the local network…</h3><p class="muted">Nothing will be added until you confirm.</p>';
-    foot.innerHTML = back;
-  } else if (stage === 'empty') {
-    body.innerHTML = '<h3>No compatible devices found</h3><p class="muted">Check that your devices are powered on and reachable from the Roost server. You can also go back and enter a known IP address.</p>';
-    foot.innerHTML = back + scan;
-  } else if (stage === 'results') {
-    const grouped = new Map();
-    for (const device of found) {
-      const key = device.group_id || device.id;
-      if (!grouped.has(key)) grouped.set(key, []);
-      grouped.get(key).push(device);
-    }
-    const row = device => `<div class="result"><label><input type="checkbox" data-select="${escape(device.id)}"${selected.has(device.id) ? ' checked' : ''}${device.added ? ' disabled' : ''}><span><strong>${escape(device.name)}</strong><small>${escape([device.outlet ? `Outlet ${device.outlet}` : kind(device), !device.outlet && device.model, device.outlet && typeof device.on === 'boolean' && (device.on ? 'On' : 'Off'), device.added && 'Already added'].filter(Boolean).join(' · '))}</small></span></label></div>`;
-    const results = [...grouped.values()].map(group => group[0].group_id ? `<section class="outlet-group" aria-label="Kasa Outdoor Plug"><div class="outlet-head"><span class="symbol">${icon('plug')}</span><span><strong>Kasa Outdoor Plug</strong><small>${escape(group[0].model)} · ${count(group.length, 'outlet')}</small></span></div>${group.map(row).join('')}</section>` : group.map(row).join(''));
-    body.innerHTML = found.some(device => device.outlet) ? `<h3>Choose devices and outlets</h3><p class="muted">Choose up to ${selectionLimit}. You can add either outlet or both.</p>${results.join('')}` : `<h3>${count(found.length, 'device')} found</h3><p class="muted">Choose up to ${selectionLimit} devices. Unselected devices stay in Kasa.</p>${results.join('')}`;
-    foot.innerHTML = back + '<button type="button" class="primary" data-review></button>';
-    updateSelection();
-  } else if (stage === 'stale') {
-    body.innerHTML = '<h3>Find devices again</h3><p class="muted">The discovery results expired or a device was already added. Scan again before importing.</p>';
-    foot.innerHTML = back;
-  } else {
-    const picked = found.filter(device => selected.has(device.id));
-    const busy = stage === 'importing';
-    const locations = [...new Set([...(devices ?? []).map(device => device.room).filter(Boolean), 'Living room', 'Hallway', 'Office', 'Kitchen', 'Entry'])];
-    body.innerHTML = `<h3>${count(picked.length, 'device')} selected</h3><p class="muted">Choose where each device should appear in Roost. Leave the room blank for Unassigned.</p>${picked.map(device => `<div class="result"><div><strong>${escape(device.name)}</strong><small>${escape([device.outlet ? `Outlet ${device.outlet}` : kind(device), device.model].filter(Boolean).join(' · '))}</small></div><input data-room="${escape(device.id)}" aria-label="Room for ${escape(device.name)}" list="rooms" placeholder="Unassigned" autocomplete="off" maxlength="${roomBytes}" value="${escape(rooms.get(device.id) || '')}"${busy ? ' disabled' : ''}></div>`).join('')}<datalist id="rooms">${locations.map(room => `<option value="${escape(room)}"></option>`).join('')}</datalist><p class="info">Only the selected devices will appear in Roost. This doesn’t change anything in the Kasa app.</p>`;
-    foot.innerHTML = busy ? '<p role="status">Adding devices…</p>' : back + `<button type="button" class="primary" data-import>Add ${count(picked.length, 'device')}</button>`;
-  }
-  if (focus) el('wizard-title').focus();
+function picker(id, label, options) {
+  return `<details class="picker" id="${id}"><summary aria-labelledby="${id}-label ${id}-chips"><span class="sr-only" id="${id}-label">${label}</span><span class="picker-chips" id="${id}-chips"></span></summary><fieldset class="picker-options" aria-label="${label}">${options}</fieldset></details>`;
 }
-function wizardStage(stage, message = '') {
-  flow.stage = stage;
-  flow.message = message;
-  renderWizard(true);
+function pickerOption(attribute, id, name, note) {
+  return `<label class="picker-option"><input type="checkbox" ${attribute}="${escape(id)}"><span><strong>${escape(name)}</strong><small>${escape(note)}</small></span></label>`;
+}
+function pickerChips(id, names, placeholder) {
+  el(`${id}-chips`).innerHTML = names.length ? names.map(name => `<span class="chip">${escape(name)}</span>`).join('') : `<span class="picker-placeholder">${placeholder}</span>`;
+}
+function resultSection(key) {
+  return `<section class="live-group" id="live-${key}" aria-label="${sourceFor(key).name}" hidden></section>`;
+}
+function activeChecks() {
+  return flow.manual ? ['direct'] : sources.map(({id}) => id).filter(id => flow.included.has(id));
+}
+function renderWizard() {
+  clearSmartThingsToken();
+  text('wizard-title', flow.manual ? 'Enter an IP address' : 'Add devices');
+  text('wizard-error');
+  el('flow').innerHTML = (flow.manual ? `<h3>Check one Kasa device directly</h3><p class="muted">Use a known IP address the Roost server can reach. The local network selection doesn’t apply.</p><div class="entry"><label for="address">Device IP address<input id="address" value="${escape(flow.address)}" inputmode="decimal" autocomplete="off" spellcheck="false" maxlength="15" placeholder="192.168.1.24"></label><button type="button" class="soft" data-scan="manual">Check address</button></div>${kasaInfo}${resultSection('direct')}` :
+    `<div class="filterbar"><div><div class="picker-label" aria-hidden="true">Integrations</div>${picker('integration', 'Integrations', sources.map(({id,name,note}) => pickerOption('data-source', id, name, note)).join(''))}</div>
+    <div id="local-options" hidden><div class="picker-label" aria-hidden="true">Local networks to scan <small>· TP-Link Kasa only</small></div>${picker('network', 'Local networks to scan (TP-Link Kasa only)', pickerOption('data-automatic', '', 'Automatic', 'Scan all eligible networks') + (flow.networks ?? []).map(({id,name,subnet}) => pickerOption('data-network', id, name, subnet)).join('') + '<p id="network-note" class="muted" role="status"></p>')}</div></div>
+    <p id="find-hint" class="muted">Choose an integration to start looking for devices. You can choose more than one.</p>
+    <div aria-label="Discovery results">${sources.map(({id}) => resultSection(id)).join('')}</div>
+    <div id="kasa-info" hidden>${kasaInfo}</div><div class="setup-alternatives"><button type="button" class="link" data-manual>Enter an IP address</button></div>`) + '<p id="live-status" class="sr-only" role="status"></p>';
+  el('foot').innerHTML = (flow.manual ? back : '<button type="button" class="soft" data-close>Cancel</button>') + add;
+  if (!flow.manual) updatePickers();
+  for (const key of activeChecks()) renderCheck(key);
+  updateSelection();
+}
+function updatePickers() {
+  if (flow.manual) return;
+  const kasaIncluded = flow.included.has(kasa.id);
+  el('local-options').hidden = el('kasa-info').hidden = !kasaIncluded;
+  if (!kasaIncluded) el('network').open = false;
+  el('find-hint').hidden = !!flow.included.size;
+  pickerChips('integration', sources.filter(({id}) => flow.included.has(id)).map(({name}) => name), 'Choose integrations…');
+  pickerChips('network', (flow.networks ?? []).filter(({id}) => flow.scope.has(id)).map(({name}) => name), 'Automatic · All eligible networks');
+  for (const input of wizard.querySelectorAll('[data-source]')) input.checked = flow.included.has(input.dataset.source);
+  for (const input of wizard.querySelectorAll('[data-network]')) input.checked = flow.scope.has(input.dataset.network);
+  wizard.querySelector('[data-automatic]').checked = !flow.scope.size;
+  const note = flow.networkError || (flow.networks === null ? 'Reading eligible networks…' : flow.networks.length ? '' : 'No specific networks available.');
+  text('network-note', note);
+  el('network-note').hidden = !note;
+}
+async function readNetworks() {
+  const current = flow;
+  if (current.networkLoading || current.networks !== null) return;
+  current.networkLoading = true;
+  current.networkError = '';
+  updatePickers();
+  try {
+    const {networks} = await api(integrationPath(kasa) + 'networks');
+    if (flow !== current) return;
+    if (!Array.isArray(networks) || networks.some(network => !network || !['id','name','subnet'].every(field => typeof network[field] === 'string'))) throw new Error('Invalid network list');
+    current.networks = networks;
+    if (!flow.manual) el('network-note').insertAdjacentHTML('beforebegin', networks.map(({id,name,subnet}) => pickerOption('data-network', id, name, subnet)).join(''));
+  } catch (e) {
+    if (flow !== current) return;
+    if (e.status === 401) return refresh(true);
+    current.networkError = 'Could not list specific networks. Automatic discovery is still available.';
+  } finally {
+    current.networkLoading = false;
+    if (flow === current) { updatePickers(); updateSelection(); }
+  }
+}
+function candidateRows(key, check) {
+  const row = device => `<div class="result"><label><input type="checkbox" data-check="${key}" data-select="${escape(device.id)}"${check.selected.has(device.id) ? ' checked' : ''}${device.added || flow.busy ? ' disabled' : ''}><span><strong>${escape(device.name)}</strong><small>${escape([device.outlet ? `Outlet ${device.outlet}` : kind(device), !device.outlet && device.model, device.outlet && typeof device.on === 'boolean' && (device.on ? 'On' : 'Off'), device.added && 'Already added'].filter(Boolean).join(' · '))}</small></span></label></div>`;
+  const groups = new Map();
+  for (const device of check.devices) {
+    const group = sourceFor(key) === kasa && device.group_id ? `outlets:${device.group_id}` : `device:${device.id}`;
+    if (!groups.has(group)) groups.set(group, []);
+    groups.get(group).push(device);
+  }
+  return [...groups.entries()].map(([group, items]) => group.startsWith('outlets:') ? `<section class="outlet-group" aria-label="Kasa Outdoor Plug"><div class="outlet-head"><span class="symbol">${icon('plug')}</span><span><strong>Kasa Outdoor Plug</strong><small>${escape(items[0].model)} · ${count(items.length, 'outlet')}</small></span></div>${items.map(row).join('')}</section>` : items.map(row).join('')).join('');
+}
+function renderCheck(key, announce = false) {
+  const section = el(`live-${key}`);
+  if (!section) return;
+  const check = flow.checks.get(key);
+  if (key === smartthings.id) clearSmartThingsToken();
+  section.hidden = !check || !activeChecks().includes(key);
+  if (section.hidden) { section.replaceChildren(); return; }
+  const source = sourceFor(key);
+  if (source === smartthings && check.connection !== true) {
+    const status = check.error || (check.connection === false ? 'Not connected' : 'Checking SmartThings connection…');
+    let action = '';
+    if (check.connection === false) {
+      action = tokenHelp + (tokenOrigin && owner() ? `<form data-smartthings-form autocomplete="off"><div class="entry"><label for="smartthings-token">Personal access token<input id="smartthings-token" type="password" autocomplete="off" spellcheck="false" autocapitalize="off" aria-describedby="smartthings-token-help" required></label><button class="soft" type="submit">Connect SmartThings</button></div></form>` : '<p class="info">Open Roost over HTTPS or on this computer’s loopback address to enter a token.</p>');
+    } else if (check.error) action = `<button type="button" class="link" data-rescan="${key}">Check connection again</button>`;
+    renderCheckContent(section, source, status, check.error, action, announce);
+    return;
+  }
+  const status = check.error || (!check.devices ? (key === 'direct' ? 'Checking the device address…' : source.pending || 'Checking…') : check.devices.length ? `${count(check.devices.length, 'device')} found` : 'No compatible devices found');
+  const contents = (check.devices?.length ? candidateRows(key, check) : '') +
+    (!check.devices?.length && (check.devices || check.error) ? (key === 'direct' ? '<p class="muted">Check that the device is powered on and reachable from the Roost server.</p>' : `<button type="button" class="link" data-rescan="${key}">Scan again</button>`) : '') +
+    (source === smartthings && owner() ? `${tokenHelp}<button type="button" class="link" data-smartthings-disconnect>Disconnect SmartThings</button>` : '');
+  renderCheckContent(section, source, status, check.error, contents, announce);
+}
+function renderCheckContent(section, source, status, error, contents, announce) {
+  const focused = section.contains(document.activeElement);
+  section.innerHTML = `<header><h3 tabindex="-1">${source.name}</h3><small${error ? ' class="error"' : ''}>${escape(status)}</small></header>${contents}`;
+  if (focused) section.querySelector('h3').focus({preventScroll:true});
+  if (announce) text('live-status', `${source.name}: ${status}`);
 }
 function updateSelection() {
-  const button = wizard.querySelector('[data-review]');
-  button.disabled = !flow.selected.size;
-  button.textContent = flow.selected.size ? `Review ${flow.selected.size} selected` : 'Review selection';
+  const button = wizard.querySelector('[data-import]');
+  const total = activeChecks().reduce((sum, key) => sum + (flow.checks.get(key)?.selected.size ?? 0), 0);
+  button.disabled = !total && !flow.busy;
+  for (const control of wizard.querySelectorAll('[data-close], [data-back], [data-manual], [data-scan], [data-rescan], [data-import], [data-smartthings-disconnect]')) control.setAttribute('aria-disabled', String(!!flowLocked()));
+  for (const group of wizard.querySelectorAll('.picker-options')) group.disabled = !!flowLocked();
+  for (const control of wizard.querySelectorAll('[data-smartthings-form] input, [data-smartthings-form] button')) control.disabled = !!flowLocked();
+  for (const input of wizard.querySelectorAll('[data-select]')) {
+    const device = flow.checks.get(input.dataset.check)?.devices?.find(device => device.id === input.dataset.select);
+    input.disabled = !!flowLocked() || device?.added === true;
+    input.checked = flow.checks.get(input.dataset.check)?.selected.has(input.dataset.select) ?? false;
+  }
+  wizard.setAttribute('closedby', flowLocked() ? 'none' : 'closerequest');
+  button.textContent = flow.busy ? 'Adding devices…' : total ? `Add ${count(total, 'device')}` : 'Add devices';
+  if (el('address')) el('address').readOnly = flow.busy;
 }
-async function discover(manual) {
-  if (!owner() || !flow || !['prepare', 'empty'].includes(flow.stage)) return;
+function scanSource(source) {
+  if (source === smartthings) return checkSmartThings();
+  const network_ids = [...flow.scope];
+  return discover(source.id, source === kasa && network_ids.length ? {network_ids} : {});
+}
+async function checkSmartThings(method = 'GET', payload) {
+  const current = flow, key = smartthings.id;
+  if (!owner() || !current || current.manual || !current.included.has(key) || flowLocked()) return;
+  const previous = current.checks.get(key);
+  const check = {selected:new Set()};
+  current.checks.set(key, check);
+  current.changingConnection = method !== 'GET';
+  renderCheck(key, true);
+  updateSelection();
+  const latest = () => flow === current && current.checks.get(key) === check;
+  try {
+    const result = await api(connectionPath, method, payload);
+    if (!latest()) return;
+    if (typeof result?.connected !== 'boolean' || (method !== 'GET' && result.connected !== (method === 'POST'))) throw new Error('Unexpected connection status');
+    check.connection = result.connected;
+  } catch (e) {
+    if (!latest()) return;
+    if (e.status === 401) return refresh(true);
+    if (method !== 'GET') check.connection = previous?.connection;
+    // Never copy a server response to the token form, even on error.
+    check.error = {GET:'Could not check the SmartThings connection.', POST:'Could not connect to SmartThings. Check your token and try again.', DELETE:'Could not disconnect SmartThings. Try again.'}[method];
+  } finally {
+    if (latest()) {
+      current.changingConnection = false;
+      if (check.connection && !check.error) discover(key, {});
+      else { renderCheck(key, true); updateSelection(); }
+    }
+  }
+}
+async function discover(key, body) {
+  const current = flow;
+  const source = sourceFor(key);
+  const check = {selected:new Set()};
+  if (source === smartthings) check.connection = true;
+  current.checks.set(key, check);
+  renderCheck(key, true);
+  updateSelection();
+  const latest = () => flow === current && current.checks.get(key) === check;
+  // The server has one active snapshot per integration. Do not let an old
+  // in-flight scan replace the snapshot for newer scope or direct IP results.
+  const pending = (scanQueues.get(source.id) ?? Promise.resolve()).then(() => {
+    if (latest()) return api(integrationPath(source) + 'discover', 'POST', body);
+  });
+  const settled = pending.catch(() => {});
+  scanQueues.set(source.id, settled);
+  try {
+    const result = await pending;
+    if (!latest()) return;
+    if (typeof result?.scan_id !== 'string' || !Array.isArray(result.devices)) throw new Error('The server returned invalid discovery results.');
+    Object.assign(check, {scanId:result.scan_id, devices:result.devices});
+  } catch (e) {
+    if (!latest()) return;
+    if (e.status === 401) return refresh(true);
+    check.error = message(e);
+  } finally {
+    if (scanQueues.get(source.id) === settled) scanQueues.delete(source.id);
+    if (latest()) { renderCheck(key, true); updateSelection(); }
+  }
+}
+function checkAddress() {
+  if (!flow?.manual || flow.busy) return;
   const address = flow.address.trim();
-  if (manual && (!/^\d{1,3}(?:\.\d{1,3}){3}$/.test(address) || address.split('.').some(part => +part > 255))) {
+  if (!/^\d{1,3}(?:\.\d{1,3}){3}$/.test(address) || address.split('.').some(part => +part > 255)) {
     text('wizard-error', 'Enter a valid IPv4 address for the device.');
     el('address').focus();
     return;
   }
-  const request = flow.request = {};
-  wizardStage('scanning');
-  try {
-    const result = await api(kasaPath + 'discover', 'POST', manual ? {address} : {});
-    if (flow?.request !== request) return;
-    if (typeof result.scan_id !== 'string' || !Array.isArray(result.devices)) throw new Error('The server returned invalid discovery results.');
-    flow.scanId = result.scan_id;
-    flow.found = result.devices;
-    flow.selected.clear();
-    flow.rooms.clear();
-    wizardStage(flow.found.length ? 'results' : 'empty');
-  } catch (e) {
-    if (flow?.request !== request) return;
-    if (e.status === 401) return refresh(true);
-    wizardStage('prepare', message(e));
+  text('wizard-error');
+  flow.checks.delete(kasa.id);
+  discover('direct', {address});
+}
+function manualMode(manual) {
+  flow.manual = manual;
+  if (!manual) flow.checks.delete('direct');
+  renderWizard();
+  if (manual) el('address').focus();
+  else {
+    wizard.querySelector('[data-manual]').focus();
+    if (flow.included.has(kasa.id) && !flow.checks.has(kasa.id)) scanSource(kasa);
   }
 }
 async function importSelected() {
-  if (!owner() || flow?.stage !== 'review' || !flow.selected.size) return;
-  const picked = flow.found.filter(device => flow.selected.has(device.id) && !device.added);
-  const payload = {scan_id: flow.scanId, devices: picked.map(device => ({id:device.id, room:flow.rooms.get(device.id)?.trim() || 'Unassigned'}))};
-  const invalidRoom = payload.devices.find(({room}) => encoder.encode(room).length > roomBytes || /[\x00-\x1f\x7f]/.test(room));
-  if (invalidRoom) {
-    text('wizard-error', `Use a shorter room name, without control characters (${roomBytes} UTF-8 bytes maximum).`);
-    [...wizard.querySelectorAll('[data-room]')].find(input => input.dataset.room === invalidRoom.id)?.focus();
-    return;
+  const current = flow;
+  if (!owner() || !current || flowLocked()) return;
+  const entries = activeChecks().flatMap(key => {
+    const check = current.checks.get(key);
+    if (!check?.scanId || !check.selected.size) return [];
+    const devices = check.devices.filter(device => check.selected.has(device.id) && !device.added).map(({id}) => ({id, room:'Unassigned'}));
+    return devices.length ? [{key, check, payload:{scan_id:check.scanId, devices}}] : [];
+  });
+  if (!entries.length) return;
+  current.busy = true;
+  text('wizard-error');
+  text('live-status', 'Adding devices…');
+  updateSelection();
+  controlRevision++;
+  const results = await Promise.allSettled(entries.map(({key,payload}) => api(integrationPath(sourceFor(key)) + 'import', 'POST', payload)));
+  if (flow !== current) return;
+  let added = 0;
+  const errors = [];
+  for (const [index, result] of results.entries()) {
+    const {key, check, payload} = entries[index];
+    const name = sourceFor(key).name;
+    if (result.status === 'rejected') {
+      if (result.reason.status === 401) return refresh(true);
+      errors.push(`${name}: ${message(result.reason)}`);
+      if (result.reason.status === 409) {
+        check.error = `${message(result.reason)}. Check for devices again before adding them.`;
+        delete check.devices;
+        delete check.scanId;
+        check.selected.clear();
+      }
+      continue;
+    }
+    const requested = new Set(payload.devices.map(device => device.id));
+    const confirmed = new Map();
+    for (const device of Array.isArray(result.value?.devices) ? result.value.devices : []) {
+      if (device && isReal(device) && requested.has(device.id) && device.provider === sourceFor(key).id) confirmed.set(device.id, device);
+    }
+    upsertDevices([...confirmed.values()]);
+    added += confirmed.size;
+    for (const device of check.devices) {
+      if (confirmed.has(device.id)) { device.added = true; check.selected.delete(device.id); }
+    }
+    if (confirmed.size !== requested.size) errors.push(`${name}: Roost could not confirm all selected devices. Check again before retrying.`);
+    // Require fresh discovery for any unconfirmed selections after a success response.
+    if (confirmed.size !== requested.size) {
+      check.error = errors.at(-1);
+      delete check.devices;
+      delete check.scanId;
+      check.selected.clear();
+    }
   }
-  const request = flow.request = {};
-  wizardStage('importing');
-  try {
-    const result = await api(kasaPath + 'import', 'POST', payload);
-    if (flow?.request !== request) return;
-    upsertDevices(result.devices);
+  if (!errors.length) {
     closeWizard(false);
     openPage('devices');
-    text('home-status', `Added ${count(result.devices.length, 'device')}.`);
-  } catch (e) {
-    if (flow?.request !== request) return;
-    if (e.status === 401) return refresh(true);
-    wizardStage(e.status === 409 ? 'stale' : 'review', message(e));
+    text('home-status', `Added ${count(added, 'device')}.`);
+    return;
   }
+  current.busy = false;
+  if (added) render();
+  for (const {key} of entries) renderCheck(key);
+  updateSelection();
+  text('wizard-error', `${added ? `Added ${count(added, 'device')}. ` : ''}${errors.join(' ')}`);
+  if (wizard.querySelector('[data-import]').disabled) (wizard.querySelector('[data-rescan], [data-scan]') || el('wizard-title')).focus();
 }
 function openPage(next) {
   page = next;
@@ -629,32 +814,77 @@ function openPage(next) {
 
 wizard.addEventListener('cancel', event => {
   event.preventDefault();
-  if (flow?.stage !== 'importing') closeWizard();
+  if (!flowLocked()) closeWizard();
 });
 wizard.addEventListener('close', () => {
-  if (!wizard.open && flow && flow.stage !== 'importing') closeWizard();
+  if (!wizard.open && flow && !flowLocked()) closeWizard();
 });
 wizard.addEventListener('change', ({target}) => {
-  if (!target.hasAttribute('data-select')) return;
-  if (target.checked && flow.selected.size >= selectionLimit) {
-    target.checked = false;
-    text('wizard-error', `Select up to ${selectionLimit} devices at a time.`);
-    return;
-  }
+  if (!flow || flowLocked()) return;
   text('wizard-error');
-  if (target.checked) flow.selected.add(target.dataset.select);
-  else flow.selected.delete(target.dataset.select);
-  updateSelection();
+  const {source, network, select, check:key} = target.dataset;
+  if (source) {
+    if (target.checked) {
+      flow.included.add(source);
+      scanSource(sourceFor(source));
+      if (source === kasa.id) readNetworks();
+    } else {
+      flow.included.delete(source);
+      flow.checks.delete(source);
+      renderCheck(source);
+      updateSelection();
+    }
+    updatePickers();
+  } else if (target.hasAttribute('data-automatic') || network !== undefined) {
+    if (target.hasAttribute('data-automatic')) {
+      if (!flow.scope.size) { target.checked = true; return; }
+      flow.scope.clear();
+    } else if (target.checked) flow.scope.add(network);
+    else flow.scope.delete(network);
+    updatePickers();
+    if (flow.networkError) readNetworks();
+    scanSource(kasa);
+  } else if (select !== undefined) {
+    const check = flow.checks.get(key);
+    if (target.checked && check.selected.size >= selectionLimit) {
+      target.checked = false;
+      text('wizard-error', `Select up to ${selectionLimit} devices per integration at a time.`);
+      return;
+    }
+    if (target.checked) check.selected.add(select);
+    else check.selected.delete(select);
+    updateSelection();
+  }
 });
 wizard.addEventListener('input', ({target}) => {
-  if (target.id === 'address') flow.address = target.value;
-  if (target.hasAttribute('data-room')) flow.rooms.set(target.dataset.room, target.value);
+  if (target.id !== 'address' || !flow || flow.busy) return;
+  flow.address = target.value;
+  if (flow.checks.delete('direct')) { renderCheck('direct'); updateSelection(); }
+  text('wizard-error');
+});
+wizard.addEventListener('submit', event => {
+  if (!event.target.matches('[data-smartthings-form]')) return;
+  event.preventDefault();
+  const input = el('smartthings-token');
+  const token = input.value.trim();
+  input.value = '';
+  if (!tokenOrigin || !owner() || flowLocked()) return;
+  if (!token) { text('wizard-error', 'Enter a SmartThings personal access token.'); input.focus(); return; }
+  text('wizard-error');
+  checkSmartThings('POST', {token});
 });
 wizard.addEventListener('keydown', event => {
-  if (event.key === 'Escape' && flow?.stage === 'importing') event.preventDefault();
-  if (event.key === 'Enter' && event.target.id === 'address') { event.preventDefault(); discover(true); }
+  if (event.key === 'Escape') {
+    if (flowLocked()) event.preventDefault();
+    else {
+      const open = wizard.querySelector('.picker[open]');
+      if (open) { event.preventDefault(); open.open = false; open.querySelector('summary').focus(); }
+    }
+  }
+  if (event.key === 'Enter' && event.target.id === 'address') { event.preventDefault(); checkAddress(); }
 });
 document.addEventListener('click', event => {
+  for (const picker of wizard.querySelectorAll('.picker[open]')) if (!picker.contains(event.target)) picker.open = false;
   const button = event.target.closest('button');
   if (!button || button.disabled || button.getAttribute('aria-disabled') === 'true') return;
   const {dataset} = button;
@@ -667,12 +897,16 @@ document.addEventListener('click', event => {
   else if (has('refreshDevice')) control(button, true);
   else if (has('open')) openWizard(button);
   else if (has('close')) closeWizard();
-  else if (has('kasa')) wizardStage('prepare');
-  else if (has('scan')) discover(dataset.scan === 'manual');
-  else if (has('back')) {
-    flow.request = null;
-    wizardStage(flow.stage === 'prepare' ? 'source' : flow.stage === 'review' ? 'results' : 'prepare');
-  } else if (has('review')) wizardStage('review');
+  else if (has('manual')) manualMode(true);
+  else if (has('scan')) checkAddress();
+  else if (has('back')) manualMode(false);
+  else if (has('smartthingsDisconnect')) checkSmartThings('DELETE');
+  else if (has('rescan')) {
+    text('wizard-error');
+    const source = sourceFor(dataset.rescan);
+    if (source === kasa && flow.networkError) readNetworks();
+    scanSource(source);
+  }
   else if (has('import')) importSelected();
 });
 refresh();

@@ -2,7 +2,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import type { DatabaseSync } from 'node:sqlite';
 import { clearInterval, setInterval } from 'node:timers';
 import { json, jsonBody, Problem } from './http.js';
-import { isKasaAddress, KasaTcpCapacity, type KasaAdapter, type KasaCandidate } from './kasa.js';
+import { isKasaAddress, KasaNetworkSelection, KasaTcpCapacity, maxKasaNetworks, type KasaAdapter, type KasaCandidate } from './kasa.js';
 
 const lifetime = 120_000;
 const selectionLimit = 16;
@@ -10,10 +10,13 @@ const inventoryLimit = 128;
 const pollInterval = 5_000;
 const pollConcurrency = 16; // Leave the other half of the TCP slots for interactive reads and writes.
 const discoverPath = '/api/v1/integrations/kasa/discover';
+const networksPath = '/api/v1/integrations/kasa/networks';
 const importPath = '/api/v1/integrations/kasa/import';
 // The dot is outside the public simulation ID grammar, including older stored rows.
 const idPattern = /^kasa\.[a-f0-9]{32}$/;
 const stale = () => new Problem(409, 'The selection is no longer available. Scan again and review your devices.');
+const unavailableNetwork = () => new Problem(422, 'Select current Kasa networks from this server');
+const discoveryUnavailable = () => new Problem(503, 'Kasa discovery could not run on the server network');
 const offline = () => new Problem(503, 'Roost could not confirm the device state. Check that the device is reachable and refresh before trying again.');
 const deviceId = (key: string) => 'kasa.' + createHash('sha256').update(key).digest('hex').slice(0, 32);
 type Binding = { key: string; address: string };
@@ -89,18 +92,43 @@ export function kasaHome(db: DatabaseSync, adapter: KasaAdapter, maintenanceActi
   }
 
   async function route(req: Request, path: string, session: Session, recheck: () => Promise<Session>) {
+    if (path === networksPath) {
+      owner(session);
+      if (req.method !== 'GET') return new Response(null, { status: 405, headers: { Allow: 'GET' } });
+      try {
+        const networks = (adapter.listNetworks?.() ?? []).map(({id, name, subnet}) => ({id, name, subnet}));
+        return json({networks});
+      } catch { throw discoveryUnavailable(); }
+    }
     if (path === discoverPath || path === importPath) {
       owner(session);
       if (req.method !== 'POST') return new Response(null, { status: 405, headers: { Allow: 'POST' } });
       if (path === discoverPath) {
-        const { address } = await jsonBody(req, ['address']);
+        const { address, network_ids } = await jsonBody(req, ['address', 'network_ids']);
         if (address !== undefined && !isKasaAddress(address)) throw new Problem(422, 'Enter a private IPv4 device address');
+        let networkIds: string[] | undefined;
+        if (network_ids !== undefined) {
+          if (address !== undefined) throw new Problem(422, 'Choose a device address or networks, not both');
+          if (!Array.isArray(network_ids) || !network_ids.length || network_ids.length > maxKasaNetworks ||
+            network_ids.some(id => typeof id !== 'string' || !id.length || id.length > 128) || new Set(network_ids).size !== network_ids.length) {
+            throw unavailableNetwork();
+          }
+          networkIds = network_ids;
+        }
         if (scanning) throw new Problem(409, 'A Kasa discovery is already in progress');
         scanning = true;
         try {
           let candidates: KasaCandidate[];
-          try { candidates = await adapter.discover(address as string | undefined); }
-          catch { throw new Problem(503, 'Kasa discovery could not run on the server network'); }
+          try {
+            if (networkIds !== undefined) {
+              const eligible = new Set(adapter.listNetworks?.().map(({id}) => id));
+              if (networkIds.some(id => !eligible.has(id))) throw new KasaNetworkSelection();
+              candidates = await adapter.discover(undefined, networkIds);
+            } else candidates = await adapter.discover(address as string | undefined);
+          } catch (error) {
+            if (error instanceof KasaNetworkSelection) throw unavailableNetwork();
+            throw discoveryUnavailable();
+          }
           owner(await recheck());
           const seen = new Map<string, KasaCandidate>();
           const conflicts = new Set<string>();

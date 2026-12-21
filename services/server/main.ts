@@ -13,6 +13,7 @@ import { createLocalAuth, pendingSetupCode } from './local-auth.js';
 import { routeHome } from './home.js';
 import { createKasaAdapter, type KasaAdapter } from './kasa.js';
 import { kasaHome } from './kasa-home.js';
+import { smartThingsHome } from './smartthings-home.js';
 import { listenerPort } from './port.js';
 import { allowedUrls, allowedUrlsPath, configuredOrigins } from './origins.js';
 import { Problem, json } from './http.js';
@@ -79,7 +80,7 @@ async function send(out:ServerResponse, method:string|undefined, response:Respon
   out.end(method==='HEAD'?undefined:body);
 }
 
-export async function startServer({dbPath,port,origins=[],kasaAdapter=createKasaAdapter(),windowsServiceOwnerSetup=false,maintenance}: {dbPath:string;port:number;origins?:readonly URL[];kasaAdapter?:KasaAdapter;windowsServiceOwnerSetup?:boolean;maintenance?:()=>boolean}) {
+export async function startServer({dbPath,port,origins=[],kasaAdapter=createKasaAdapter(),smartThingsFetch=fetch,windowsServiceOwnerSetup=false,maintenance}: {dbPath:string;port:number;origins?:readonly URL[];kasaAdapter?:KasaAdapter;smartThingsFetch?:typeof fetch;windowsServiceOwnerSetup?:boolean;maintenance?:()=>boolean}) {
   const configured=new Map(origins.map(origin=>[origin.host,origin]));
   let byHost=(host: string)=>configured.get(host);
   const files=assets();
@@ -91,6 +92,7 @@ export async function startServer({dbPath,port,origins=[],kasaAdapter=createKasa
   // run app queries on that connection, lest they join an unrelated transaction.
   let authDb:DatabaseSync|undefined;
   let kasa:ReturnType<typeof kasaHome>|undefined;
+  let smartThings:ReturnType<typeof smartThingsHome>|undefined;
   let actualPort=0;
   let handle:((req:Request,peer:string)=>Promise<Response>)|undefined;
   const options={maxHeaderSize:16*1024,headersTimeout:3000,requestTimeout:10000,keepAliveTimeout:5000};
@@ -122,6 +124,7 @@ export async function startServer({dbPath,port,origins=[],kasaAdapter=createKasa
   });
   server.setTimeout(10_000, socket=>socket.destroy());
   const shutdown=async()=>{
+    smartThings?.stop();
     await kasa?.stop();
     if(server.listening) await new Promise<void>((done,reject)=>server.close(e=>e?reject(e):done()));
     if(authDb?.isOpen)authDb.close();
@@ -161,6 +164,7 @@ export async function startServer({dbPath,port,origins=[],kasaAdapter=createKasa
     const access=allowedUrls(db,origins.length ? origins : [localOrigin,new URL(`http://localhost:${actualPort}`)],!auth.needsOwnerSetup());
     byHost=access.byHost;
     const localKasa=kasa=kasaHome(db,kasaAdapter,maintenance ? maintenanceActive : undefined);
+    const localSmartThings=smartThings=smartThingsHome(db,smartThingsFetch,actualPort,maintenanceActive);
     handle=async(req,peer)=>{
       const path=new URL(req.url).pathname, read=req.method==='GET'||req.method==='HEAD';
       if(path==='/healthz'&&read){db.prepare('SELECT 1').get();return json({status:'ok'});}
@@ -176,6 +180,8 @@ export async function startServer({dbPath,port,origins=[],kasaAdapter=createKasa
       }
       const kasaResponse=await localKasa.route(req,path,session,()=>auth.session(req));
       if(kasaResponse)return kasaResponse;
+      const smartThingsResponse=await localSmartThings.route(req,path,session,()=>auth.session(req));
+      if(smartThingsResponse)return smartThingsResponse;
       return await routeHome(db,req)??json({error:'Not found'},404);
     };
     return {url, port:actualPort, close:shutdown, setupCode:!desktopSetup && origins.length ? pendingSetupCode(db) : undefined};

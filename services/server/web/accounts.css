@@ -100,22 +100,33 @@ dialog { width: min(650px, calc(100% - 24px)); max-width: none; max-height: calc
 dialog::backdrop { background: #101210bd; }
 .dlghead { display: flex; align-items: start; justify-content: space-between; gap: 8px; padding: 17px 20px 12px; }
 .dlghead h2 { font-size: 1.65rem; margin-top: 2px; }
-.steps { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 6px; margin: 0; list-style: none; padding: 0 20px 12px; }
-.step { border-bottom: 2px solid var(--border); padding-bottom: 7px; color: var(--muted); font-size: .84rem; }
-.step[aria-current=step] { color: var(--accent); border-color: var(--accent); font-weight: 650; }
-.step.done { border-color: #7c9269; }
 .dlgbody { padding: 7px 20px 16px; }
 .dlgbody h3 { font-size: 1.12rem; margin-bottom: 4px; }
 .dlgbody p { margin-bottom: 10px; }
-.choice { display: flex; align-items: center; gap: 12px; width: 100%; text-align: left; padding: 10px 12px; border: 1px solid #5d6e53; border-radius: 10px; background: #2c372a; }
-.choice .chev { margin-left: auto; }
-.choice:hover { background: #364531; }
-.choice strong, .choice small { display: block; }
 .info { padding: 9px 11px; border: 1px solid var(--border); border-radius: 8px; background: #1b1f1b; color: var(--muted); margin-top: 10px; font-size: .9rem; }
-.options { margin-top: 10px; }
 summary { cursor: pointer; color: var(--accent); min-height: 44px; align-content: center; }
-.result { display: grid; grid-template-columns: minmax(0, 1fr) minmax(100px, 42%); gap: 8px; align-items: center; min-height: 57px; border-top: 1px solid var(--border); padding: 5px 0; overflow-wrap: anywhere; }
-.result label { display: flex; align-items: center; gap: 10px; min-width: 0; min-height: 44px; cursor: pointer; grid-column: 1 / -1; }
+.filterbar { display: grid; gap: 12px; margin-bottom: 12px; }
+.picker-label { font-weight: 650; margin-bottom: 4px; }
+.picker-label small { font-weight: 400; }
+.picker summary { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 6px 10px; background: #242923; border: 1px solid var(--border); border-radius: 7px; list-style: none; }
+.picker summary::-webkit-details-marker { display: none; }
+.picker summary::after { content: '▾'; color: var(--muted); }
+.picker[open] summary::after { content: '▴'; }
+.picker-chips { display: flex; flex-wrap: wrap; gap: 5px; min-width: 0; overflow-wrap: anywhere; }
+.picker-placeholder { color: var(--muted); }
+.chip { border: 1px solid #52654d; border-radius: 999px; background: #303e2e; color: #e6efe3; padding: 2px 8px; font-size: .85rem; max-width: 100%; }
+.picker-options { margin: 5px 0 0; padding: 4px 8px; min-inline-size: 0; border: 1px solid var(--border); border-radius: 7px; background: #191e19; }
+.picker-option { display: flex; align-items: center; gap: 9px; padding: 5px; min-height: 44px; cursor: pointer; overflow-wrap: anywhere; }
+.picker-option:hover { background: #242923; }
+.picker-option strong, .picker-option small { display: block; }
+.sr-only { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
+.setup-alternatives { border-top: 1px solid var(--border); margin-top: 8px; }
+.live-group { margin-top: 12px; }
+.live-group header { display: flex; justify-content: space-between; flex-wrap: wrap; gap: 0 12px; border-bottom: 1px solid var(--border); padding-bottom: 5px; }
+.live-group h3 { margin: 0; }
+.live-group header + .result { border-top: 0; }
+.result { min-height: 57px; border-top: 1px solid var(--border); padding: 5px 0; overflow-wrap: anywhere; }
+.result label { display: flex; align-items: center; gap: 10px; min-height: 44px; cursor: pointer; }
 .result strong, .result small { display: block; }
 .outlet-group { margin: 10px 0; border: 1px solid var(--border); border-radius: 10px; background: #1b1f1b; }
 .outlet-head { display: flex; align-items: center; gap: 10px; padding: 9px 12px; }
@@ -148,6 +159,6 @@ input[type=checkbox] { accent-color: var(--accent); width: 19px; height: 19px; f
   .summary { grid-template-columns: minmax(0, 1fr) minmax(64px, 100px); padding: 15px; gap: 7px; }
   .summary h2 { font-size: 1.35rem; }
   .right { grid-template-columns: minmax(0, 1fr); }
-  .dlghead, .dlgbody, .dlgfoot, .steps, .wizard-error:not(:empty) { padding-inline: 12px; }
+  .dlghead, .dlgbody, .dlgfoot, .wizard-error:not(:empty) { padding-inline: 12px; }
   .rail nav button { gap: 7px; padding-inline: 8px; }
 }

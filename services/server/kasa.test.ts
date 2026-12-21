@@ -194,22 +194,30 @@ test("invalid destinations or power parameters are rejected without socket I/O",
 function udpFixture(context: TestContext, emit: (reply: (host: string, body: Buffer, sourcePort?: number) => void) => void) {
   const socket = createSocket("udp4");
   const bind = socket.bind.bind(socket);
-  context.mock.method(socket, "bind", () => bind(0, "127.0.0.1"));
+  const binds = context.mock.method(socket, "bind", (_port: number, _host: string) => bind(0, "127.0.0.1"));
   const sends = context.mock.method(socket, "send", (_packet: Buffer, _port: number, _host: string, callback: (err: null) => void) => {
     callback(null);
     emit((host, body, sourcePort = 9999) => socket.emit("message", body, { address: host, family: "IPv4", port: sourcePort, size: body.length }));
   });
   const closed = once(socket, "close");
-  const adapter = createKasaAdapter({
+  const io = {
     createUdpSocket: () => socket,
     connectTcp: () => { throw new Error("unexpected TCP connection during broadcast"); },
-  });
-  return { adapter, sends, closed };
+    networkInterfaces: () => ({ Ethernet: [iface("192.168.73.42", 24)] }),
+  };
+  const adapter = createKasaAdapter(io);
+  return { adapter, binds, sends, closed };
 }
 
-test("broadcast transmits one unframed UDP probe and accepts only unique, private legacy responders", async (context) => {
+function iface(address: string, prefix: number, options: { internal?: boolean; netmask?: string } = {}) {
+  const mask = (0xffffffff << (32 - prefix)) >>> 0;
+  const netmask = [24, 16, 8, 0].map(shift => (mask >>> shift) & 255).join(".");
+  return { address, family: "IPv4" as const, mac: "00:00:00:00:00:00", cidr: `${address}/${prefix}`, internal: false, netmask, ...options };
+}
+
+test("automatic discovery binds locally and sends one read probe to the directed broadcast", async (context) => {
   const answer = payload(response({ ip: "8.8.8.8" }));
-  const { adapter, sends, closed } = udpFixture(context, (reply) => {
+  const { adapter, binds, sends, closed } = udpFixture(context, (reply) => {
     reply("8.8.8.8", answer);
     reply("127.0.0.1", answer);
     reply("192.168.73.255", answer);
@@ -229,13 +237,14 @@ test("broadcast transmits one unframed UDP probe and accepts only unique, privat
   const [wire, port, target] = sends.mock.calls[0].arguments;
   assert.equal(wire.toString("hex"), get.slice(8));
   assert.equal(port, 9999);
-  assert.equal(target, "255.255.255.255");
+  assert.equal(target, "192.168.73.255");
+  assert.deepEqual(binds.mock.calls[0].arguments, [0, "192.168.73.42"]);
   await closed;
 });
 
 test("discovery rejects a scan that exceeds its candidate or datagram budget", async (context) => {
   const manyDevices = udpFixture(context, (reply) => {
-    for (let i = 1; i <= 65; i++) reply(`10.201.200.${i}`, payload(response({ deviceId: `device-${i}` })));
+    for (let i = 1; i <= 65; i++) reply(`192.168.73.${i < 42 ? i : i + 1}`, payload(response({ deviceId: `device-${i}` })));
   });
   await assert.rejects(manyDevices.adapter.discover(), /limit/i);
   await manyDevices.closed;
@@ -244,6 +253,118 @@ test("discovery rejects a scan that exceeds its candidate or datagram budget", a
   });
   await assert.rejects(manyPackets.adapter.discover(), /limit/i);
   await manyPackets.closed;
+});
+
+function scopedFixture(context: TestContext, networkInterfaces: () => Record<string, ReturnType<typeof iface>[]>,
+  respond: (host: string, reply: (address: string, key: string) => void, sent: (error: Error | null) => void) => void) {
+  const probes: { bind: string; destination: string }[] = [];
+  const closed: Promise<unknown>[] = [];
+  const io = {
+    networkInterfaces,
+    createUdpSocket() {
+      const socket = createSocket("udp4");
+      const bind = socket.bind.bind(socket);
+      let local: string;
+      context.mock.method(socket, "bind", (_port: number, host: string) => { local = host; return bind(0, "127.0.0.1"); });
+      context.mock.method(socket, "send", (_packet: Buffer, _port: number, host: string, sent: (error: Error | null) => void) => {
+        probes.push({ bind: local, destination: host });
+        respond(host, (address, key) => socket.emit("message", payload(response({ deviceId: key })), { address, family: "IPv4" }), sent);
+      });
+      closed.push(new Promise(resolve => socket.once("close", resolve)));
+      return socket;
+    },
+  };
+  return { adapter: createKasaAdapter(io), probes, closed };
+}
+
+test("automatic discovery keeps sibling results when another interface cannot send", async (context) => {
+  const { adapter, probes, closed } = scopedFixture(context, () => ({
+    Ethernet: [iface("192.168.73.42", 24)], WiFi: [iface("172.20.12.130", 25)],
+  }), (dest, reply, sent) => {
+    if (dest === "192.168.73.255") return sent(new Error("unreachable fixture"));
+    sent(null);
+    reply("172.20.12.145", "wifi-plug");
+    reply("172.20.12.17", "out-of-subnet");
+    reply("172.20.12.128", "subnet-address");
+    reply("172.20.12.130", "local-address");
+  });
+  assert.deepEqual((await adapter.discover()).map(device => device.key), ["wifi-plug"]);
+  assert.deepEqual(probes.sort((a, b) => a.bind.localeCompare(b.bind)), [
+    { bind: "172.20.12.130", destination: "172.20.12.255" }, { bind: "192.168.73.42", destination: "192.168.73.255" },
+  ]);
+  await Promise.all(closed);
+});
+
+test("discovery deduplicates repeated identities and suppresses conflicts across adapters", async (context) => {
+  const { adapter } = scopedFixture(context, () => ({
+    Ethernet: [iface("192.168.73.42", 24)], WiFi: [iface("192.168.73.43", 25)],
+  }), (dest, reply, sent) => {
+    sent(null);
+    reply(address, key);
+    reply("192.168.73.70", dest === "192.168.73.255" ? "one" : "two");
+    reply(dest === "192.168.73.255" ? "192.168.73.60" : "192.168.73.61", "multiple-addresses");
+    if (dest === "192.168.73.255") {
+      reply("192.168.73.88", "overlap-one");
+      reply("192.168.73.88", "overlap-two");
+    } else reply("192.168.73.88", "overlap-one");
+  });
+  assert.deepEqual(await adapter.discover(), [candidate]);
+});
+
+test("an unacknowledged send is abandoned at the deadline without discarding a sibling", async (context) => {
+  const { adapter, closed } = scopedFixture(context, () => ({
+    Ethernet: [iface("192.168.73.42", 24)], WiFi: [iface("172.20.12.130", 25)],
+  }), (dest, reply, sent) => {
+    if (dest !== "192.168.73.255") return;
+    sent(null);
+    reply(address, key);
+  });
+  assert.deepEqual(await adapter.discover(), [candidate]);
+  assert.equal(closed.length, 2);
+  await Promise.all(closed);
+});
+
+test("automatic discovery does not open a socket without an eligible network", async (context) => {
+  const { adapter, closed } = scopedFixture(context, () => ({}), (_dest, _reply, sent) => sent(null));
+  assert.deepEqual(await adapter.discover(), []);
+  assert.equal(closed.length, 0);
+});
+
+test("network enumeration exposes stable IDs only for bounded private IPv4 adapter subnets", () => {
+  const ethernet = [iface("10.30.8.7", 23), iface("10.30.8.7", 23)];
+  const wifi = [iface("172.20.12.130", 25)];
+  const excluded = [
+    iface("10.20.1.2", 8), iface("172.16.1.2", 12), iface("192.168.1.2", 15),
+    iface("192.168.76.1", 31), iface("192.168.77.2", 32), iface("192.168.78.2", 24, {internal: true}),
+    iface("192.168.79.2", 24, {netmask: "255.0.255.0"}), iface("192.168.80.0", 24), iface("192.168.80.255", 24),
+    iface("8.8.8.8", 24), iface("100.64.1.2", 24), iface("127.0.0.1", 24), iface("169.254.1.2", 24),
+    {address: "fd00::1", netmask: "ffff:ffff:ffff:ffff::", family: "IPv6" as const, internal: false, mac: "00:00:00:00:00:00", cidr: "fd00::1/64", scopeid: 0},
+  ];
+  let interfaces = { Ethernet: ethernet, WiFi: wifi, Excluded: excluded };
+  const adapter = createKasaAdapter({ networkInterfaces: () => interfaces,
+    createUdpSocket: () => { throw new Error("enumerating opened a socket"); },
+  });
+  const networks = adapter.listNetworks();
+  assert.deepEqual(networks.map(({id, ...display}) => { assert.ok(id); return display; }), [
+    { name: "Ethernet", subnet: "10.30.8.0/23" }, { name: "WiFi", subnet: "172.20.12.128/25" },
+  ]);
+  assert.notEqual(networks[0].id, networks[1].id);
+  interfaces = { WiFi: wifi, Ethernet: ethernet, Excluded: excluded };
+  assert.deepEqual(adapter.listNetworks(), networks);
+});
+
+test("selected discovery only probes current IDs and refuses stale selections before opening sockets", async (context) => {
+  let wifi = [iface("172.20.12.130", 25)];
+  const { adapter, probes, closed } = scopedFixture(context, () => ({ Ethernet: [iface("192.168.73.42", 24)], WiFi: wifi }),
+    (_dest, reply, sent) => { sent(null); reply("172.20.12.145", "wifi-plug"); });
+  const selected = adapter.listNetworks().filter(({name}) => name === "WiFi").map(({id}) => id);
+  assert.equal(selected.length, 1);
+  assert.deepEqual((await adapter.discover(undefined, selected)).map(({key}) => key), ["wifi-plug"]);
+  assert.deepEqual(probes, [{ bind: "172.20.12.130", destination: "172.20.12.255" }]);
+  wifi = [iface("172.20.12.131", 25)];
+  await assert.rejects(adapter.discover(undefined, selected), /network/i);
+  assert.equal(closed.length, 1);
+  await Promise.all(closed);
 });
 
 test("TCP read rejects zero, oversized, incomplete, and overlong frames", async (context) => {
