@@ -23,6 +23,11 @@ let tab = 'integrations';
 let generation = 0;
 let devices = null;
 let scenes = null;
+let automations = null;
+let automationLoading = false;
+let automationDraft = null;
+let automationPending = null;
+let automationError = '';
 let accountListLoaded = false;
 let accountLoading = false;
 let urlsBusy = false;
@@ -55,7 +60,7 @@ async function api(path, method = 'GET', body, context = profile?.browser_sessio
   });
   if (response.status === 204) return;
   const data = await response.json().catch(() => null);
-  if (!response.ok) throw Object.assign(new Error(data?.error || 'Request failed.'), {status: response.status});
+  if (!response.ok) throw Object.assign(new Error(data?.error || 'Request failed.'), {status: response.status, hasServerError:typeof data?.error === 'string'});
   if (!data) throw new Error('The server returned an invalid response.');
   if (!rememberSignIn && ((path === 'auth/setup' && method === 'POST') || path === 'auth/sign-in')) {
     session = response.headers.get('X-Roost-Session') || '';
@@ -89,6 +94,9 @@ function resetView() {
   for (const id of ['allowed-urls', 'url-controls', 'retry-urls', 'url-loading']) el(id).hidden = true;
   for (const id of ['fixed-urls', 'saved-urls', 'url-error']) text(id);
   profile = devices = scenes = mutation = null;
+  automations = automationDraft = automationPending = null;
+  automationLoading = false;
+  automationError = '';
   accountListLoaded = accountLoading = homeLoading = false;
   page = 'home'; tab = 'integrations';
   if (wizard.open) closeWizard(false);
@@ -320,7 +328,8 @@ const header = (eyebrow, title, copy, action = '') => `<div class="pagehead"><di
 const addButton = () => owner() ? `<button type="button" class="primary" data-open aria-disabled="${!!mutation || homeLoading}">${icon('plus')}Add devices</button>` : '';
 const blank = (title, copy, action = '') => `<section class="panel blank"><h2>${title}</h2><p class="muted">${copy}</p>${action}</section>`;
 const retryHome = '<button type="button" class="soft" data-retry-home>Retry</button>';
-const isReal = device => device.simulated === false;
+const isReal = device => device?.simulated === false;
+const isVirtual = device => isReal(device) && device.virtual === true && device.provider === 'roost';
 const roomFor = device => device.room || 'Unassigned';
 const kind = device => device.kind === 'plug' ? 'Smart plug' : device.kind === 'switch' ? 'On/off device' : device.kind;
 const provider = device => sources.find(source => source.id === device.provider)?.name ?? device.provider;
@@ -328,19 +337,35 @@ const unavailable = '<p class="muted">Could not load devices.</p>';
 
 async function loadHome(focus = false) {
   if (homeLoading || !profile || mutation || wizard.open) return;
-  const turn = generation;
+  const turn = generation, before = devices;
   homeLoading = true;
   render(focus);
   const results = await Promise.allSettled([api('devices'), api('scenes')]);
   if (turn !== generation) return;
-  homeLoading = false;
   if (results.some(result => result.reason?.status === 401)) return refresh(true);
-  if (Array.isArray(results[0].value)) devices = results[0].value.filter(isReal);
+  if (Array.isArray(results[0].value) && devices === before) devices = results[0].value.filter(isReal);
   if (Array.isArray(results[1].value)) scenes = results[1].value;
+  if (devices?.some(isVirtual) && !automations && !automationLoading) {
+    try {
+      const rules = await readAutomationRules();
+      if (turn === generation && !automations && !automationLoading) automations = rules;
+    } catch (e) {
+      if (turn === generation && e.status === 401) return refresh(true);
+    }
+  }
+  if (turn !== generation) return;
+  homeLoading = false;
   render();
 }
 
+const virtualIsPaused = (device, rules = automations) => rules?.some(rule => rule.virtual_device_id === device.id && !rule.enabled) ?? false;
 function reportedState(device) {
+  if (isVirtual(device)) {
+    if (virtualIsPaused(device)) return 'Paused';
+    if (device.reachable !== true) return 'Unknown · Not confirmed';
+    if (typeof device.on !== 'boolean') return 'Mixed';
+    return device.on ? 'Confirmed on' : 'Confirmed off';
+  }
   const seen = new Date(device.last_seen_at);
   const reported = Number.isNaN(seen.valueOf()) ? 'Last reported state' : `Last reported ${seen.toLocaleString()}`;
   return device.reachable === false ? `Not confirmed · ${reported}` : reported;
@@ -348,19 +373,23 @@ function reportedState(device) {
 
 let readingStatus = false;
 let controlRevision = 0;
-const mayReadStatus = () => profile && !document.hidden && !mutation && !homeLoading && !wizard.open && ['home', 'devices'].includes(page) && devices?.some(device => device.provider === 'kasa');
+const mayReadStatus = () => profile && !document.hidden && !mutation && !homeLoading && !automationLoading && !wizard.open && ['home', 'devices'].includes(page) && devices?.some(device => device.provider === 'kasa' || isVirtual(device));
 async function readStatus() {
   if (readingStatus || !mayReadStatus()) return;
   const turn = generation, before = devices, revision = controlRevision;
   readingStatus = true;
   try {
     const rows = await api('devices');
+    const rules = Array.isArray(rows) && rows.some(isVirtual) ? await readAutomationRules() : automations;
     if (turn !== generation || devices !== before || revision !== controlRevision || !mayReadStatus() || !Array.isArray(rows)) return;
     const latest = rows.filter(isReal);
+    const previousRules = automations;
+    automations = rules;
     devices = latest;
     if (latest.length !== before.length || latest.some((next, i) => {
       const prev = before[i];
-      return ['id', 'on', 'reachable', 'room', 'name', 'kind', 'provider', 'model', 'outlet'].some(key => prev[key] !== next[key]);
+      return (isVirtual(next) && virtualIsPaused(next, rules) !== virtualIsPaused(next, previousRules)) ||
+        ['id', 'on', 'reachable', 'room', 'name', 'kind', 'provider', 'model', 'outlet', 'virtual'].some(key => prev[key] !== next[key]);
     })) render();
     else {
       const byId = new Map(latest.map(device => [device.id, device]));
@@ -379,11 +408,15 @@ setInterval(readStatus, 5000);
 document.addEventListener('visibilitychange', readStatus);
 
 function deviceRow(device) {
-  const sub = [device.outlet ? `Outlet ${device.outlet}` : kind(device), provider(device), device.model].filter(Boolean).join(' · ');
+  const virtual = isVirtual(device);
+  const sub = virtual ? 'Virtual synchronized device' : [device.outlet ? `Outlet ${device.outlet}` : kind(device), provider(device), device.model].filter(Boolean).join(' · ');
   const disabled = !!mutation || homeLoading;
   const refreshButton = sources.some(source => source.id === device.provider) ? `<button type="button" class="ghost icon" data-refresh-device="${escape(device.id)}" aria-label="Refresh ${escape(device.name)}" title="Refresh device state" aria-disabled="${disabled}">${icon('refresh')}</button>` : '';
-  const powerButton = typeof device.on === 'boolean' ? `<button type="button" class="power" data-power="${escape(device.id)}" aria-label="Power for ${escape(device.name)} (last reported)" aria-pressed="${device.on}" aria-disabled="${disabled || device.reachable === false}">${icon('power')}${device.on ? 'On' : 'Off'}</button>` : '';
-  return `<div class="item"><span class="symbol">${icon(device.outlet || device.kind === 'plug' ? 'plug' : 'switch')}</span><div class="itemtext"><strong>${escape(device.name)}</strong><small>${escape(sub)}</small><small data-reported="${escape(device.id)}">${escape(reportedState(device))}</small></div><div class="device-actions">${refreshButton}${powerButton}</div></div>`;
+  const powerButton = virtual ? [true, false].map(on => {
+    const label = on ? 'On' : 'Off';
+    return `<button type="button" class="power" data-power="${escape(device.id)}" data-on="${on}" aria-label="Turn ${escape(device.name)} ${label.toLowerCase()}" aria-disabled="${disabled || !!automationPending || virtualIsPaused(device)}">${label}</button>`;
+  }).join('') : typeof device.on === 'boolean' ? `<button type="button" class="power" data-power="${escape(device.id)}" aria-label="Power for ${escape(device.name)} (last reported)" aria-pressed="${device.on}" aria-disabled="${disabled || device.reachable === false}">${icon('power')}${device.on ? 'On' : 'Off'}</button>` : '';
+  return `<div class="item${virtual ? ' virtual-device' : ''}"><span class="symbol">${icon(virtual ? 'sync' : device.outlet || device.kind === 'plug' ? 'plug' : 'switch')}</span><div class="itemtext"><strong>${escape(device.name)}</strong><small>${escape(sub)}</small><small data-reported="${escape(device.id)}">${escape(reportedState(device))}</small></div><div class="device-actions">${refreshButton}${powerButton}</div></div>`;
 }
 
 function roomGroups() {
@@ -409,12 +442,257 @@ function connections() {
   const cloud = devices.filter(device => device.provider === 'smartthings').length;
   return `<p><strong>TP-Link Kasa</strong></p><small>Local network · ${count(connected, 'connected device')}</small>${cloud ? `<p><strong>Samsung SmartThings</strong></p><small>Cloud · ${count(cloud, 'added device')}</small>` : ''}`;
 }
+const syncWords = /[\p{L}\p{N}][\p{L}\p{N}\p{M}]*/gu;
+const normalizeWord = word => word.normalize('NFD').replace(/\p{M}/gu, '').toLowerCase();
+const wordsIn = value => (value.match(syncWords) ?? []).map(normalizeWord);
+
+function wordMatches(query, word) {
+  if (word.includes(query)) return true;
+  if (query.length < 4 || Math.abs(query.length - word.length) > 1) return false;
+  let i = 0;
+  while (i < query.length && query[i] === word[i]) i++;
+  if (query.length > word.length) return query.slice(i + 1) === word.slice(i);
+  if (query.length < word.length) return query.slice(i) === word.slice(i + 1);
+  return query.slice(i + 1) === word.slice(i + 1) ||
+    (query[i] === word[i + 1] && query[i + 1] === word[i] && query.slice(i + 2) === word.slice(i + 2));
+}
+
+function highlighted(value, query) {
+  let html = '', cursor = 0;
+  for (const {0:original, index} of value.matchAll(syncWords)) {
+    html += escape(value.slice(cursor, index));
+    cursor = index + original.length;
+    const normalized = normalizeWord(original);
+    const ranges = [];
+    for (const term of query) {
+      if (!wordMatches(term, normalized)) continue;
+      if (!normalized.includes(term) || original.length !== normalized.length) {
+        ranges.push([0, original.length]);
+      } else {
+        for (let i = normalized.indexOf(term); i >= 0; i = normalized.indexOf(term, i + term.length)) ranges.push([i, i + term.length]);
+      }
+    }
+    let offset = 0, end = 0;
+    for (const [start, stop] of ranges.sort((a, b) => a[0] - b[0])) {
+      if (start < end) { end = Math.max(end, stop); continue; }
+      if (end > offset) html += `<mark>${escape(original.slice(offset, end))}</mark>`;
+      html += escape(original.slice(end, start));
+      offset = start;
+      end = stop;
+    }
+    if (end > offset) html += `<mark>${escape(original.slice(offset, end))}</mark>`;
+    html += escape(original.slice(end));
+  }
+  return html + escape(value.slice(cursor));
+}
+
+const syncKinds = {plug:'plug', switch:'switch', light:'light'};
+function eligibleAutomationDevices(id) {
+  const occupied = new Set(automations.filter(rule => rule.id !== id).flatMap(rule => rule.device_ids));
+  return devices.filter(device => !device.virtual && ['kasa', 'smartthings'].includes(device.provider) && typeof device.on === 'boolean' &&
+    Object.hasOwn(syncKinds, device.kind) && !occupied.has(device.id));
+}
+
+function automationRows() {
+  const names = new Map((devices ?? []).map(device => [device.id, device.name]));
+  return automations.map(rule => {
+    const id = escape(rule.id);
+    const label = escape(rule.device_ids.map(id => names.get(id) ?? 'Unavailable device').join(', '));
+    const action = rule.enabled ? 'Pause' : 'Resume';
+    const locked = !!mutation || !!automationPending || homeLoading;
+    return `<div class="item"><span class="symbol">${icon('sync')}</span><div class="itemtext"><div class="automation-name"><strong>Device sync</strong><small class="automation-status${rule.enabled ? ' enabled' : ''}">${rule.enabled ? 'Enabled' : 'Paused'}</small></div><small>${label}</small>${rule.virtual_device_name ? `<small>Virtual device: ${escape(rule.virtual_device_name)}</small>` : ''}</div>${owner() ? `<div class="automation-actions"><button class="soft" type="button" data-toggle-automation="${id}" aria-label="${action} device sync for ${label}" aria-disabled="${locked}">${action}</button><button class="soft" type="button" data-edit-automation="${id}" aria-label="Edit device sync for ${label}" aria-disabled="${locked}">Edit</button></div>` : ''}</div>`;
+  }).join('');
+}
+
+const automationNotice = '<div class="automation-notice"><p id="automation-status" class="muted" role="status"></p><p id="automation-error" class="error" role="alert"></p><div class="automation-actions"><button class="soft" type="button" data-check-automation hidden>Check again</button><button class="soft" type="button" data-dismiss-automation hidden>Close without confirmation</button></div></div>';
+
+function renderAutomations() {
+  if (!automationDraft) {
+    const locked = !automations || automationLoading || !devices || homeLoading || !!automationPending || !!mutation;
+    view.innerHTML = `<section class="automations"><div class="pagehead"><div><h1 tabindex="-1">Automations</h1><p>Set up what Roost should do when something changes.</p></div>${owner() ? `<button class="primary" type="button" data-new-automation aria-disabled="${locked}">${icon('plus')}New automation</button>` : ''}</div>${
+      automationLoading ? '<p class="muted" role="status">Loading automations…</p>' : !automations ? '<button class="soft" type="button" data-retry-automations>Retry</button>' :
+      automations.length ? `<div class="panel automation-list">${automationRows()}</div>` :
+      `<div class="panel blank"><h2>No automations yet</h2>${owner() ? '<p class="muted">Create an automation to keep devices in sync.</p>' : ''}</div>`
+    }${automationNotice}</section>`;
+  } else {
+    if (!el('automation-form')) {
+      const draft = automationDraft;
+      view.innerHTML = `<section class="automations"><button class="link automation-back" type="button" data-back-automations>${icon('arrow')}Automations</button><div class="pagehead"><h1 tabindex="-1">${draft.id ? 'Edit device sync' : 'Sync devices'}</h1></div>
+        <form class="panel" id="automation-form" method="post">
+          <div class="automation-body"><fieldset class="device-picker" aria-labelledby="automation-devices-title"><legend><span class="device-heading"><span id="automation-devices-title">Devices</span><small id="selected-count" role="status"></small></span></legend>
+            <input id="device-filter" type="search" placeholder="Name, room, or type" aria-label="Search devices" aria-controls="automation-device-options" autocomplete="off" spellcheck="false" value="${escape(draft.query)}">
+            <div id="automation-device-options" class="device-options">${draft.options.map((device, i) => `<label class="device-option"><input type="checkbox" name="devices" value="${escape(device.id)}" aria-labelledby="automation-option-${i}"${draft.selected.has(device.id) ? ' checked' : ''}><span><strong id="automation-option-${i}"></strong><small></small></span></label>`).join('')}<p class="automation-filter-empty muted" hidden></p></div>
+          </fieldset><div><label class="virtual-option"><input type="checkbox" id="create-virtual" aria-controls="virtual-name-field"${draft.virtual ? ' checked' : ''}>Create virtual synchronized device</label>
+          <div id="virtual-name-field" hidden><input id="virtual-name" placeholder="Virtual device name" aria-label="Virtual device name" autocomplete="off" maxlength="64" value="${escape(draft.name)}"></div></div>
+          ${automationNotice}</div><footer class="automation-footer"><button class="soft" type="button" data-cancel-automation>Cancel</button><button class="primary" type="submit" data-save-automation>${draft.id ? 'Save changes' : 'Save automation'}</button></footer>
+        </form></section>`;
+      filterAutomationDevices();
+    }
+    updateAutomationEditor();
+  }
+  text('automation-status', automationPending && mutation === automationPending ? 'Checking the automation change…' : '');
+  text('automation-error', automationError);
+  view.querySelector('[data-check-automation]').hidden = !automationPending?.ack || !!mutation;
+  view.querySelector('[data-dismiss-automation]').hidden = !automationPending || !!mutation;
+}
+
+function filterAutomationDevices() {
+  const query = wordsIn(automationDraft.query);
+  let visible = 0;
+  view.querySelectorAll('.device-option').forEach((row, i) => {
+    const device = automationDraft.options[i];
+    const detail = `${roomFor(device)} · ${provider(device)} ${syncKinds[device.kind]}`;
+    const words = wordsIn(`${device.name} ${detail}`);
+    row.hidden = !query.every(part => words.some(word => wordMatches(part, word)));
+    if (row.hidden) return;
+    visible++;
+    row.querySelector('strong').innerHTML = highlighted(device.name, query);
+    row.querySelector('small').innerHTML = highlighted(detail, query);
+  });
+  const empty = view.querySelector('.automation-filter-empty');
+  empty.hidden = visible > 0;
+  empty.textContent = automationDraft.options.length ? 'No matching devices.' : 'No eligible devices.';
+}
+
+function updateAutomationEditor() {
+  const draft = automationDraft;
+  const locked = !!mutation || !!automationPending;
+  text('selected-count', `${draft.selected.size} selected`);
+  el('virtual-name-field').hidden = !draft.virtual;
+  el('virtual-name').disabled = locked || !draft.virtual;
+  el('virtual-name').required = draft.virtual;
+  el('create-virtual').disabled = el('device-filter').disabled = locked;
+  for (const button of view.querySelectorAll('[data-back-automations], [data-cancel-automation], [name=devices]')) button.disabled = locked;
+  view.querySelector('[data-save-automation]').disabled = locked || draft.selected.size < 2 || (draft.virtual && !draft.name.trim());
+}
+
+function editAutomation(rule) {
+  if (!owner() || mutation || automationPending || automationLoading || homeLoading || !automations || !devices) return;
+  const id = rule?.id;
+  const options = eligibleAutomationDevices(id);
+  automationDraft = {id, options, query:'', virtual:!!rule?.virtual_device_name, name:rule?.virtual_device_name ?? '',
+    selected:new Set(options.filter(device => rule?.device_ids.includes(device.id)).map(device => device.id))};
+  automationError = '';
+  render(true);
+}
+
+function leaveAutomationEditor() {
+  const id = automationDraft?.id;
+  automationDraft = null;
+  automationError = '';
+  render(true);
+  const buttons = [...view.querySelectorAll('[data-new-automation], [data-edit-automation]')];
+  buttons.find(button => id ? button.dataset.editAutomation === id : button.hasAttribute('data-new-automation'))?.focus();
+}
+
+const validKey = value => typeof value === 'string' && value.length > 0;
+const validRule = row => row && validKey(row.id) && Array.isArray(row.device_ids) && row.device_ids.length >= 2 &&
+  row.device_ids.every(validKey) && new Set(row.device_ids).size === row.device_ids.length && typeof row.enabled === 'boolean' &&
+  ((row.virtual_device_name === null && row.virtual_device_id === null) || (validKey(row.virtual_device_name) && validKey(row.virtual_device_id)));
+
+async function readAutomationRules() {
+  const rows = await api('automations');
+  if (!Array.isArray(rows) || !rows.every(validRule) || new Set(rows.map(row => row.id)).size !== rows.length) {
+    throw new Error('The server returned an invalid automation list.');
+  }
+  return rows;
+}
+
+async function automationSnapshot() {
+  const [rows, deviceRows] = await Promise.all([readAutomationRules(), api('devices')]);
+  if (!Array.isArray(deviceRows)) throw new Error('The server returned an invalid device list.');
+  return [rows, deviceRows.filter(isReal)];
+}
+
+async function loadAutomations(focus = false) {
+  if (automationLoading || mutation || automationPending || automationDraft || !profile) return;
+  const turn = generation, revision = controlRevision;
+  automationLoading = true;
+  automationError = '';
+  render(focus);
+  try {
+    const snapshot = await automationSnapshot();
+    if (turn === generation) {
+      automations = snapshot[0];
+      if (!mutation && revision === controlRevision) devices = snapshot[1];
+    }
+  } catch (e) {
+    if (turn !== generation) return;
+    if (e.status === 401) return refresh(true);
+    automations = null;
+    automationError = `Could not load automations. ${message(e)}`;
+  } finally {
+    if (turn === generation) { automationLoading = false; render(); }
+  }
+}
+
+function sameRule(row, expected) {
+  return row.enabled === expected.enabled && row.virtual_device_name === expected.virtual_device_name &&
+    row.device_ids.length === expected.device_ids.length && expected.device_ids.every(id => row.device_ids.includes(id));
+}
+
+async function saveAutomation(write) {
+  if (!owner() || page !== 'automations' || mutation || automationLoading || homeLoading) return;
+  if (write ? automationPending : !automationPending?.ack) return;
+  const turn = generation;
+  const operation = write ?? automationPending;
+  automationPending = operation;
+  mutation = operation;
+  controlRevision++;
+  let verified = false;
+  automationError = '';
+  render();
+  try {
+    if (write) {
+      const response = await api(write.id ? `automations/${encodeURIComponent(write.id)}` : 'automations', write.id ? 'PUT' : 'POST', write.body);
+      if (turn !== generation) return;
+      if (!validRule(response) || (write.id && write.id !== response.id) || !sameRule(response, write.body)) {
+        throw new Error('The server did not return the expected automation.');
+      }
+      operation.ack = response;
+    }
+    const [rows, deviceRows] = await automationSnapshot();
+    if (turn !== generation) return;
+    const record = rows.find(row => row.id === operation.ack.id);
+    if (!record || !sameRule(record, operation.body) || record.virtual_device_id !== operation.ack.virtual_device_id) {
+      throw new Error('The saved automation did not match the list.');
+    }
+    const virtual = deviceRows.find(device => device.id === record.virtual_device_id);
+    if ((record.virtual_device_id && (!virtual || !isVirtual(virtual) || virtual.name !== record.virtual_device_name)) ||
+        (operation.previousVirtualId && operation.previousVirtualId !== record.virtual_device_id && deviceRows.some(device => device.id === operation.previousVirtualId))) {
+      throw new Error('The virtual device list did not match the saved automation.');
+    }
+    automations = rows;
+    devices = deviceRows;
+    automationPending = null;
+    verified = true;
+  } catch (e) {
+    if (turn !== generation) return;
+    if (e.status === 401) return refresh(true);
+    const rejected = write && !operation.ack && e.hasServerError && [400, 403, 404, 409, 422].includes(e.status);
+    if (rejected) automationPending = null;
+    automationError = rejected ? message(e) : `Could not confirm the automation change. ${message(e)}`;
+  } finally {
+    if (turn === generation) {
+      mutation = null;
+      if (verified && automationDraft) {
+        if (page === 'automations') leaveAutomationEditor();
+        else { automationDraft = null; render(); }
+      } else {
+        render();
+        if (page === 'automations' && automationPending) view.querySelector(automationPending.ack ? '[data-check-automation]' : '[data-dismiss-automation]').focus();
+      }
+    }
+  }
+}
+
 function render(focus = false) {
   if (!profile) return;
   const previous = document.activeElement;
-  const keys = ['power', 'refreshDevice', 'tab', 'open', 'retryHome', 'connect'];
+  const keys = ['power', 'refreshDevice', 'tab', 'open', 'retryHome', 'connect', 'toggleAutomation', 'newAutomation', 'editAutomation', 'retryAutomations'];
   const active = view.contains(previous) && keys.find(key => Object.hasOwn(previous.dataset, key));
   const activeValue = active && previous.dataset[active];
+  const activeOn = active === 'power' ? previous.dataset.on : undefined;
   const headingFocused = view.querySelector('h1') === previous;
   for (const button of document.querySelectorAll('[data-page]')) {
     if (button.dataset.page === page) button.setAttribute('aria-current', 'page');
@@ -444,6 +722,7 @@ function render(focus = false) {
     `<div class="cols"><div>${roomContent}</div><aside class="right"><section class="panel"><div class="sidehead"><h2>Scenes</h2></div><div class="sidebody">${savedScenes()}</div></section><section class="panel"><div class="sidehead"><h2>Connections</h2></div><div class="sidebody">${connections()}<div><button type="button" class="link" data-connect>Manage integrations →</button></div></div></section></aside></div>`;
   else if (page === 'devices') view.innerHTML = header('Household', 'Devices', 'All connected devices in your home, grouped by room.', devices?.length ? addButton() : '') + `<div class="narrow">${roomContent}</div>`;
   else if (page === 'scenes') view.innerHTML = header('Household', 'Scenes', 'View the household’s saved scenes.') + `<section class="panel settingsbody narrow"><h2>Saved scenes</h2>${savedScenes()}</section>`;
+  else if (page === 'automations') renderAutomations();
   else view.innerHTML = header(owner() ? 'Owner workspace' : 'Household', 'Settings', 'Manage connections and household access.') +
     `<div class="narrow">
       <section class="panel version-panel" aria-labelledby="current-version"><h2 id="current-version">Current version</h2><span class="muted">${escape(buildVersion)}</span></section>
@@ -458,7 +737,7 @@ function render(focus = false) {
   } else if (headingFocused) {
     view.querySelector('h1').focus({preventScroll:true});
   } else if (active && !wizard.open) {
-    const equivalent = [...view.querySelectorAll('button')].find(button => button.dataset[active] === activeValue);
+    const equivalent = [...view.querySelectorAll('button')].find(button => button.dataset[active] === activeValue && button.dataset.on === activeOn);
     (equivalent || view.querySelector('h1')).focus();
   }
 }
@@ -472,23 +751,53 @@ function upsertDevices(updated) {
 async function control(button, check = false) {
   if (mutation || homeLoading || !devices) return;
   const target = devices.find(device => device.id === (check ? button.dataset.refreshDevice : button.dataset.power));
-  if (!target || (!check && target.reachable === false)) return;
+  if (!target) return;
+  const virtual = isVirtual(target);
+  const on = virtual ? button.dataset.on === 'true' : !target.on;
+  if (virtual ? (automationPending || virtualIsPaused(target) || !['true', 'false'].includes(button.dataset.on)) : (!check && target.reachable === false)) return;
   const id = encodeURIComponent(target.id);
   const turn = generation;
   controlRevision++;
   mutation = target;
+  let virtualReadback = false;
   text('home-error'); text('home-status', `Contacting ${target.name}…`);
   render();
   try {
-    const data = check ? await api(`devices/${id}/refresh`, 'POST') : await api(`devices/${id}`, 'PATCH', {on: !target.on});
+    const data = check ? await api(`devices/${id}/refresh`, 'POST') : await api(`devices/${id}`, 'PATCH', {on});
     if (turn !== generation) return;
-    if (!isReal(data) || data.id !== target.id || typeof data.on !== 'boolean') throw new Error('The server could not confirm the device state. Try refreshing it.');
-    upsertDevices([data]);
-    text('home-status', `${target.name}: ${data.on ? 'On' : 'Off'}.`);
+    if (virtual) {
+      const rows = await api('devices');
+      if (turn !== generation) return;
+      if (!Array.isArray(rows)) throw new Error('The server returned an invalid device list.');
+      devices = rows.filter(isReal);
+      virtualReadback = true;
+      const match = devices.find(device => device.id === target.id);
+      if (!data || !isVirtual(data) || data.id !== target.id || data.on !== on ||
+          !match || !isVirtual(match) || match.reachable !== true || match.on !== on) {
+        throw new Error('The server could not confirm the synchronized state.');
+      }
+    } else {
+      if (!data || !isReal(data) || data.id !== target.id || typeof data.on !== 'boolean') throw new Error('The server could not confirm the device state. Try refreshing it.');
+      upsertDevices([data]);
+      // A physical command may also change its synchronized peers.
+      if (!check) {
+        const rows = await api('devices').catch(error => { if (error.status === 401) throw error; });
+        if (turn !== generation) return;
+        if (Array.isArray(rows)) devices = rows.filter(isReal);
+      }
+    }
+    if (['home', 'devices'].includes(page)) text('home-status', `${target.name}: ${data.on ? 'On' : 'Off'}.`);
   } catch (e) {
     if (turn !== generation) return;
     if (e.status === 401) return refresh(true);
-    text('home-status'); text('home-error', `${target.name}: ${message(e)}`);
+    if (virtual && !virtualReadback) {
+      const latest = await api('devices').catch(error => error);
+      if (turn !== generation) return;
+      if (latest?.status === 401) return refresh(true);
+      if (Array.isArray(latest)) devices = latest.filter(isReal);
+      else if (devices) devices = devices.map(device => device.id === target.id ? {...device, on:undefined, reachable:false} : device);
+    }
+    if (['home', 'devices'].includes(page)) { text('home-status'); text('home-error', `${target.name}: ${message(e)}`); }
   } finally {
     if (turn === generation) { mutation = null; render(); }
   }
@@ -807,9 +1116,11 @@ async function importSelected() {
   if (wizard.querySelector('[data-import]').disabled) (wizard.querySelector('[data-rescan], [data-scan]') || el('wizard-title')).focus();
 }
 function openPage(next) {
+  if (!automationPending && !mutation) automationDraft = null;
   page = next;
   text('home-status'); text('home-error');
-  render(true);
+  if (page === 'automations' && !automationLoading && !automationPending && !mutation) loadAutomations(true);
+  else render(true);
 }
 
 wizard.addEventListener('cancel', event => {
@@ -883,6 +1194,40 @@ wizard.addEventListener('keydown', event => {
   }
   if (event.key === 'Enter' && event.target.id === 'address') { event.preventDefault(); checkAddress(); }
 });
+view.addEventListener('input', ({target}) => {
+  if (page !== 'automations' || !automationDraft || mutation || automationPending) return;
+  if (target.id === 'device-filter') {
+    automationDraft.query = target.value;
+    filterAutomationDevices();
+  } else if (target.id === 'virtual-name') {
+    automationDraft.name = target.value;
+    updateAutomationEditor();
+  }
+});
+view.addEventListener('change', ({target}) => {
+  if (page !== 'automations' || !automationDraft || mutation || automationPending) return;
+  if (target.id === 'create-virtual') automationDraft.virtual = target.checked;
+  else if (target.name === 'devices' && automationDraft.options.some(device => device.id === target.value)) {
+    if (target.checked) automationDraft.selected.add(target.value);
+    else automationDraft.selected.delete(target.value);
+  } else return;
+  updateAutomationEditor();
+});
+view.addEventListener('keydown', event => {
+  if (event.target.id === 'device-filter' && event.key === 'Enter' && !event.isComposing) event.preventDefault();
+});
+view.addEventListener('submit', event => {
+  if (event.target.id !== 'automation-form') return;
+  event.preventDefault();
+  const draft = automationDraft;
+  if (!draft || !owner() || mutation || automationPending) return;
+  const rule = automations.find(row => row.id === draft.id);
+  if (draft.id && !rule) return;
+  const device_ids = eligibleAutomationDevices(draft.id).filter(device => draft.selected.has(device.id)).map(device => device.id);
+  const virtual_device_name = draft.virtual ? draft.name.trim() : null;
+  if (device_ids.length < 2 || device_ids.length !== draft.selected.size || (draft.virtual && !virtual_device_name)) return;
+  saveAutomation({id:draft.id, previousVirtualId:rule?.virtual_device_id, body:{device_ids, enabled:rule?.enabled ?? true, virtual_device_name}});
+});
 document.addEventListener('click', event => {
   for (const picker of wizard.querySelectorAll('.picker[open]')) if (!picker.contains(event.target)) picker.open = false;
   const button = event.target.closest('button');
@@ -893,6 +1238,22 @@ document.addEventListener('click', event => {
   else if (has('connect')) { tab = 'integrations'; openPage('settings'); }
   else if (has('tab')) { tab = dataset.tab; render(); }
   else if (has('retryHome')) loadHome();
+  else if (has('retryAutomations')) loadAutomations();
+  else if (has('newAutomation')) editAutomation();
+  else if (has('editAutomation')) {
+    const rule = automations?.find(row => row.id === dataset.editAutomation);
+    if (rule) editAutomation(rule);
+  }
+  else if (has('toggleAutomation')) {
+    const rule = automations?.find(row => row.id === dataset.toggleAutomation);
+    if (rule) saveAutomation({id:rule.id, previousVirtualId:rule.virtual_device_id, body:{device_ids:rule.device_ids, enabled:!rule.enabled, virtual_device_name:rule.virtual_device_name}});
+  }
+  else if (has('checkAutomation')) saveAutomation();
+  else if (has('dismissAutomation') && !mutation && automationPending) {
+    automationDraft = automationPending = null;
+    loadAutomations(true);
+  }
+  else if ((has('backAutomations') || has('cancelAutomation')) && !mutation && !automationPending) leaveAutomationEditor();
   else if (has('power')) control(button);
   else if (has('refreshDevice')) control(button, true);
   else if (has('open')) openWizard(button);

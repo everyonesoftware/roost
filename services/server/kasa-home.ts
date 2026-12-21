@@ -23,7 +23,7 @@ type Binding = { key: string; address: string };
 type Connection = { id: string; name: string; model: string; kind: 'switch'; provider: 'kasa'; room: string; simulated: false; on: boolean; last_seen_at: string; outlet?: number; reachable?: boolean };
 type Session = { id: number; role: string };
 
-export function kasaHome(db: DatabaseSync, adapter: KasaAdapter, maintenanceActive?: () => boolean) {
+export function kasaHome(db: DatabaseSync, adapter: KasaAdapter, maintenanceActive?: () => boolean, unavailable?: (id: string) => void) {
   const binding = db.prepare("SELECT body FROM records WHERE kind='kasa-binding' AND id=?");
   const bindings = db.prepare("SELECT id,body FROM records WHERE kind='kasa-binding'");
   const homeDevice = db.prepare("SELECT body FROM records WHERE kind='device' AND id=?");
@@ -71,7 +71,10 @@ export function kasaHome(db: DatabaseSync, adapter: KasaAdapter, maintenanceActi
           const device = parse<Connection>(row.body);
           const verified = live.find(item => item.key === target.key && item.address === address);
           if (verified) update.run(encode({...device, on: verified.on, reachable: true, last_seen_at: new Date().toISOString()}), target.id);
-          else if (device.reachable !== false) update.run(encode({...device, reachable: false}), target.id);
+          else if (device.reachable !== false) {
+            update.run(encode({...device, reachable: false}), target.id);
+            unavailable?.(target.id);
+          }
         }
       }
     }
@@ -199,13 +202,23 @@ export function kasaHome(db: DatabaseSync, adapter: KasaAdapter, maintenanceActi
     try { id = decodeURIComponent(match[1]); }
     catch { throw new Problem(400, 'Invalid path'); }
     if (!idPattern.test(id)) return null;
-    const current = binding.get(id);
-    if (!current) return null;
+    if (!binding.get(id)) return null;
     const refresh = !!match[2];
     const method = refresh ? 'POST' : 'PATCH';
     if (req.method !== method) return new Response(null, { status: 405, headers: { Allow: method } });
     const on = !refresh ? (await jsonBody(req, ['on'])).on : undefined;
     if (!refresh && typeof on !== 'boolean') throw new Problem(422, 'Use a boolean power setting');
+    return json(await operate(id, on as boolean | undefined, async () => { await recheck(); }));
+  }
+
+  async function operate(id: string, on: boolean | undefined, guard: () => void | Promise<void>, expected?: boolean) {
+    async function check() {
+      await guard();
+      if (stopped || maintenanceActive?.()) throw new Problem(503, 'Roost is unavailable');
+    }
+    await check();
+    const current = binding.get(id);
+    if (!current || !idPattern.test(id)) throw new Problem(404, 'Device not found');
     const target = parse<Binding>(current.body);
     if (pending.has(target.address) || pending.size >= selectionLimit) throw new Problem(409, 'A device operation is already in progress');
     const row = homeDevice.get(id);
@@ -216,14 +229,28 @@ export function kasaHome(db: DatabaseSync, adapter: KasaAdapter, maintenanceActi
     if (background) background.superseded = true;
     try {
       let live: KasaCandidate;
-      try { live = typeof on === 'boolean' ? await adapter.power(target.address, target.key, on) : await adapter.read(target.address, target.key); }
-      catch { throw offline(); }
-      if (target.key !== live.key || target.address !== live.address) throw offline();
+      async function beforeWrite(current: boolean) {
+        await check();
+        if (expected !== undefined && current !== expected) throw new Problem(409, 'Device state changed during synchronization');
+      }
+      try { live = typeof on === 'boolean' ? await adapter.power(target.address, target.key, on, beforeWrite) : await adapter.read(target.address, target.key); }
+      catch (error) {
+        if (error instanceof Problem) throw error;
+        // A failed targeted read also breaks the group baseline, even if the
+        // background reader succeeds before the next automation round.
+        if (!(error instanceof KasaTcpCapacity)) unavailable?.(id);
+        throw offline();
+      }
+      await check();
+      if (target.key !== live.key || target.address !== live.address) {
+        unavailable?.(id);
+        throw offline();
+      }
       const confirmed = { ...device, on: live.on, reachable: true, last_seen_at: new Date().toISOString() };
       update.run(encode(confirmed), id);
       if (typeof on === 'boolean' && live.on !== on) throw offline();
-      return json(confirmed);
+      return confirmed;
     } finally { pending.delete(target.address); }
   }
-  return { route, stop };
+  return { route, stop, operate };
 }

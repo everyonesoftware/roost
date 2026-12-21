@@ -15,7 +15,7 @@ const idPattern = /^smartthings\.[a-f0-9]{32}$/;
 const roostId = (uuid: string) => 'smartthings.' + createHash('sha256').update(uuid).digest('hex').slice(0, 32);
 type Session = {id: number; role: string};
 type Recheck = () => Promise<Session>;
-type Grant = {token: string; controller: AbortController; expires: number; timer?: NodeJS.Timeout};
+type Grant = {token: string; controller: AbortController; expires: number; timer?: NodeJS.Timeout; retryAt?: number};
 type Scan = {id: string; owner: number; expires: number; devices: Map<string, string>};
 const notConnected = () => new Problem(503, 'Connect SmartThings with a valid personal access token and try again.');
 const unavailable = () => new Problem(503, 'SmartThings is unavailable. Check the connection and try again.');
@@ -28,16 +28,18 @@ function owner(session: Session) {
   if (session.role !== 'owner') throw new Problem(403, 'Only the owner can manage SmartThings');
 }
 
-export function smartThingsHome(db: DatabaseSync, outbound: typeof fetch, listenerPort: number, blocked: () => boolean) {
+export function smartThingsHome(db: DatabaseSync, outbound: typeof fetch, listenerPort: number, blocked: () => boolean, unavailableDevice?: (id: string) => void) {
   const binding = db.prepare("SELECT body FROM records WHERE kind='smartthings-binding' AND id=?");
   const device = db.prepare("SELECT body FROM records WHERE kind='device' AND id=?");
   const insert = db.prepare('INSERT INTO records(kind,id,body) VALUES(?,?,?)');
   const update = db.prepare("UPDATE records SET body=? WHERE kind='device' AND id=?");
   const pending = new Set<string>();
+  const samples = new Map<string, {on: boolean; updatedAt: number}>();
   let connection: Grant | undefined;
   let provisioning: Grant | undefined;
   let snapshot: Scan | undefined;
   let scanning = false, importing = false, stopped = false, disconnectVersion = 0;
+  let connectionEpoch = 0;
 
   function dispose(grant: Grant | undefined) {
     if (!grant) return;
@@ -49,6 +51,8 @@ export function smartThingsHome(db: DatabaseSync, outbound: typeof fetch, listen
     const old = connection;
     connection = undefined;
     snapshot = undefined;
+    connectionEpoch++;
+    samples.clear();
     dispose(old);
   }
   function active() {
@@ -81,12 +85,19 @@ export function smartThingsHome(db: DatabaseSync, outbound: typeof fetch, listen
   }
   async function upstream<T>(grant: Grant, action: () => Promise<T>, fallback: () => Problem): Promise<T> {
     sameGrant(grant);
+    const rateLimited = () => new Problem(503, 'SmartThings is rate limited. Try again later.');
+    if ((grant.retryAt ?? 0) > Date.now()) throw rateLimited();
     try { return await action(); }
     catch (err) {
       sameGrant(grant);
       if (!(err instanceof SmartThingsError)) throw err;
       if (err.status === 401) { disconnect(); throw notConnected(); }
       if (err.status === 403) throw new Problem(503, 'SmartThings denied the requested device permission. Check the token scopes.');
+      if (err.status === 429) {
+        const cooldown = Math.min(15 * 60_000, Math.max(60_000, err.resetMs ?? 0));
+        grant.retryAt = Math.max(grant.retryAt ?? 0, Date.now() + cooldown);
+        throw rateLimited();
+      }
       throw fallback();
     }
   }
@@ -224,25 +235,35 @@ export function smartThingsHome(db: DatabaseSync, outbound: typeof fetch, listen
   }
 
   async function control(req: Request, id: string, refresh: boolean, session: Session, recheck: Recheck) {
-    const target = record(binding.get(id)?.body)?.uuid;
-    if (typeof target !== 'string' || roostId(target) !== id) throw new Problem(404, 'Device not found');
-    enrolledRecord(id, target);
     const method = refresh ? 'POST' : 'PATCH';
     if (req.method !== method) return new Response(null, {status:405, headers:{Allow:method}});
     const on = refresh ? undefined : (await jsonBody(req, ['on'])).on;
     if (!refresh && typeof on !== 'boolean') throw new Problem(422, 'Use a boolean power setting');
-    await authorize(session, recheck, false);
+    return json(await operate(id, on as boolean | undefined, () => authorize(session, recheck, false)));
+  }
+
+  async function operate(id: string, on: boolean | undefined, guard: () => void | Promise<void>, observation = false, expected?: boolean) {
+    await guard();
+    const target = record(binding.get(id)?.body)?.uuid;
+    if (typeof target !== 'string' || roostId(target) !== id) throw new Problem(404, 'Device not found');
+    enrolledRecord(id, target);
     const grant = currentGrant();
     if (pending.has(id) || pending.size >= 8) throw new Problem(409, 'A device operation is already in progress');
     pending.add(id);
     try {
       const api = client(grant);
-      await upstream(grant, () => api.identity(target), unconfirmed);
+      if (!observation || typeof on === 'boolean') await upstream(grant, () => api.identity(target), unconfirmed);
       let sentAt: number | undefined;
       if (typeof on === 'boolean') {
+        if (expected !== undefined) {
+          const current = await upstream(grant, () => api.state(target), unconfirmed);
+          const last = samples.get(id);
+          if (current.on !== expected || current.updatedAt === undefined || current.updatedAt > Date.now() ||
+            (last && current.updatedAt < last.updatedAt)) throw new Problem(409, 'Device state changed during synchronization');
+        }
         // No asynchronous gap between the last permission/generation check
         // and dispatch, and exactly one command even if its result is uncertain.
-        await authorize(session, recheck, false);
+        await guard();
         enrolledRecord(id, target);
         sentAt = Date.now();
         await upstream(grant, () => api.command(target, on), unconfirmed);
@@ -259,13 +280,23 @@ export function smartThingsHome(db: DatabaseSync, outbound: typeof fetch, listen
           live = await upstream(grant, () => api.state(target), unconfirmed);
         }
       }
-      await authorize(session, recheck, false);
+      await guard();
       sameGrant(grant);
       if (api.signal.aborted || !confirms()) throw unconfirmed();
+      const last = samples.get(id);
+      const stamp = live.updatedAt;
+      if (observation && (stamp === undefined || stamp > Date.now() ||
+        (last && (stamp < last.updatedAt || (stamp === last.updatedAt && live.on !== last.on))))) throw unconfirmed();
+      if (stamp !== undefined && stamp <= Date.now() && (!last || stamp > last.updatedAt || (typeof on === 'boolean' && stamp === last.updatedAt))) {
+        samples.set(id, {on:live.on, updatedAt:stamp});
+      }
       const row = enrolledRecord(id, target);
       const confirmed = {...row, on:live.on, reachable:true, last_seen_at:new Date().toISOString()};
       update.run(encode(confirmed), id);
-      return json(confirmed);
+      return confirmed;
+    } catch (error) {
+      if (error instanceof Problem && error.status === 503) unavailableDevice?.(id);
+      throw error;
     } finally { pending.delete(id); }
   }
 
@@ -283,5 +314,5 @@ export function smartThingsHome(db: DatabaseSync, outbound: typeof fetch, listen
     catch { throw new Problem(400, 'Invalid path'); }
     return idPattern.test(id) ? control(req, id, !!match[2], session, recheck) : null;
   }
-  return {route, stop};
+  return {route, stop, operate, connected: () => !!active(), epoch: () => { active(); return connectionEpoch; }};
 }

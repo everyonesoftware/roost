@@ -4,6 +4,7 @@ import { request } from 'node:http';
 import { join, resolve } from 'node:path';
 import { test, type TestContext } from 'node:test';
 import { startServer } from './main.js';
+import type { KasaAdapter } from './kasa.js';
 
 const base = '/api/v1/integrations/smartthings';
 const connection = `${base}/connection`;
@@ -20,12 +21,12 @@ function latch() {
   return {ready, release};
 }
 
-async function fixture(t: TestContext, smartThingsFetch: typeof fetch) {
+async function fixture(t: TestContext, smartThingsFetch: typeof fetch, kasaAdapter?: KasaAdapter) {
   const scratch = process.env.ROOST_TEST_TMP ?? resolve('.test-data');
   mkdirSync(scratch, {recursive: true, mode: 0o700});
   const dir = mkdtempSync(join(scratch, 'smartthings-'));
   const dbPath = join(dir, 'private', 'roost.sqlite');
-  const options = {dbPath, port: 0, smartThingsFetch};
+  const options = {dbPath, port: 0, smartThingsFetch, kasaAdapter};
   let server: Awaited<ReturnType<typeof startServer>> | undefined;
   t.after(async () => { await server?.close(); rmSync(dir, {recursive: true, force: true}); });
   server = await startServer(options);
@@ -54,6 +55,187 @@ async function fixture(t: TestContext, smartThingsFetch: typeof fetch) {
     await server!.close(); server = undefined; server = await startServer(options);
   }};
 }
+
+test('sync groups persist, mirror physical and virtual changes, and can be paused by the owner', async t => {
+  const state = new Map([[plug, false], [second, false]]);
+  const writes: string[] = [];
+  const f = await fixture(t, async (input, init) => {
+    const url = new URL(String(input));
+    if (url.pathname === '/v1/devices') return Response.json({items:[leaf(plug), leaf(second, 'Hall switch')]});
+    const id = url.pathname.split('/')[3];
+    assert.ok(state.has(id));
+    if (url.pathname.endsWith('/commands')) {
+      const on = JSON.parse(String(init?.body)).commands[0].command === 'on';
+      state.set(id, on);
+      writes.push(`${id}:${on}`);
+      return Response.json({results:[{status:'ACCEPTED'}]});
+    }
+    if (url.pathname.endsWith('/status')) return Response.json({switch:{value:state.get(id) ? 'on' : 'off', timestamp:new Date().toISOString()}});
+    return Response.json(leaf(id));
+  });
+  const {call, owner, member} = f;
+  const automations = '/api/v1/automations';
+  await call(automations, 401);
+  await call(automations, 403, 'POST', {}, member);
+  await call(automations, 200, 'GET', undefined, member);
+  await call(connection, 200, 'POST', {token:fixtureToken}, owner);
+  const scan = (await call(`${base}/discover`, 200, 'POST', {}, owner)).data;
+  const device_ids = scan.devices.map(({id}: {id:string}) => id);
+  await call(`${base}/import`, 201, 'POST', {scan_id:scan.scan_id,devices:device_ids.map((id:string) => ({id,room:'Test'}))}, owner);
+  const draft = {device_ids, enabled:true, virtual_device_name:'Downstairs'};
+  await call(automations, 422, 'POST', {...draft, device_ids:[device_ids[0],device_ids[0]]}, owner);
+  const rule = (await call(automations, 201, 'POST', draft, owner)).data;
+  assert.deepEqual((await call(automations, 200, 'GET', undefined, member)).data, [rule]);
+  await call(automations, 409, 'POST', draft, owner);
+  assert.deepEqual(writes, [], 'saving must not operate devices');
+  await call(`${devices}/${device_ids[0]}`, 200, 'PATCH', {on:true}, member);
+  assert.deepEqual(writes, [`${plug}:true`,`${second}:true`]);
+  const virtual = async () => (await call(devices, 200, 'GET', undefined, member)).data.find(({id}: {id:string}) => id === rule.virtual_device_id);
+  assert.equal((await virtual()).on, true);
+  await call(`${devices}/${rule.virtual_device_id}`, 200, 'PATCH', {on:false}, member);
+  assert.equal((await virtual()).on, false);
+  assert.deepEqual(writes.slice(2).sort(), [`${plug}:false`,`${second}:false`].sort());
+  state.set(plug, true);
+  for (let attempt = 0; attempt < 96 && !state.get(second); attempt++) await new Promise(resolve => setTimeout(resolve, 250));
+  assert.equal(state.get(second), true, 'out-of-band change should mirror without any browser reads');
+  assert.deepEqual(writes.slice(4), [`${second}:true`]);
+  for (let attempt = 0; attempt < 20 && (await virtual()).on !== true; attempt++) await new Promise(resolve => setTimeout(resolve, 50));
+  assert.equal((await virtual()).on, true, 'wait for confirmed group readback before pausing');
+  await call(`${automations}/${rule.id}`, 403, 'PUT', {...draft,enabled:false}, member);
+  await call(`${automations}/${rule.id}`, 200, 'PUT', {...draft,enabled:false}, owner);
+  await call(`${devices}/${rule.virtual_device_id}`, 409, 'PATCH', {on:false}, member);
+  await call(`${devices}/${device_ids[0]}`, 200, 'PATCH', {on:false}, member);
+  assert.equal(state.get(second), true);
+  await f.restart();
+  const [saved] = (await call(automations, 200, 'GET', undefined, owner)).data;
+  assert.deepEqual(saved, {...rule,enabled:false});
+  assert.equal((await virtual()).on, undefined, 'mixed group has no confirmed binary state');
+});
+
+test('virtual controls serialize Kasa outlets on one host and never report partial power as confirmed', async t => {
+  const address = '192.168.23.3';
+  const outlets = [1,2,3].map(outlet => ({key:`outlet-${outlet}`, parentKey:'parent', outlet, address, kind:'switch' as const, model:'Fixture', name:`Outlet ${outlet}`, on:false}));
+  const writes: number[] = [];
+  let isolatedFailure = false;
+  const f = await fixture(t, async () => { throw Error('Unexpected cloud call'); }, {
+    async discover() { return outlets; },
+    async read(host,key) {
+      assert.equal(host,address);
+      return {...outlets.find(outlet => outlet.key === key)!};
+    },
+    async power(host,key,on) {
+      assert.equal(host,address);
+      const target = outlets.find(outlet => outlet.key === key)!;
+      writes.push(target.outlet);
+      if (isolatedFailure && target.outlet === 2) throw new Error('Unconfirmed');
+      target.on = on;
+      return {...target};
+    },
+  });
+  const {call, owner, member} = f;
+  const scan = (await call('/api/v1/integrations/kasa/discover', 200, 'POST', {}, owner)).data;
+  const device_ids = scan.devices.map(({id}:{id:string}) => id);
+  await call('/api/v1/integrations/kasa/import', 201, 'POST', {scan_id:scan.scan_id,devices:device_ids.map((id:string) => ({id,room:'Test'}))}, owner);
+  const rule = (await call('/api/v1/automations', 201, 'POST', {device_ids,enabled:true,virtual_device_name:'All outlets'}, owner)).data;
+  await call(`${devices}/${rule.virtual_device_id}`, 200, 'PATCH', {on:true}, member);
+  assert.deepEqual(writes,[1,2,3]);
+  isolatedFailure = true;
+  await call(`${devices}/${rule.virtual_device_id}`, 503, 'PATCH', {on:false}, member);
+  const list = (await call(devices, 200, 'GET', undefined, member)).data;
+  assert.deepEqual(outlets.map(outlet => outlet.on),[false,true,false]);
+  const group = list.find(({id}:{id:string}) => id === rule.virtual_device_id);
+  assert.equal(group.on,undefined);
+  assert.equal(group.reachable,false);
+});
+
+test('a failed Kasa refresh breaks the sync baseline even if the next poll succeeds', async t => {
+  const fixtures = [1,2].map(outlet => ({key:`refresh-${outlet}`, address:`192.168.25.${outlet}`, kind:'switch' as const, model:'Fixture', name:`Switch ${outlet}`, on:false}));
+  let failRead = false;
+  const writes: string[] = [];
+  const at = (address:string) => fixtures.find(device => device.address === address)!;
+  const f = await fixture(t, async () => { throw new Error('Unexpected cloud call'); }, {
+    async discover() { return fixtures; },
+    async readAll(address) { return [{...at(address)}]; },
+    async read(address) {
+      if (address === fixtures[0].address && failRead) throw new Error('Device unavailable');
+      return {...at(address)};
+    },
+    async power(address,_key,on,beforeWrite) {
+      const device = at(address);
+      await beforeWrite?.(device.on);
+      writes.push(device.key);
+      device.on = on;
+      return {...device};
+    },
+  });
+  const {call, owner, member} = f;
+  const scan = (await call('/api/v1/integrations/kasa/discover', 200, 'POST', {}, owner)).data;
+  const device_ids = scan.devices.map(({id}:{id:string}) => id);
+  await call('/api/v1/integrations/kasa/import', 201, 'POST', {scan_id:scan.scan_id,devices:device_ids.map((id:string) => ({id,room:'Test'}))}, owner);
+  const rule = (await call('/api/v1/automations', 201, 'POST', {device_ids,enabled:true,virtual_device_name:'Local switches'}, owner)).data;
+  const confirmed = (await call(`${devices}/${rule.virtual_device_id}`, 200, 'PATCH', {on:false}, member)).data;
+  writes.length = 0;
+  failRead = true;
+  await call(`${devices}/${device_ids[0]}/refresh`, 503, 'POST', undefined, member);
+  fixtures[0].on = true;
+  failRead = false;
+  let latest;
+  for (let attempt = 0; attempt < 80; attempt++) {
+    latest = (await call(devices, 200, 'GET', undefined, member)).data.find(({id}:{id:string}) => id === rule.virtual_device_id);
+    if (latest.reachable && latest.last_seen_at !== confirmed.last_seen_at) break;
+    await new Promise(resolve => setTimeout(resolve,100));
+  }
+  assert.equal(latest?.reachable,true);
+  assert.notEqual(latest.last_seen_at,confirmed.last_seen_at);
+  assert.deepEqual(writes,[],'the first recovery sample must not write to a peer');
+  assert.equal(latest.on,undefined,'the healthy group is still mixed');
+});
+
+test('a paused group cannot be enabled across an in-flight standalone power command', async t => {
+  const entered = latch(), release = latch();
+  const fixtures = [1,2].map(outlet => ({key:`standalone-${outlet}`, address:`192.168.24.${outlet}`, kind:'switch' as const, model:'Fixture', name:`Switch ${outlet}`, on:false}));
+  const f = await fixture(t, async () => { throw new Error('Unexpected cloud call'); }, {
+    async discover() { return fixtures; },
+    async read(address) { return {...fixtures.find(device => device.address === address)!}; },
+    async power(address, _key, on, check) {
+      entered.release();
+      await release.ready;
+      await check?.(false);
+      return {...fixtures.find(device => device.address === address)!,on};
+    },
+  });
+  const {call, owner, member} = f;
+  const scan = (await call('/api/v1/integrations/kasa/discover', 200, 'POST', {}, owner)).data;
+  const device_ids = scan.devices.map(({id}:{id:string}) => id);
+  await call('/api/v1/integrations/kasa/import', 201, 'POST', {scan_id:scan.scan_id,devices:device_ids.map((id:string) => ({id,room:'Test'}))}, owner);
+  const draft = {device_ids, enabled:false, virtual_device_name:null};
+  const rule = (await call('/api/v1/automations', 201, 'POST', draft, owner)).data;
+  const pending = call(`${devices}/${device_ids[0]}`, 200, 'PATCH', {on:true}, member);
+  try {
+    await entered.ready;
+    await call(`/api/v1/automations/${rule.id}`, 409, 'PUT', {...draft,enabled:true}, owner);
+  } finally {
+    release.release();
+    await pending;
+  }
+  await call(`/api/v1/automations/${rule.id}`, 200, 'PUT', {...draft,enabled:true}, owner);
+});
+
+test('a SmartThings rate limit stops further requests with the same connection', async t => {
+  let requests = 0;
+  let throttle = false;
+  const {call, owner} = await fixture(t, async () => {
+    requests++;
+    return throttle ? new Response(null, {status:429, headers:{'X-RateLimit-Reset':'60000'}}) : Response.json({items:[]});
+  });
+  await call(connection, 200, 'POST', {token:fixtureToken}, owner);
+  throttle = true;
+  const first = await call(`${base}/discover`, 503, 'POST', {}, owner);
+  const second = await call(`${base}/discover`, 503, 'POST', {}, owner);
+  assert.match(first.data.error, /rate limited/);
+  assert.deepEqual(second.data, first.data);
+  assert.equal(requests, 2, 'second scan must not contact a throttled provider');
+});
 
 test('SmartThings connection is owner-only and the validated PAT is process-local', async t => {
   let hits = 0;

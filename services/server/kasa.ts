@@ -16,7 +16,7 @@ export interface KasaAdapter {
   listNetworks?(): KasaNetwork[];
   read(address: string, key?: string): Promise<KasaCandidate>;
   readAll?(address: string): Promise<KasaCandidate[]>;
-  power(address: string, key: string, on: boolean): Promise<KasaCandidate>;
+  power(address: string, key: string, on: boolean, beforeWrite?: (current: boolean) => void | Promise<void>): Promise<KasaCandidate>;
 }
 
 const port = 9999;
@@ -351,13 +351,14 @@ export function createKasaAdapter(io: { connectTcp?: ConnectTcp; createUdpSocket
     return selected(await readAll(address), key);
   }
 
-  async function power(address: string, identity: unknown, on: boolean): Promise<KasaCandidate> {
+  async function power(address: string, identity: unknown, on: boolean, beforeWrite?: (current: boolean) => void | Promise<void>): Promise<KasaCandidate> {
     if (typeof identity !== "string" || !(identity.startsWith("\0[") ? identity.length <= 530 : validKey(identity))) throw new Error("Invalid Kasa device identity");
     const key = identity;
     if (typeof on !== "boolean") throw new Error("Invalid Kasa power state");
     // Never reconnect between verifying the intended device and writing to it.
     return withTcpSlot(() => withConnection(connect, address, async request => {
       const before = selected(candidates(await request(sysinfo), address), key);
+      if (beforeWrite) await beforeWrite(before.on);
       const command = { system: { set_relay_state: { state: on ? 1 : 0 } } };
       const reply = await request(before.childId ? { context: { child_ids: [before.childId] }, ...command } : command);
       const ack = fields(fields(fields(reply).system).set_relay_state);

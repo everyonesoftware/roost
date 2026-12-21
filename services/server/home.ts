@@ -216,7 +216,7 @@ function decodeId(segment: string): string {
   }
 }
 
-export async function routeHome(db: DatabaseSync, req: Request): Promise<Response | null> {
+export async function routeHome(db: DatabaseSync, req: Request, virtualDevices: () => unknown[] = () => []): Promise<Response | null> {
   const path = new URL(req.url).pathname;
   const { method } = req;
   const get = method === 'GET' || method === 'HEAD';
@@ -225,7 +225,7 @@ export async function routeHome(db: DatabaseSync, req: Request): Promise<Respons
     return method === 'HEAD' ? new Response(null, { status, headers: response.headers }) : response;
   };
   if (get && path === '/api/v1/integrations') return respond({ mode: 'simulation', providers });
-  if (get && path === '/api/v1/devices') return respond(list(db, 'device'));
+  if (get && path === '/api/v1/devices') return respond([...list(db, 'device'), ...virtualDevices()]);
   if (method === 'POST' && path === '/api/v1/devices') {
     const device = newDevice(await jsonBody(req, ['id', 'name', 'provider', 'kind']));
     save(db, 'device', device.id, device, true);

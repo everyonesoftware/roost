@@ -241,7 +241,8 @@ test('service starts the production listener, protects owner setup and preserves
   assert.equal((await first.call(setupPath, { ...owner, setup_code: firstGrant })).status, 403);
   const setup = randomBytes(32).toString('hex');
   const claim = { ...owner, setup_code: setup };
-  await writeGrant(setup, Date.now() - 1);
+  // The listener and test run in separate processes; don't use a 1 ms clock margin.
+  await writeGrant(setup, Date.now() - 60_000);
   assert.equal((await first.call(setupPath, claim)).status, 403);
   await writeFile(grantFile, '{');
   assert.equal((await first.call(setupPath, claim)).status, 403);

@@ -17,7 +17,7 @@ const required = new Set([
   'RoostService.exe', 'RoostTray.exe', 'SERVICE.md', 'service-install.ps1',
   'runtime/node.exe', 'runtime/LICENSE',
   'backend/service.mjs', 'backend/package.json', 'backend/package-lock.json',
-  'backend/main.js', 'backend/home.js', 'backend/http.js', 'backend/kasa-home.js', 'backend/kasa.js',
+  'backend/main.js', 'backend/automation-home.js', 'backend/home.js', 'backend/http.js', 'backend/kasa-home.js', 'backend/kasa.js',
   'backend/local-auth.js', 'backend/origins.js', 'backend/port.js', 'backend/storage.js',
   'backend/smartthings-home.js', 'backend/smartthings.js',
   'backend/web/accounts.html', 'backend/web/accounts.js', 'backend/web/accounts.css',

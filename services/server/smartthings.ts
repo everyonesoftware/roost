@@ -20,7 +20,7 @@ function device(value: unknown, token: string): Switch | undefined {
 
 // Keep provider error details, response bodies and fetch exceptions private.
 export class SmartThingsError extends Error {
-  constructor(readonly status?: number) { super('SmartThings request failed'); }
+  constructor(readonly status?: number, readonly resetMs?: number) { super('SmartThings request failed'); }
 }
 
 export function object(value: unknown): Record<string, unknown> | undefined {
@@ -79,7 +79,8 @@ export function smartThingsClient(outbound: typeof fetch, token: string, signal:
         });
         if (!res.ok || res.redirected || signal.aborted) {
           void res.body?.cancel().catch(() => {});
-          throw new SmartThingsError(res.status);
+          const reset = Number(res.headers.get('x-ratelimit-reset'));
+          throw new SmartThingsError(res.status, Number.isFinite(reset) && reset > 0 ? reset : undefined);
         }
         return boundedJson(res, signal);
       });

@@ -33,6 +33,14 @@ This connector supports compatible single-outlet Kasa plugs and switches and the
 
 In **Add devices → Integrations**, select **Samsung SmartThings**. Connect using a SmartThings personal access token with device read and execute permissions. Enter it only in Roost over private HTTPS or direct loopback HTTP. Roost keeps the token in memory; disconnecting or restarting clears it, and SmartThings tokens expire after 24 hours. Enrolled devices remain saved. This pilot uses Samsung's API over the internet, not LAN discovery, and supports the main on/off switch only. A command is shown as confirmed only after Roost reads back the requested state.
 
+## Synchronize on/off devices
+
+As the owner, open **Automations → New automation** and select at least two enrolled Kasa or SmartThings devices. Search by device name, room, type, or integration; checked devices stay selected when filtered out. A physical device can belong to only one group. To give household members one control for the group on **Home** and **Devices**, enable **Create virtual synchronized device** and give it a name. You can edit or pause the group from **Automations**. Unchecking the virtual option removes the group control, not the physical devices or the automation.
+
+Saving or resuming does not change device power. Roost takes an initial reading, then mirrors confirmed changes without needing an open browser. Kasa-only groups are checked about every five seconds; groups containing SmartThings around every fifteen seconds when connected. After a restart, reconnect SmartThings to resume checking cloud devices. After a missed reading, Roost takes a new baseline rather than replaying old changes. If devices report conflicting changes in the same round, Roost does not choose a winner.
+
+Group power commands are not atomic: an unreachable member can leave the group partly changed. Roost confirms each write separately and reports group power only when its members agree. Use synchronization for non-critical loads, not for safety equipment.
+
 ## Local accounts
 
 ### Deploy with Docker on Linux
@@ -104,6 +112,8 @@ Requests with a JSON body use `Content-Type: application/json`. Successful mutat
 | `POST` | `/api/v1/integrations/smartthings/discover`, `/api/v1/integrations/smartthings/import` | Owner only; same scan and import shapes as Kasa, with `{}` for account discovery |
 | `PATCH` | `/api/v1/devices/{id}` | Change simulated settings or set physical switch power with `{"on":true}` / `{"on":false}` |
 | `POST` | `/api/v1/devices/{id}/refresh` | Recheck a physical switch's power state |
+| `GET` | `/api/v1/automations` | List synchronization groups for the household |
+| `POST`, `PUT` | `/api/v1/automations`, `/api/v1/automations/{id}` | Owner only; create or replace a group with `{device_ids, enabled, virtual_device_name}`. Use `null` for no virtual device. Returns the saved group with `id` and `virtual_device_id` (or `null`) |
 | `GET`, `PUT` | `/api/v1/dashboard` | Read or replace the ordered dashboard |
 | `GET` | `/api/v1/scenes` | List scenes |
 | `PUT` | `/api/v1/scenes/{id}` | Create or replace a scene |
@@ -116,6 +126,8 @@ Example device (`POST /api/v1/devices`):
 ```
 
 Device kinds: `thermostat`, `light`, `switch`, `lock`. Thermostat settings are `mode` (`heat`, `cool`, `auto`, `off`) and integer `setpoint_f`. The simulation accepts 45–90 °F; a physical adapter must define its own limits. On/off and lock state use boolean `on` (`true` means locked for a simulated lock).
+
+A virtual synchronization device is returned by `GET /api/v1/devices` with `virtual: true` and `provider: "roost"`. Set its power with the same `PATCH` used for physical switches. The `on` field is omitted if no common state is confirmed. A paused virtual device cannot be commanded; the physical switches can still be used independently.
 
 Example layout (`PUT /api/v1/dashboard`):
 

@@ -7,10 +7,14 @@ import { mkdtemp, readFile, rm } from 'node:fs/promises';
 import { createServer, request } from 'node:http';
 import { createServer as createHttpsServer } from 'node:https';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { join, resolve } from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { test } from 'node:test';
-import { startServer } from '../dist/main.js';
+import { pathToFileURL } from 'node:url';
+
+const dist = process.env.ROOST_TEST_DIST ? pathToFileURL(resolve(process.env.ROOST_TEST_DIST) + '/') : new URL('../dist/', import.meta.url);
+const { startServer } = await import(new URL('main.js', dist));
+const web = process.env.ROOST_TEST_WEB_SOURCE ? new URL('../services/server/web/', import.meta.url) : new URL('web/', dist);
 
 const executable = process.env.ROOST_TEST_BROWSER || [
   'C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe',
@@ -128,8 +132,7 @@ test('owner discovers Kasa and SmartThings independently and imports reviewed de
       if (paths.has(req.url)) {
         const ext = paths.get(req.url);
         res.writeHead(200, {'Content-Type': `text/${ext === 'js' ? 'javascript' : ext}`, 'Content-Security-Policy': csp});
-        const directory = process.env.ROOST_TEST_WEB_SOURCE ? 'services/server' : 'dist';
-        res.end(await readFile(new URL(`../${directory}/web/accounts.${ext}`, import.meta.url)));
+        res.end(await readFile(new URL(`accounts.${ext}`, web)));
         return;
       }
       const path = req.url.replace('/api/v1/', '');
@@ -482,6 +485,238 @@ test('compiled Roost lists and enrolls SmartThings over its real listener', {tim
   } finally {
     releaseConnect();
     releaseDiscover();
+    await server?.close();
+    await rm(scratch, {recursive:true, force:true, maxRetries:10, retryDelay:100}).catch(error => {
+      if (!['EBUSY','EPERM'].includes(error.code)) throw error;
+    });
+  }
+});
+
+test('Automations editor preserves fuzzy-filtered selections and verifies writes in Chromium', {timeout:30_000}, async () => {
+  const scratch = await mkdtemp(join(tmpdir(), 'roost-automations-ui-'));
+  const fixture = [
+    {...device, id:'hall', name:'Hall switch', kind:'switch', room:'Éntry'},
+    {...device, id:'stairs', name:'Stair switch', kind:'switch'},
+    {...device, id:'landing', name:'Landing light', kind:'light'},
+    {...device, id:'desk', name:'Desk switch', kind:'switch'},
+    {...device, id:'sensor', name:'Door sensor', kind:'sensor'},
+    {...device, id:'preview', name:'Preview plug', simulated:true},
+    {...device, id:'other-power', name:'Other virtual', kind:'switch', provider:'roost', virtual:true},
+  ];
+  const existing = {id:'existing', device_ids:['landing','desk'], enabled:false, virtual_device_name:null, virtual_device_id:null};
+  let role = 'owner', rule, virtualOn, omitReadback = true;
+  const writes = [];
+  const server = createServer(async (req, res) => {
+    const reply = (status, data, headers = {}) => res.writeHead(status, {'Content-Type':'application/json', ...headers}).end(JSON.stringify(data));
+    try {
+      if (paths.has(req.url)) {
+        const ext = paths.get(req.url);
+        const asset = await readFile(new URL(`accounts.${ext}`, web));
+        return res.writeHead(200, {'Content-Type':`text/${ext === 'js' ? 'javascript' : ext}`, 'Content-Security-Policy':csp}).end(asset);
+      }
+      const path = req.url.slice('/api/v1/'.length);
+      if (path === 'auth/sign-in') return reply(200, {}, {'X-Roost-Session':'automation-session'});
+      if (path === 'auth/setup') return reply(200, {needs_setup:false});
+      if (req.headers.authorization !== 'Bearer automation-session') return reply(401, {error:'Sign in required'});
+      if (path === 'auth/session') return reply(200, {role, username:'test-user'});
+      if (path === 'auth/sign-out') { role = 'member'; return res.writeHead(204).end(); }
+      if (path === 'accounts' || path === 'scenes') return reply(200, []);
+      const virtual = () => ({...device, id:'virtual-power', name:rule.virtual_device_name,
+        kind:'switch', provider:'roost', virtual:true, on:virtualOn, reachable:rule.enabled && virtualOn !== undefined});
+      if (req.method === 'GET') {
+        if (path === 'devices') return reply(200, [...fixture, ...(rule?.virtual_device_id ? [virtual()] : [])]);
+        if (path === 'automations') return reply(200, [existing, ...(rule ? [omitReadback ? {...rule, id:'wrong-id'} : rule] : [])]);
+      } else {
+        const chunks = [];
+        for await (const chunk of req) chunks.push(chunk);
+        const payload = JSON.parse(Buffer.concat(chunks).toString());
+        writes.push([req.method, path, payload]);
+        if (path === 'devices/virtual-power' && req.method === 'PATCH' && rule?.enabled) {
+          virtualOn = payload.on;
+          return reply(200, virtual());
+        }
+        if (role === 'owner' && ((req.method === 'POST' && path === 'automations') || (req.method === 'PUT' && path === 'automations/new-rule'))) {
+          rule = {id:'new-rule', ...payload, virtual_device_id:payload.virtual_device_name ? 'virtual-power' : null};
+          return reply(req.method === 'POST' ? 201 : 200, rule);
+        }
+      }
+      return reply(404, {error:'Unexpected fixture request'});
+    } catch (error) { return reply(500, {error:error.message}); }
+  });
+  try {
+    server.listen(0, '127.0.0.1');
+    await once(server, 'listening');
+    await withBrowser(join(scratch, 'browser'), async ({send, until, evaluate, waitFor, click, text, key}) => {
+      const signIn = async () => {
+        await waitFor('#auth-form');
+        await evaluate(`(() => { const form = document.querySelector('#auth-form'); form.elements.username.value='test-user'; form.elements.password.value='disposable browser password'; form.requestSubmit(); })()`);
+        await waitFor('#shell');
+      };
+      const fill = (selector, value) => evaluate(`(() => { const input = document.querySelector(${JSON.stringify(selector)}); input.focus(); input.value=${JSON.stringify(value)}; input.dispatchEvent(new Event('input', {bubbles:true})); })()`);
+      await send('Page.navigate', {url:`http://127.0.0.1:${server.address().port}`});
+      await signIn();
+      await click('[data-page=automations]');
+      await click('[data-new-automation][aria-disabled=false]');
+      await text('Sync devices');
+      assert.equal(await evaluate('document.activeElement.textContent'), 'Sync devices');
+      assert.equal(await evaluate(`document.querySelectorAll('#automation-form input:not([type=checkbox])').length`), 2);
+      assert.equal(await evaluate(`document.querySelector('#virtual-name').placeholder`), 'Virtual device name');
+      assert.equal(await evaluate(`document.querySelector('#virtual-name').getClientRects().length`), 0);
+      await send('Emulation.setDeviceMetricsOverride', {width:320, height:650, deviceScaleFactor:1, mobile:false});
+      assert.equal(await evaluate('document.documentElement.scrollWidth <= innerWidth'), true);
+      assert.equal(await evaluate(`(() => { const a = document.querySelector('.device-heading').children; return Math.abs(a[0].getBoundingClientRect().top-a[1].getBoundingClientRect().top) < 5; })()`), true);
+      assert.deepEqual(await evaluate(`[...document.querySelectorAll('[name=devices]')].map(input => input.value)`), ['hall','stairs']);
+      await fill('#device-filter', 'entry swtich');
+      assert.deepEqual(await evaluate(`[...document.querySelectorAll('.device-option:not([hidden]) mark')].map(mark => mark.textContent)`), ['switch','Éntry','switch']);
+      await click('[name=devices][value=hall]');
+      await fill('#device-filter', 'stair');
+      await key('Enter', 13);
+      assert.deepEqual(writes, []);
+      await click('[name=devices][value=stairs]');
+      await text('2 selected');
+      await fill('#device-filter', 'no results here');
+      await text('No matching devices.');
+      await text('2 selected');
+      await click('#create-virtual');
+      await fill('#virtual-name', 'Hall & Stairs');
+      await click('[data-save-automation]');
+      await waitFor('[data-check-automation]');
+      assert.deepEqual(writes, [['POST','automations',{device_ids:['hall','stairs'], enabled:true, virtual_device_name:'Hall & Stairs'}]]);
+      await text('Sync devices');
+      await text('Could not confirm the automation change');
+      omitReadback = false;
+      await click('[data-check-automation]');
+      await text('Virtual device: Hall & Stairs');
+      assert.equal(writes.length, 1);
+      await click('[data-toggle-automation="new-rule"]');
+      await until('Pause reflected in the exact row', () => evaluate(`document.querySelector('[data-toggle-automation="new-rule"]').textContent === 'Resume'`));
+      await click('[data-toggle-automation="new-rule"]');
+      await until('Resume reflected in the exact row', () => evaluate(`document.querySelector('[data-toggle-automation="new-rule"]').textContent === 'Pause'`));
+      await click('[data-edit-automation="new-rule"]');
+      await text('Edit device sync');
+      await text('2 selected');
+      await fill('#virtual-name', 'Hall controls');
+      await click('[data-save-automation]');
+      await text('Virtual device: Hall controls');
+      await click('[data-page=settings]');
+      await click('[data-tab=household]');
+      await click('#sign-out');
+      await signIn();
+      await click('[data-page=automations]');
+      await text('Virtual device: Hall controls');
+      assert.equal(await evaluate('!!document.querySelector("[data-new-automation], [data-edit-automation], [data-toggle-automation]")'), false);
+      await click('[data-page=devices]');
+      await text('Unknown · Not confirmed');
+      await waitFor('[data-power="virtual-power"][data-on=true][aria-disabled=false]');
+      await click('[data-power="virtual-power"][data-on=false]');
+      await text('Confirmed off');
+      assert.deepEqual(writes.at(-1), ['PATCH','devices/virtual-power',{on:false}]);
+    });
+  } finally {
+    if (server.listening) { server.closeAllConnections(); await new Promise(resolve => server.close(resolve)); }
+    await rm(scratch, {recursive:true, force:true, maxRetries:10, retryDelay:100}).catch(error => {
+      if (!['EBUSY','EPERM'].includes(error.code)) throw error;
+    });
+  }
+});
+
+test('compiled Roost creates device sync and confirms virtual power in Chromium', {timeout:30_000}, async () => {
+  const scratch = await mkdtemp(join(tmpdir(), 'roost-live-sync-ui-'));
+  const password = 'disposable browser switch sync password';
+  const outlets = [1, 2].map(outlet => ({
+    key:`outlet-${outlet}`, parentKey:'sync-parent', address:'192.168.23.3', outlet,
+    kind:'switch', name:`Fixture switch ${outlet}`, model:'Fixture outlet', on:false,
+  }));
+  const powerWrites = [];
+  const lookup = (host, key) => {
+    const item = outlets.find(item => item.key === key);
+    assert.equal(host, item?.address);
+    return item;
+  };
+  let server;
+  try {
+    server = await startServer({port:0, dbPath:join(scratch, 'private', 'roost.sqlite'), kasaAdapter:{
+      async discover() { return outlets.map(item => ({...item})); },
+      async read(host, key) { return {...lookup(host, key)}; },
+      async power(host, key, on) {
+        const item = lookup(host, key);
+        item.on = on;
+        powerWrites.push([key, on]);
+        return {...item};
+      },
+    }});
+    const api = async (path, status, {method = 'GET', token, body} = {}) => {
+      const response = await fetch(`${server.url}/api/v1/${path}`, {method, signal:AbortSignal.timeout(5000),
+        headers:{...(token && {Authorization:`Bearer ${token}`}), ...(body && {'Content-Type':'application/json'})},
+        ...(body && {body:JSON.stringify(body)})});
+      assert.equal(response.status, status, `${method} ${path}`);
+      return response;
+    };
+    const owner = (await api('auth/setup', 201, {method:'POST', body:{username:'owner', password}})).headers.get('X-Roost-Session');
+    assert.ok(owner);
+    await api('accounts', 201, {method:'POST', token:owner, body:{username:'member', password}});
+    const scan = await (await api('integrations/kasa/discover', 200, {method:'POST', token:owner, body:{}})).json();
+    const device_ids = scan.devices.map(device => device.id);
+    assert.equal(device_ids.length, 2);
+    await api('integrations/kasa/import', 201, {method:'POST', token:owner,
+      body:{scan_id:scan.scan_id, devices:device_ids.map(id => ({id, room:'Unassigned'}))}});
+    const rules = async () => (await api('automations', 200, {token:owner})).json();
+    await withBrowser(join(scratch, 'browser'), async ({send, evaluate, waitFor, click, text, key}) => {
+      const signIn = async username => {
+        await waitFor('#auth-form');
+        await evaluate(`(() => { const form = document.querySelector('#auth-form'); form.elements.username.value=${JSON.stringify(username)}; form.elements.password.value=${JSON.stringify(password)}; form.requestSubmit(); })()`);
+        await waitFor('#shell');
+      };
+      const signOut = async () => {
+        await click('[data-page=settings]');
+        await click('[data-tab=household]');
+        await click('#sign-out');
+      };
+      await send('Page.navigate', {url:server.url});
+      await signIn('owner');
+      await click('[data-page=automations]');
+      await text('No automations yet');
+      await click('[data-new-automation][aria-disabled=false]');
+      for (const id of device_ids) await click(`[name=devices][value="${id}"]`);
+      await click('#create-virtual');
+      await evaluate(`(() => { const input = document.querySelector('#virtual-name'); input.focus(); input.value='All fixture switches'; input.dispatchEvent(new Event('input', {bubbles:true})); })()`);
+      await key('Enter', 13);
+      await text('Virtual device: All fixture switches');
+      const [rule] = await rules();
+      assert.ok(rule.id && rule.virtual_device_id);
+      assert.deepEqual([...rule.device_ids].sort(), [...device_ids].sort());
+      assert.deepEqual(powerWrites, []);
+      await signOut();
+      await signIn('member');
+      await click('[data-page=automations]');
+      await text('Virtual device: All fixture switches');
+      assert.equal(await evaluate('!!document.querySelector("[data-new-automation], [data-toggle-automation], [data-edit-automation]")'), false);
+      await click('[data-page=devices]');
+      const power = `[data-power="${rule.virtual_device_id}"][data-on=true][aria-disabled=false]`;
+      await waitFor(power);
+      await evaluate(`document.querySelector(${JSON.stringify(power)}).focus()`);
+      await key('Enter', 13);
+      await text('Confirmed on');
+      assert.equal(await evaluate('document.activeElement.dataset.on'), 'true');
+      assert.deepEqual(powerWrites, [['outlet-1', true], ['outlet-2', true]]);
+      await signOut();
+      await signIn('owner');
+      await click('[data-page=automations]');
+      await click(`[data-toggle-automation="${rule.id}"][aria-disabled=false]`);
+      await text('Paused');
+      assert.equal((await rules())[0].enabled, false);
+      await click('[data-page=devices]');
+      await waitFor(`[data-power="${rule.virtual_device_id}"][data-on=true][aria-disabled=true]`);
+      await click('[data-page=automations]');
+      await click(`[data-edit-automation="${rule.id}"][aria-disabled=false]`);
+      await click('#create-virtual');
+      await click('[data-save-automation]');
+      await waitFor(`[data-edit-automation="${rule.id}"]`);
+      assert.deepEqual(await rules(), [{...rule, enabled:false, virtual_device_name:null, virtual_device_id:null}]);
+      await click('[data-page=devices]');
+      assert.equal(await evaluate('!!document.querySelector(".virtual-device")'), false);
+    });
+  } finally {
     await server?.close();
     await rm(scratch, {recursive:true, force:true, maxRetries:10, retryDelay:100}).catch(error => {
       if (!['EBUSY','EPERM'].includes(error.code)) throw error;
