@@ -26,6 +26,7 @@ let devices = null;
 let scenes = null;
 let automations = null;
 let automationLoading = false;
+let automationEditor = null;
 let automationDraft = null;
 let automationPending = null;
 let automationError = '';
@@ -98,6 +99,7 @@ function resetView() {
   for (const id of ['fixed-urls', 'saved-urls', 'url-error']) text(id);
   profile = devices = scenes = mutation = null;
   automations = automationDraft = automationPending = null;
+  automationEditor = null;
   automationLoading = false;
   automationError = '';
   accountListLoaded = accountLoading = homeLoading = false;
@@ -142,7 +144,7 @@ async function refresh(focus = false) {
       text('role', roleName(current.role));
       el('access-area').hidden = true;
       el('shell').hidden = false;
-      loadHome(focus);
+      applyRoute(readRoute(), focus, true);
       return;
     }
     const status = await api('auth/setup');
@@ -308,6 +310,7 @@ el('sign-out').addEventListener('click', async () => {
     saveSignOut(context);
     ++generation;
     resetView();
+    writeRoute('', null, true);
     try { await revokeBrowserSession(context); await refresh(true); }
     catch (e) {
       text('error', signOutError(e));
@@ -320,6 +323,7 @@ el('sign-out').addEventListener('click', async () => {
     await api('auth/sign-out', 'POST', {});
     session = '';
     memberForm.reset();
+    writeRoute('', null, true);
     await refresh(true);
   } catch (e) { if (e.status === 401) await refresh(true); else text('home-error', message(e)); }
   finally { button.disabled = false; }
@@ -369,6 +373,8 @@ async function loadHome(focus = false) {
   if (turn !== generation) return;
   homeLoading = false;
   render();
+  if (deviceDetail && hasDeviceDetail(devices?.find(row => row.id === deviceDetail.id))) loadDeviceHistory();
+  if (page === 'automations' && !automations) loadAutomations();
 }
 
 const virtualIsPaused = (device, rules = automations) => rules?.some(rule => rule.virtual_device_id === device.id && !rule.enabled) ?? false;
@@ -528,7 +534,18 @@ function automationRows() {
 const automationNotice = '<div class="automation-notice"><p id="automation-status" class="muted" role="status"></p><p id="automation-error" class="error" role="alert"></p><div class="automation-actions"><button class="soft" type="button" data-check-automation hidden>Check again</button><button class="soft" type="button" data-dismiss-automation hidden>Close without confirmation</button></div></div>';
 
 function renderAutomations() {
-  if (!automationDraft) {
+  if (automationEditor !== null && !automationDraft && !automationLoading && !homeLoading && !mutation && !automationPending && automations && devices) {
+    const rule = automations.find(row => row.id === automationEditor);
+    if (rule || automationEditor === '') automationDraft = makeAutomationDraft(rule);
+  }
+  if (automationEditor !== null && (!automationDraft || (automationDraft.id ?? '') !== automationEditor)) {
+    view.innerHTML = header('Household', automationEditor ? 'Edit device sync' : 'Sync devices', '') +
+      `<button class="link automation-back" type="button" data-back-automations>${icon('arrow')}Automations</button>${
+        automationLoading || homeLoading || mutation ? '<p class="muted" role="status">Loading automations…</p>' :
+        !automations ? '<button class="soft" type="button" data-retry-automations>Retry</button>' :
+        !devices ? `<p class="muted">Could not load devices.</p>${retryHome}` :
+        !automationPending ? '<p class="muted">This automation is unavailable.</p>' : ''}${automationNotice}`;
+  } else if (automationEditor === null) {
     const locked = !automations || automationLoading || !devices || homeLoading || !!automationPending || !!mutation;
     view.innerHTML = `<section class="automations"><div class="pagehead"><div><h1 tabindex="-1">Automations</h1><p>Set up what Roost should do when something changes.</p></div>${owner() ? `<button class="primary" type="button" data-new-automation aria-disabled="${locked}">${icon('plus')}New automation</button>` : ''}</div>${
       automationLoading ? '<p class="muted" role="status">Loading automations…</p>' : !automations ? '<button class="soft" type="button" data-retry-automations>Retry</button>' :
@@ -589,21 +606,18 @@ function updateAutomationEditor() {
 
 function editAutomation(rule) {
   if (!owner() || mutation || automationPending || automationLoading || homeLoading || !automations || !devices) return;
+  navigate({page:'automations', editor:rule?.id ?? ''}, {parent:location.hash});
+}
+
+function makeAutomationDraft(rule) {
   const id = rule?.id;
   const options = eligibleAutomationDevices(id);
-  automationDraft = {id, options, query:'', virtual:!!rule?.virtual_device_name, name:rule?.virtual_device_name ?? '',
+  return {id, options, query:'', virtual:!!rule?.virtual_device_name, name:rule?.virtual_device_name ?? '',
     selected:new Set(options.filter(device => rule?.device_ids.includes(device.id)).map(device => device.id))};
-  automationError = '';
-  render(true);
 }
 
 function leaveAutomationEditor() {
-  const id = automationDraft?.id;
-  automationDraft = null;
-  automationError = '';
-  render(true);
-  const buttons = [...view.querySelectorAll('[data-new-automation], [data-edit-automation]')];
-  buttons.find(button => id ? button.dataset.editAutomation === id : button.hasAttribute('data-new-automation'))?.focus();
+  returnTo({page:'automations'});
 }
 
 const validKey = value => typeof value === 'string' && value.length > 0;
@@ -697,9 +711,13 @@ async function saveAutomation(write) {
     if (turn === generation) {
       mutation = null;
       if (verified && automationDraft) {
-        if (page === 'automations') leaveAutomationEditor();
+        if (page === 'automations' && automationEditor !== null && (automationDraft.id ?? '') === automationEditor) leaveAutomationEditor();
         else { automationDraft = null; render(); }
       } else {
+        if (!automationPending && automationDraft && (automationDraft.id ?? '') !== automationEditor) {
+          automationDraft = null;
+          if (automationEditor !== null) automationError = '';
+        }
         render();
         if (page === 'automations' && automationPending) view.querySelector(automationPending.ack ? '[data-check-automation]' : '[data-dismiss-automation]').focus();
       }
@@ -709,24 +727,19 @@ async function saveAutomation(write) {
 
 function openDeviceDetail(id) {
   if (deviceDetail || mutation || homeLoading || !['home', 'devices'].includes(page) || !hasDeviceDetail(devices?.find(device => device.id === id))) return;
-  deviceDetail = {id, days:1, history:null, error:'', pending:false, request:0};
-  text('home-status'); text('home-error');
-  render(true);
-  loadDeviceHistory();
+  navigate({page, id}, {parent:location.hash});
 }
 
 function leaveDeviceDetail() {
-  const id = deviceDetail?.id;
-  if (!id || mutation) return;
-  deviceDetail = null;
-  text('home-status'); text('home-error');
-  render(true);
-  [...view.querySelectorAll('[data-device-detail]')].find(button => button.dataset.deviceDetail === id)?.focus();
+  if (!deviceDetail || mutation) return;
+  returnTo({page});
 }
 
 function deviceDetailMarkup() {
   const device = devices?.find(row => row.id === deviceDetail.id);
   const back = `<button type="button" class="link automation-back" data-back-device aria-disabled="${!!mutation}">${icon('arrow')}Back to ${page === 'home' ? 'Home' : 'Devices'}</button>`;
+  if (!devices) return `${back}<div class="pagehead"><h1 tabindex="-1">Device</h1></div>${homeLoading ?
+    '<p class="muted" role="status">Loading device…</p>' : blank('Could not load devices', 'Try reading your device list again.', retryHome)}`;
   if (!hasDeviceDetail(device)) return `${back}<div class="pagehead"><h1 tabindex="-1">Device unavailable</h1></div>`;
   const appearance = iconChoice(device);
   return `${back}<div class="pagehead device-detail-heading"><div><h1 tabindex="-1">${escape(device.name)}</h1><p>${escape(device.outlet ? `Outlet ${device.outlet}` : kind(device))} · ${escape(roomFor(device))}</p></div></div>
@@ -895,7 +908,7 @@ function openDeviceDialog(id) {
   const target = devices?.find(device => device.id === id);
   if (!isManageableDevice(target)) return;
   controlRevision++;
-  deviceAction = {target, mode:'options', name:target.name, retry:false};
+  deviceAction = {target, mode:'options', name:target.name, retry:false, origin:location.hash};
   renderDeviceDialog();
   deviceDialog.showModal();
   deviceDialog.querySelector('[data-rename-device]').focus();
@@ -906,7 +919,7 @@ function openDeviceEditor() {
   const target = devices?.find(device => device.id === deviceDetail.id);
   if (!hasDeviceDetail(target)) return;
   controlRevision++;
-  deviceAction = {target, mode:'metadata', name:target.name, room:roomFor(target), icon:iconChoice(target), retry:false};
+  deviceAction = {target, mode:'metadata', name:target.name, room:roomFor(target), icon:iconChoice(target), retry:false, origin:location.hash};
   renderDeviceDialog();
   deviceDialog.showModal();
   el('device-name').select();
@@ -959,9 +972,18 @@ function renderDeviceDialog(error = '') {
 
 const validDeviceRow = row => row && validKey(row.id) && validKey(row.name) && validKey(row.provider) && validKey(row.kind) && typeof row.simulated === 'boolean';
 
+function showDeviceChangeError(state, error) {
+  render();
+  if (!state.retry && state.origin !== location.hash) {
+    closeDeviceDialog(false);
+    text('home-error', error);
+    view.querySelector('h1')?.focus({preventScroll:true});
+  } else renderDeviceDialog(error);
+}
+
 async function changeDeviceMetadata(state, checking) {
   const {target} = state;
-  if (deviceDetail?.id !== target.id || !hasDeviceDetail(devices?.find(device => device.id === target.id))) return;
+  if (!checking && (deviceDetail?.id !== target.id || !hasDeviceDetail(devices?.find(device => device.id === target.id)))) return;
   if (!checking) {
     const normalize = value => value.replace(/^\p{White_Space}+|\p{White_Space}+$/gu, '');
     const name = normalize(el('device-name').value), room = normalize(el('device-room').value) || 'Unassigned';
@@ -1006,7 +1028,7 @@ async function changeDeviceMetadata(state, checking) {
     if (turn === generation) {
       mutation = null;
       if (verified) { render(); closeDeviceDialog(); }
-      else renderDeviceDialog(error);
+      else showDeviceChangeError(state, error);
     }
   }
 }
@@ -1015,7 +1037,7 @@ async function changeDevice(checking = false) {
   const state = deviceAction;
   if (!state || !owner() || mutation || state.mode === 'options' || state.retry !== checking) return;
   if (state.mode === 'metadata') return changeDeviceMetadata(state, checking);
-  if (page !== 'devices') return;
+  if (!checking && page !== 'devices') return;
   const {target, mode} = state;
   const removing = mode === 'remove';
   const virtual = isVirtual(target);
@@ -1101,7 +1123,7 @@ async function changeDevice(checking = false) {
         state.retry = false;
         render();
         closeDeviceDialog(true, removing);
-      } else renderDeviceDialog(error);
+      } else showDeviceChangeError(state, error);
     }
   }
 }
@@ -1373,6 +1395,7 @@ function manualMode(manual) {
 async function importSelected() {
   const current = flow;
   if (!owner() || !current || flowLocked()) return;
+  const origin = location.hash;
   const entries = activeChecks().flatMap(key => {
     const check = current.checks.get(key);
     if (!check?.scanId || !check.selected.size) return [];
@@ -1424,7 +1447,8 @@ async function importSelected() {
   }
   if (!errors.length) {
     closeWizard(false);
-    openPage('devices');
+    if (location.hash === origin && page !== 'devices') navigate({page:'devices'});
+    else render(true);
     text('home-status', `Added ${count(added, 'device')}.`);
     return;
   }
@@ -1435,14 +1459,83 @@ async function importSelected() {
   text('wizard-error', `${added ? `Added ${count(added, 'device')}. ` : ''}${errors.join(' ')}`);
   if (wizard.querySelector('[data-import]').disabled) (wizard.querySelector('[data-rescan], [data-scan]') || el('wizard-title')).focus();
 }
-function openPage(next) {
-  if (!automationPending && !mutation) automationDraft = null;
-  deviceDetail = null;
-  page = next;
-  text('home-status'); text('home-error');
-  if (page === 'automations' && !automationLoading && !automationPending && !mutation) loadAutomations(true);
-  else render(true);
+// Fragment routes keep reloads on the existing dashboard endpoint, including behind private proxies.
+const pages = ['home', 'devices', 'scenes', 'automations', 'settings'];
+function readRoute() {
+  const hash = location.hash;
+  if (!hash.startsWith('#/')) return {page:'home'};
+  const [page, section, item, ...extra] = hash.slice(2).split('/');
+  if (section === undefined && pages.includes(page)) return {page};
+  if (page === 'settings' && item === undefined && ['integrations', 'household', 'access'].includes(section)) return {page, tab:section};
+  if (page === 'automations' && section === 'new' && item === undefined) return {page, editor:''};
+  if (page === 'automations' && section === 'edit' && item && !extra.length) {
+    try { return {page, editor:decodeURIComponent(item)}; }
+    catch { return {page}; }
+  }
+  const encodedId = page === 'devices' && item === undefined ? section :
+    page === 'home' && section === 'devices' && !extra.length ? item : null;
+  if (encodedId) {
+    try { return {page, id:decodeURIComponent(encodedId)}; }
+    catch { /* Ignore malformed fragments. */ }
+  }
+  return {page:'home'};
 }
+
+function routeHash({page, tab, id, editor}) {
+  if (id) return `#/${page === 'home' ? 'home/devices' : 'devices'}/${encodeURIComponent(id)}`;
+  if (editor !== undefined) return editor ? `#/automations/edit/${encodeURIComponent(editor)}` : '#/automations/new';
+  if (page === 'home') return '';
+  return `#/${page}${tab && tab !== 'integrations' ? `/${tab}` : ''}`;
+}
+
+function writeRoute(hash, state, replace) {
+  if (location.hash !== hash) history[replace ? 'replaceState' : 'pushState'](state, '', location.pathname + location.search + hash);
+}
+
+function navigate(route, state = null, replace = false) {
+  writeRoute(routeHash(route), state, replace);
+  return applyRoute(route);
+}
+
+function returnTo(route) {
+  if (history.state?.parent === routeHash(route)) history.back();
+  else navigate(route, null, true);
+}
+
+function applyRoute(route, focus = true, initial = false) {
+  if (!profile) return;
+  const nextTab = route.tab === 'access' && (!owner() || !proxySettingsSupported) ? 'integrations' : route.tab ?? 'integrations';
+  const nextEditor = owner() ? route.editor ?? null : null;
+  const previousPage = page, previousId = deviceDetail?.id, previousEditor = automationEditor;
+  if (!initial && page === route.page && tab === nextTab && previousId === route.id && previousEditor === nextEditor) return;
+  if (wizard.open && !flowLocked()) closeWizard(false);
+  if (deviceDialog.open && mutation !== deviceAction && !deviceAction?.retry) closeDeviceDialog(false);
+  if (previousEditor !== nextEditor && !automationPending) {
+    automationDraft = null;
+    automationError = '';
+  }
+  page = route.page;
+  tab = nextTab;
+  automationEditor = nextEditor;
+  if (previousEditor !== nextEditor && el('automation-form')) view.replaceChildren();
+  deviceDetail = route.id ? {id:route.id, days:1, history:null, error:'', pending:false, request:0} : null;
+  text('home-status'); text('home-error');
+  if (initial) return loadHome(focus);
+  if (page === 'automations' && (!automations || previousPage !== page) && !homeLoading && !automationLoading && !automationPending && !mutation && !automationDraft) return loadAutomations(focus);
+  render(focus && (previousPage !== page || previousId !== route.id || previousEditor !== nextEditor));
+  if (deviceDetail && hasDeviceDetail(devices?.find(row => row.id === deviceDetail.id))) loadDeviceHistory();
+  if (previousPage === page && previousId && !deviceDetail) {
+    [...view.querySelectorAll('[data-device-detail]')].find(button => button.dataset.deviceDetail === previousId)?.focus();
+  }
+  if (page === 'automations' && previousEditor !== null && nextEditor === null) {
+    [...view.querySelectorAll('[data-new-automation], [data-edit-automation]')].find(button => previousEditor ?
+      button.dataset.editAutomation === previousEditor : button.hasAttribute('data-new-automation'))?.focus();
+  }
+}
+
+const restoreRoute = () => applyRoute(readRoute());
+window.addEventListener('popstate', restoreRoute);
+window.addEventListener('hashchange', restoreRoute);
 
 deviceDialog.addEventListener('cancel', event => {
   event.preventDefault();
@@ -1563,8 +1656,8 @@ document.addEventListener('click', event => {
   if (!button || button.disabled || button.getAttribute('aria-disabled') === 'true') return;
   const {dataset} = button;
   const has = key => Object.hasOwn(dataset, key);
-  if (has('page')) openPage(dataset.page);
-  else if (has('tab')) { tab = dataset.tab; render(); }
+  if (has('page')) navigate({page:dataset.page, ...(dataset.page === 'settings' && page === 'settings' && {tab})});
+  else if (has('tab')) navigate({page:'settings', tab:dataset.tab});
   else if (has('retryHome')) loadHome();
   else if (has('retryAutomations')) loadAutomations();
   else if (has('newAutomation')) editAutomation();
@@ -1579,6 +1672,7 @@ document.addEventListener('click', event => {
   else if (has('checkAutomation')) saveAutomation();
   else if (has('dismissAutomation') && !mutation && automationPending) {
     automationDraft = automationPending = null;
+    if (automationEditor !== null) leaveAutomationEditor();
     loadAutomations(true);
   }
   else if ((has('backAutomations') || has('cancelAutomation')) && !mutation && !automationPending) leaveAutomationEditor();
@@ -1593,9 +1687,8 @@ document.addEventListener('click', event => {
     else if (has('editVirtualGroup') && owner() && deviceAction.mode === 'options' && isVirtual(deviceAction.target) && !mutation) {
       const id = deviceAction.target.id;
       closeDeviceDialog(false);
-      page = 'automations';
       const turn = generation;
-      void loadAutomations(true).then(() => {
+      void Promise.resolve(navigate({page:'automations'})).then(() => {
         if (turn !== generation || page !== 'automations' || automationDraft) return;
         const rule = automations?.find(row => row.virtual_device_id === id);
         if (rule) editAutomation(rule);

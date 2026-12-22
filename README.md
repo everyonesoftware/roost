@@ -33,6 +33,8 @@ This connector supports compatible single-outlet Kasa plugs and switches and the
 
 Select a Kasa device on **Home** or **Devices** to see its integration, model, current state, and recorded state history for the last 24 hours or 7 days. Owners can use **Edit device** to change its name, room, or icon. These edits only affect Roost. History starts with observations made by this version; it does not reconstruct earlier activity.
 
+The dashboard updates the URL as you move between pages or open a device. Use your browser’s **Back** and **Forward** buttons to retrace those steps, or bookmark a page and reopen it after signing in.
+
 ## Remove a device
 
 As the owner, open **Devices** and use the menu next to an enrolled Kasa device. Removing a physical device does not switch it off, factory-reset it, or change the vendor account. It removes the device's history and its membership in any sync group. If fewer than two devices remain, Roost removes that group and its virtual device.

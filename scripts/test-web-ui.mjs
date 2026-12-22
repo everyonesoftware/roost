@@ -136,6 +136,48 @@ test('device detail shows recorded state and edits metadata back into Rooms', {t
       await until('Device detail and confirmed history', () => evaluate(`document.querySelector('#view h1').textContent==='Front Room Christmas Lights' && document.querySelector('[data-device-facts]')?.innerText.includes('TP-Link Kasa') && document.querySelector('[data-device-facts]')?.innerText.includes('HS105(US)') && document.querySelector('[data-history-content]')?.innerText.includes('Turned on')`));
       assert.equal(await evaluate(`document.activeElement.matches('#view h1')`), true);
       assert.equal(await evaluate(`document.querySelector('[data-history-content]').getBoundingClientRect().right < document.querySelector('[data-device-facts]').getBoundingClientRect().left`), true);
+      const homeDetail = `#/home/devices/${encodeURIComponent(id)}`;
+      const devicesDetail = `#/devices/${encodeURIComponent(id)}`;
+      const at = (hash, heading) => until(`Expected ${heading} at ${hash}`, () => evaluate(
+        `location.hash === ${JSON.stringify(hash)} && document.querySelector('#view h1')?.textContent === ${JSON.stringify(heading)}`));
+      const traverse = async (direction, hash, heading) => {
+        await evaluate(`history.${direction}()`);
+        await at(hash, heading);
+      };
+      assert.equal(await evaluate('location.hash'), homeDetail);
+      await traverse('back', '', 'Home');
+      assert.equal(await evaluate('document.activeElement.hasAttribute("data-device-detail")'), true);
+      await traverse('forward', homeDetail, 'Front Room Christmas Lights');
+      await click('[data-page=devices]');
+      await at('#/devices', 'Devices');
+      await click('[data-page=devices]');
+      await click('[data-device-detail]');
+      await at(devicesDetail, 'Front Room Christmas Lights');
+      await click('[data-page=scenes]');
+      await at('#/scenes', 'Scenes');
+      await click('[data-page=automations]');
+      await at('#/automations', 'Automations');
+      await click('[data-page=settings]');
+      await at('#/settings', 'Settings');
+      await click('[data-tab=household]');
+      await at('#/settings/household', 'Settings');
+      await traverse('back', '#/settings', 'Settings');
+      await waitFor('[data-tab=integrations][aria-pressed=true]');
+      await traverse('forward', '#/settings/household', 'Settings');
+      await waitFor('[data-tab=household][aria-pressed=true]');
+      await traverse('back', '#/settings', 'Settings');
+      await traverse('back', '#/automations', 'Automations');
+      await traverse('back', '#/scenes', 'Scenes');
+      await traverse('back', devicesDetail, 'Front Room Christmas Lights');
+      await traverse('back', '#/devices', 'Devices');
+      await traverse('back', homeDetail, 'Front Room Christmas Lights');
+      await send('Page.reload');
+      await waitFor('#auth-form');
+      assert.equal(await evaluate('location.hash'), homeDetail);
+      assert.equal(await evaluate('document.querySelector("#shell").hidden'), true);
+      await evaluate(`(() => { const form = document.querySelector('#auth-form'); form.elements.username.value='detail-owner'; form.elements.password.value=${JSON.stringify(password)}; form.requestSubmit(); })()`);
+      await at(homeDetail, 'Front Room Christmas Lights');
+      assert.equal(writes, 0, 'history navigation did not send a power command');
       await evaluate(`(() => { const select=document.querySelector('#device-history-range'); select.value='7'; select.dispatchEvent(new Event('change',{bubbles:true})); })()`);
       await until('Seven day history finished', () => evaluate(`document.querySelector('#device-history-range')?.value==='7' && document.querySelector('[data-history-content]')?.innerText.includes('Turned on')`));
       await click('[data-edit-device]');
@@ -143,6 +185,23 @@ test('device detail shows recorded state and edits metadata back into Rooms', {t
       await evaluate(`document.querySelector('#device-name').value='Discard this draft'`);
       await key('Escape', 27);
       assert.equal(await evaluate(`document.activeElement.matches('[data-edit-device]')`), true);
+      await click('[data-edit-device]');
+      await evaluate(`(() => {
+        const fetchReal = window.fetch;
+        window.fetch = (url, init) => {
+          if (!String(url).endsWith('/metadata') || init.method !== 'PUT') return fetchReal(url, init);
+          window.fetch = fetchReal;
+          return new Promise(resolve => { window.rejectEdit = () => resolve(Response.json({error:'Fixture rejected the edit'}, {status:409})); });
+        };
+      })()`);
+      await click('[data-confirm-device]');
+      await until('Device edit request held', () => evaluate('typeof window.rejectEdit === "function"'));
+      await traverse('back', '', 'Home');
+      await evaluate('window.rejectEdit()');
+      await until('Rejected edit closes when its device is no longer open', () => evaluate(`!document.querySelector('#device-dialog').open`));
+      assert.equal(await evaluate(`document.querySelector('[data-power]').getAttribute('aria-disabled')`), 'false');
+      assert.equal(await evaluate(`document.querySelector('[data-refresh-device]').getAttribute('aria-disabled')`), 'false');
+      await traverse('forward', homeDetail, 'Front Room Christmas Lights');
       await click('[data-edit-device]');
       await evaluate(`(() => { const get=id=>document.getElementById(id); get('device-name').value='  Front Room Tree  '; get('device-room').value='Front Room'; get('device-icon').value='tree'; get('device-icon').dispatchEvent(new Event('change',{bubbles:true})); })()`);
       assert.equal(await evaluate(`document.querySelector('[data-device-icon-preview] use').getAttribute('href')`), '#i-tree');
@@ -164,8 +223,10 @@ test('device detail shows recorded state and edits metadata back into Rooms', {t
       const saved = await (await request(`devices/${id}/metadata`, 200, token)).json();
       assert.deepEqual([saved.name, saved.room, saved.icon, saved.on], ['Front Room Tree', 'Front Room', 'tree', true]);
       assert.equal(writes, 0, 'editing did not send a power command');
+      await traverse('back', '', 'Home');
       await click('[data-check-device]');
-      await until('Saved device detail', () => evaluate(`!document.querySelector('#device-dialog').open && document.querySelector('#view h1').textContent==='Front Room Tree'`));
+      await until('Readback closes the editor and updates Home without replaying the save', () => evaluate(`!document.querySelector('#device-dialog').open && document.querySelector('[data-device-detail]')?.textContent.includes('Front Room Tree')`));
+      await traverse('forward', homeDetail, 'Front Room Tree');
       assert.equal(await evaluate('window.detailWrites'), 1);
       await resize(320, 650);
       assert.equal(await evaluate('document.documentElement.scrollWidth <= document.documentElement.clientWidth'), true);
@@ -174,6 +235,7 @@ test('device detail shows recorded state and edits metadata back into Rooms', {t
       await key('Escape', 27);
       await until('Device editor closed', () => evaluate(`!document.querySelector('#device-dialog').open`));
       await click('[data-back-device]');
+      await at('', 'Home');
       assert.deepEqual(await evaluate(`[document.querySelector('#view h1').textContent, document.activeElement.closest('.room').querySelector('h3').textContent, document.activeElement.querySelector('use').getAttribute('href')]`), ['Home', 'Front Room', '#i-tree']);
       await click('[data-page=devices]');
       await click('[data-device-detail]');
@@ -190,6 +252,15 @@ test('device detail shows recorded state and edits metadata back into Rooms', {t
       assert.equal(offline.last_seen_at, beforeOutage.last_seen_at);
       await until('Failed refresh is not confirmed', () => evaluate(`document.querySelector('[data-reported]').textContent.includes('Not confirmed') && document.querySelector('[data-power]').getAttribute('aria-disabled')==='true' && document.querySelector('[data-history-content]').innerText.includes('Not confirmed')`));
       assert.equal(writes, 1, 'only the explicit power click sent a command');
+      const missing = '#/devices/missing-device';
+      await evaluate(`location.hash = ${JSON.stringify(missing)}`);
+      await at(missing, 'Device unavailable');
+      const historyLength = await evaluate('history.length');
+      await click('[data-back-device]');
+      await at('#/devices', 'Devices');
+      assert.equal(await evaluate('history.length'), historyLength);
+      await evaluate(`location.hash = '#/devices/%'`);
+      await at('#/devices/%', 'Home');
     });
   } finally {
     await server?.close();
@@ -257,9 +328,12 @@ test('owner allows and removes a private HTTPS dashboard from Settings', {timeou
       })()`);
       await signIn();
       assert.equal(await evaluate('window.signInReferrerPolicy'), 'same-origin');
-      await send('Page.reload');
-      await waitFor('#shell');
       await settings();
+      await text('In use');
+      await send('Page.reload');
+      await until('Reload restores the signed-in Settings section', () => evaluate(
+        `location.hash === '#/settings/access' && window.signInReferrerPolicy === undefined &&
+         document.querySelector('[data-tab=access]')?.getAttribute('aria-pressed') === 'true'`));
       await text('In use');
       assert.equal(await evaluate('document.querySelectorAll("[data-remove-url]").length'), 0);
       await go(server.url);
@@ -813,6 +887,14 @@ test('Automations editor preserves fuzzy-filtered selections and verifies writes
       await click('[data-new-automation][aria-disabled=false]');
       await text('Sync devices');
       assert.equal(await evaluate('document.activeElement.textContent'), 'Sync devices');
+      assert.equal(await evaluate('location.hash'), '#/automations/new');
+      await fill('#device-filter', 'unsaved search');
+      await evaluate('history.back()');
+      await waitFor('[data-new-automation]');
+      assert.equal(await evaluate('location.hash'), '#/automations');
+      await evaluate('history.forward()');
+      await waitFor('#automation-form');
+      assert.equal(await evaluate('document.querySelector("#device-filter").value'), '');
       assert.equal(await evaluate(`document.querySelectorAll('#automation-form input:not([type=checkbox])').length`), 2);
       assert.equal(await evaluate(`document.querySelector('#virtual-name').placeholder`), 'Virtual device name');
       assert.equal(await evaluate(`document.querySelector('#virtual-name').getClientRects().length`), 0);
@@ -848,10 +930,30 @@ test('Automations editor preserves fuzzy-filtered selections and verifies writes
       await until('Resume reflected in the exact row', () => evaluate(`document.querySelector('[data-toggle-automation="new-rule"]').textContent === 'Pause'`));
       await click('[data-edit-automation="new-rule"]');
       await text('Edit device sync');
+      assert.equal(await evaluate('location.hash'), '#/automations/edit/new-rule');
       await text('2 selected');
       await fill('#virtual-name', 'Hall controls');
       await click('[data-save-automation]');
       await text('Virtual device: Hall controls');
+      assert.equal(await evaluate('location.hash'), '#/automations');
+      await click('[data-edit-automation="existing"]');
+      await click('[data-page=automations]');
+      await click('[data-edit-automation="new-rule"][aria-disabled=false]');
+      await evaluate(`(() => {
+        const fetchReal = window.fetch;
+        window.fetch = (url, init) => {
+          if (!String(url).endsWith('/automations/new-rule') || init.method !== 'PUT') return fetchReal(url, init);
+          window.fetch = fetchReal;
+          return new Promise(resolve => { window.rejectAutomation = () => resolve(Response.json({error:'Fixture rejected the automation'}, {status:409})); });
+        };
+      })()`);
+      await click('[data-save-automation]');
+      await until('Automation write request held', () => evaluate('typeof window.rejectAutomation === "function"'));
+      await evaluate('history.go(-2)');
+      await until('History reached the other automation', () => evaluate(`location.hash === '#/automations/edit/existing' && !document.querySelector('#automation-form')`));
+      await evaluate('window.rejectAutomation()');
+      await waitFor('#automation-form');
+      assert.deepEqual(await evaluate(`[...document.querySelectorAll('[name=devices]:checked')].map(input => input.value).sort()`), ['desk','landing']);
       await click('[data-page=settings]');
       await click('[data-tab=household]');
       await click('#sign-out');
