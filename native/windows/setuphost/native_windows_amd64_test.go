@@ -3,8 +3,11 @@
 package main
 
 import (
+	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -149,13 +152,29 @@ exit 0
 }
 
 func TestInteractiveProgressWindowUpdatesAndCloses(t *testing.T) {
+	for _, dpi := range []uintptr{96, 120, 144} {
+		t.Run(fmt.Sprint(dpi), func(t *testing.T) { testInteractiveProgress(t, dpi) })
+	}
+}
+
+func testInteractiveProgress(t *testing.T, dpi uintptr) {
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+	setDPI := progressUser32.NewProc("SetThreadDpiAwarenessContext")
+	previous, _, _ := setDPI.Call(^uintptr(1))
+	if previous != 0 {
+		defer setDPI.Call(previous)
+	}
 	find := progressUser32.NewProc("FindWindowExW")
 	visible := progressUser32.NewProc("IsWindowVisible")
 	initial := windows.StringToUTF16Ptr("Checking the progress fixture…")
 	updated := windows.StringToUTF16Ptr("Restoring the progress fixture…")
 	title := windows.StringToUTF16Ptr("Roost Service Setup")
 	parent, _, _ := find.Call(0, 0, 0, uintptr(unsafe.Pointer(title)))
-	p := startSetupProgress(windows.UTF16PtrToString(initial))
+	p := &setupProgress{make(chan string), make(chan struct{}), make(chan struct{})}
+	ready := make(chan struct{})
+	go p.runAtScale(windows.UTF16PtrToString(initial), ready, dpi)
+	<-ready
 	closed := false
 	defer func() {
 		if !closed {
@@ -180,6 +199,15 @@ func TestInteractiveProgressWindowUpdatesAndCloses(t *testing.T) {
 	if shown, _, _ := visible.Call(window); shown == 0 {
 		t.Fatal("progress window is not visible")
 	}
+	var class [64]uint16
+	progressUser32.NewProc("GetClassNameW").Call(window, uintptr(unsafe.Pointer(&class[0])), uintptr(len(class)))
+	if windows.UTF16ToString(class[:]) == "Static" || windows.UTF16ToString(class[:]) == "STATIC" {
+		t.Fatal("the window frame must not be a text control that paints its caption again")
+	}
+	heading := windows.StringToUTF16Ptr("Preparing Roost")
+	if findStage(heading) == 0 {
+		t.Fatal("the dialog lacks a separate action heading")
+	}
 	p.update(windows.UTF16PtrToString(updated))
 	deadline := time.Now().Add(2 * time.Second)
 	for findStage(updated) == 0 {
@@ -187,6 +215,26 @@ func TestInteractiveProgressWindowUpdatesAndCloses(t *testing.T) {
 			t.Fatal("the visible window did not receive the updated stage")
 		}
 		time.Sleep(10 * time.Millisecond)
+	}
+	var frame progressRect
+	progressClient.Call(window, uintptr(unsafe.Pointer(&frame)))
+	track := progressTrack(window)
+	if frame.right < int32(430*dpi/96) || track.bottom >= frame.bottom || track.top <= int32(100*dpi/96) {
+		t.Fatalf("progress content does not fit at %d DPI: client %+v, track %+v", dpi, frame, track)
+	}
+	p.update("Restoring the previous Roost installation…")
+	rollback := windows.StringToUTF16Ptr("Restoring the previous version")
+	deadline = time.Now().Add(2 * time.Second)
+	for findStage(rollback) == 0 {
+		if time.Now().After(deadline) {
+			t.Fatal("the same window did not show the rollback heading")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if capture := os.Getenv("ROOST_PROGRESS_CAPTURE_SCRIPT"); capture != "" {
+		if output, err := exec.Command("powershell.exe", "-NoProfile", "-File", capture, fmt.Sprint(window), fmt.Sprint(dpi)).CombinedOutput(); err != nil {
+			t.Fatalf("capture dialog: %v: %s", err, output)
+		}
 	}
 	p.close()
 	closed = true
