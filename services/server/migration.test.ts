@@ -106,6 +106,136 @@ test('an owner can remove a saved URL overridden by a fixed URL',async()=>{
  } finally {await server?.close();rmSync(f.dir,{recursive:true,force:true});}
 });
 
+test('startup atomically retires actual SmartThings rows and prunes only affected sync groups',async()=>{
+ const f=fixture(); let server;
+ const legacy='smartthings.'+'a'.repeat(32), legacy2='smartthings.'+'b'.repeat(32);
+ const kasaIds=['kasa.'+'c'.repeat(32),'kasa.'+'d'.repeat(32),'kasa.'+'e'.repeat(32),'kasa.'+'f'.repeat(32),'kasa.'+'1'.repeat(32)];
+ const plugs=kasaIds.map((id,i)=>({key:`key${i}`,address:`192.168.1.${40+i}`,name:id,model:'Fixture',kind:'switch' as const,on:false}));
+ const writes:string[]=[];
+ const options={dbPath:f.dbPath,port:0,kasaAdapter:{
+  async discover(){assert.fail('Upgrade must not discover devices');},
+  async read(){throw new Error('Fixture device is offline');},
+  async power(address:string,key:string,on:boolean,beforeWrite?:(current:boolean)=>void|Promise<void>){
+   const plug=plugs.find(item=>item.address===address)!;
+   assert.equal(plug.key,key);
+   await beforeWrite?.(plug.on);
+   writes.push(key); plug.on=on;
+   return {...plug};
+  },
+ }};
+ const sim='samsung-sim', rules='/api/v1/automations';
+ const rule=(key:string,device_ids:string[])=>{
+  const uuid=`00000000-0000-4000-8000-00000000000${key}`;
+  return {id:`sync.${uuid}`,device_ids,enabled:false,virtual_device_name:`Control ${key}`,virtual_device_id:`virtual.${uuid}`};
+ };
+ const keep=rule('2',[kasaIds[0],legacy,kasaIds[1]]), dissolve=rule('1',[legacy2,kasaIds[2]]), untouched=rule('3',kasaIds.slice(3));
+ const layout={sections:[{id:'top',name:'Favorites',device_ids:[legacy,kasaIds[0],sim,legacy2]},{id:'bottom',name:'Also pinned',device_ids:[legacy]}]};
+ const remainingLayout={sections:[{...layout.sections[0],device_ids:[kasaIds[0],sim]},{...layout.sections[1],device_ids:[]}]};
+ const at=Date.now()-1000;
+ const row=(id:string,provider:string)=>({id,provider,kind:'switch',simulated:false,on:false,reachable:false,name:id,room:'Office',icon:'bulb'});
+ const inspect=(db:DatabaseSync)=>({records:db.prepare('SELECT kind,id,body FROM records ORDER BY kind,id').all(),history:db.prepare('SELECT * FROM device_state_history ORDER BY sequence').all()});
+ try {
+  server=await startServer(options); let api=client(server.url);
+  const owner=(await api(setup,201,'POST',{username:'owner',password})).token!;
+  await api(accounts,201,'POST',{username:'member',password},owner);
+  const member=(await api(signIn,200,'POST',{username:'member',password})).token!;
+  const simulation=(await api(devices,201,'POST',{id:sim,provider:'samsung',kind:'switch',name:'Samsung fixture'},owner)).data;
+  await server.close(); server=undefined;
+  {
+   using db=new DatabaseSync(f.dbPath);
+   const insert=db.prepare('INSERT INTO records(kind,id,body) VALUES(?,?,?)');
+   const save=(kind:string,id:string,value:unknown)=>insert.run(kind,id,Buffer.from(JSON.stringify(value)));
+   for(const [i,id] of kasaIds.entries()) {
+    save('device',id,row(id,'kasa'));
+    const {key,address}=plugs[i];
+    save('kasa-binding',id,{key,address});
+   }
+   for(const id of [legacy,legacy2]) {
+    save('device',id,row(id,'smartthings'));
+    save('smartthings-binding',id,{uuid:'fixture'});
+    db.prepare('INSERT INTO device_state_history(device_id,at_ms,state) VALUES(?,?,?)').run(id,at,0);
+   }
+   db.prepare('INSERT INTO device_state_history(device_id,at_ms,state) VALUES(?,?,?)').run(kasaIds[0],at,1);
+   save('dashboard','home',layout);
+   for(const item of [keep,dissolve,untouched]) save('automation',item.id,item);
+   const before=inspect(db);
+   db.exec(`CREATE TRIGGER block_retirement BEFORE DELETE ON records WHEN OLD.kind='device' AND OLD.id='${legacy2}' BEGIN SELECT RAISE(ABORT, 'test retirement failure'); END;`);
+   try {
+    await assert.rejects(async()=>{
+     const candidate=await startServer(options);
+     await candidate.close();
+    }, /test retirement failure/);
+    assert.deepEqual(inspect(db),before);
+   } finally {db.exec('DROP TRIGGER block_retirement');}
+  }
+  const check=async()=>{
+   await api(devices,401);
+   const listed=(await api(devices,200,'GET',undefined,member)).data;
+   assert.deepEqual(listed.map(({id}:{id:string})=>id).sort(),[...kasaIds,sim,keep.virtual_device_id,untouched.virtual_device_id].sort());
+   assert.deepEqual(listed.find(({id}:{id:string})=>id===sim),simulation);
+   assert.deepEqual((await api(`${devices}/${kasaIds[0]}/metadata`,200,'GET',undefined,member)).data,row(kasaIds[0],'kasa'));
+   assert.deepEqual((await api(`${devices}/${kasaIds[0]}/history`,200,'GET',undefined,member)).data.events,[{at:new Date(at).toISOString(),on:true}]);
+   assert.deepEqual((await api(dashboard,200,'GET',undefined,owner)).data,remainingLayout);
+   assert.deepEqual((await api(rules,200,'GET',undefined,member)).data,[{...keep,device_ids:kasaIds.slice(0,2)},untouched]);
+   await api(`${devices}/${dissolve.virtual_device_id}`,404,'PATCH',{on:true},member);
+   using db=new DatabaseSync(f.dbPath,{readOnly:true});
+   assert.deepEqual(db.prepare("SELECT id FROM records WHERE kind='smartthings-binding'").all(),[]);
+   assert.deepEqual(db.prepare("SELECT id FROM records WHERE kind='kasa-binding' ORDER BY id").all().map(r=>r.id),[...kasaIds].sort());
+   assert.deepEqual(db.prepare('SELECT device_id FROM device_state_history').all().map(r=>r.device_id),[kasaIds[0]]);
+   return inspect(db);
+  };
+  server=await startServer(options); api=client(server.url);
+  const upgraded=await check();
+  await server.close(); server=await startServer(options); api=client(server.url);
+  assert.deepEqual(await check(),upgraded);
+  assert.deepEqual(writes,[],'startup must not send commands');
+  await api(`${rules}/${keep.id}`,200,'PUT',{device_ids:kasaIds.slice(0,2),enabled:true,virtual_device_name:keep.virtual_device_name},owner);
+  await api(`${devices}/${keep.virtual_device_id}`,200,'PATCH',{on:true},member);
+  assert.deepEqual(writes.sort(),['key0','key1']);
+ }finally{await server?.close();rmSync(f.dir,{recursive:true,force:true});}
+});
+
+test('retired SmartThings routes stay behind auth and cannot mutate a simulation',async()=>{
+ const f=fixture(); let server;
+ const id='smartthings.'+'a'.repeat(32), integration='/api/v1/integrations/smartthings', path=`${devices}/${id}`;
+ try {
+  server=await startServer({dbPath:f.dbPath,port:0,kasaAdapter:{
+   async discover(){assert.fail('Retired route must not discover devices');},
+   async read(){assert.fail('Retired route must not read hardware');},
+   async power(){assert.fail('Retired route must not command hardware');},
+  }});
+  const api=client(server.url);
+  const owner=(await api(setup,201,'POST',{username:'owner',password})).token!;
+  await api(accounts,201,'POST',{username:'member',password},owner);
+  const member=(await api(signIn,200,'POST',{username:'member',password})).token!;
+  const simulation={id,provider:'samsung',kind:'switch',simulated:true,name:'Legacy simulation',on:false};
+  {
+   using db=new DatabaseSync(f.dbPath);
+   db.prepare("INSERT INTO records(kind,id,body) VALUES('device',?,?)").run(id,Buffer.from(JSON.stringify(simulation)));
+  }
+  await api(integration+'/connection',401);
+  await api(path,401,'PATCH',{on:true});
+  for(const token of [owner,member]) {
+   for(const [suffix,method,body] of [['connection','GET'],['connection','POST',{token:'synthetic-unused'}],['connection','PUT',{}],['connection','DELETE'],['discover','POST',{}],['import','POST',{}]] as const) {
+    await api(`${integration}/${suffix}`,404,method,body,token);
+   }
+   await api(path,404,'PATCH',{on:true},token);
+   await api(path,404,'DELETE',undefined,token);
+   await api(path+'/refresh',404,'POST',undefined,token);
+   await api(path+'/name',404,'PUT',{name:'Not saved'},token);
+   await api(path+'/metadata',404,'GET',undefined,token);
+   await api(path+'/history',404,'GET',undefined,token);
+   await api(`${devices}/${encodeURIComponent(id).replace('.', '%2E')}`,404,'PATCH',{on:true},token);
+  }
+  assert.deepEqual((await api(devices,200,'GET',undefined,owner)).data,[simulation]);
+  const catalog=(await api('/api/v1/integrations',200,'GET',undefined,owner)).data;
+  assert.equal(catalog.mode,'simulation');
+  assert.ok(catalog.providers.some(({id}:{id:string})=>id==='samsung'));
+  await api(devices,201,'POST',{id:'samsung-sim',provider:'samsung',kind:'switch',name:'New simulation'},owner);
+  assert.equal((await api(`${devices}/samsung-sim`,200,'PATCH',{on:true},member)).data.on,true);
+ }finally{await server?.close();rmSync(f.dir,{recursive:true,force:true});}
+});
+
 test('Kasa discovery rejects a public address and checks the owner before probing',async()=>{
  const f=fixture();let server;
  try {
@@ -188,6 +318,8 @@ test('enrolled Kasa polling pauses during maintenance and follows external chang
   const found=(await call('/api/v1/integrations/kasa/discover',200,'POST',{},owner)).data;
   const imported=(await call('/api/v1/integrations/kasa/import',201,'POST',{scan_id:found.scan_id,devices:[{id:found.devices[0].id,room:'Office'}]},owner)).data.devices[0];
   assert.equal(reads,1);
+  const path=devices+'/'+imported.id;
+  const history=async()=>(await call(path+'/history',200,'GET',undefined,owner)).data.events.map(({on}:{on:boolean|null})=>on);
   const until=async (predicate:(row:typeof imported)=>boolean)=>{
    const end=Date.now()+6750;
    do {
@@ -199,21 +331,33 @@ test('enrolled Kasa polling pauses during maintenance and follows external chang
   };
   plug.on=true;
   held=true;
+  await call(path+'/metadata',503,'PUT',{name:'Held edit',room:'Kitchen',icon:'bulb'},owner);
   await new Promise(resolve=>setTimeout(resolve,5250));
   assert.equal(reads,1,'background polling must not contact enrolled devices during maintenance');
+  {
+   using db=new DatabaseSync(f.dbPath,{readOnly:true});
+   assert.deepEqual(db.prepare('SELECT state FROM device_state_history WHERE device_id=?').all(imported.id).map(row=>row.state),[0], 'the maintenance hold itself must not write history');
+  }
   held=false;
+  const unconfirmed=(await call(path+'/metadata',200,'GET',undefined,owner)).data;
+  assert.equal(unconfirmed.reachable,false);
+  assert.equal(unconfirmed.last_seen_at,imported.last_seen_at);
   const confirmed=await until(row=>row.on===true);
   assert.notEqual(confirmed.last_seen_at,imported.last_seen_at);
+  assert.deepEqual(await history(),[false,null,true]);
+  assert.equal((await call(path+'/metadata',200,'GET',undefined,owner)).data.name,imported.name);
   busy=true;
   const count=reads;
   const unchanged=await until(()=>reads>count);
   assert.equal(unchanged.reachable,true);assert.equal(unchanged.last_seen_at,confirmed.last_seen_at);
+  assert.deepEqual(await history(),[false,null,true]);
   busy=false;
   offline=true;plug.on=false;
   const stale=await until(row=>row.reachable===false);
   assert.equal(stale.on,true);assert.equal(stale.last_seen_at,confirmed.last_seen_at);
   offline=false;
   assert.equal((await until(row=>row.on===false)).reachable,true);
+  assert.deepEqual(await history(),[false,null,true,null,false]);
  }finally{await server?.close();rmSync(f.dir,{recursive:true,force:true});}
 });
 

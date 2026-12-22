@@ -154,7 +154,7 @@ test("power does not confirm a failed device acknowledgement", async (context) =
   assert.deepEqual(packets, [get, turnOn]);
 });
 
-test("power does not confirm an unchanged relay or a replacement device", async (context) => {
+test("power returns the actual unchanged relay but rejects a replacement device", async (context) => {
   const { adapter, packets } = await tcpFixture(context, [
     (socket) => socket.write(frame(response())),
     (socket) => socket.write(ack()),
@@ -163,7 +163,7 @@ test("power does not confirm an unchanged relay or a replacement device", async 
     (socket) => socket.write(ack()),
     (socket) => socket.end(frame(response({ deviceId: "different", relay_state: 1 }))),
   ]);
-  await assert.rejects(adapter.power(address, key, true), /state/i);
+  assert.deepEqual(await adapter.power(address, key, true), candidate);
   await assert.rejects(adapter.power(address, key, true), /identity/i);
   assert.deepEqual(packets, [get, turnOn, get, get, turnOn, get]);
 });

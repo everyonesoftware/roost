@@ -5,17 +5,14 @@ import { json, jsonBody, Problem } from './http.js';
 const path = '/api/v1/automations';
 const keys = ['device_ids', 'enabled', 'virtual_device_name'];
 const pollInterval = 5_000;
-const cloudPollInterval = 15_000;
 const operationWidth = 4;
 type Session = {id: number; role: string};
 type Guard = () => void | Promise<void>;
 type Automation = {id: string; device_ids: string[]; enabled: boolean; virtual_device_name: string | null; virtual_device_id: string | null};
-type PowerDevice = {id: string; provider: 'kasa' | 'smartthings'; lane: string; on: boolean; reachable: boolean};
-type Snapshot = {values: Map<string, boolean>; observedAt: string; epoch: number};
+type PowerDevice = {id: string; lane: string; on: boolean; reachable: boolean};
+type Snapshot = {values: Map<string, boolean>; observedAt: string};
 type Options = {
-  operate: (device: PowerDevice, on: boolean | undefined, guard: Guard, observation: boolean, expected?: boolean) => Promise<{on: boolean}>;
-  smartThingsEpoch: () => number;
-  smartThingsConnected: () => boolean;
+  operate: (device: PowerDevice, on: boolean | undefined, guard: Guard, expected?: boolean) => Promise<{on: boolean}>;
   blocked: () => boolean;
 };
 
@@ -28,7 +25,7 @@ export function automationHome(db: DatabaseSync, options: Options) {
   const records = db.prepare("SELECT body FROM records WHERE kind='automation' ORDER BY id");
   const record = db.prepare("SELECT body FROM records WHERE kind='automation' AND id=?");
   const deviceRecord = db.prepare("SELECT body FROM records WHERE kind='device' AND id=?");
-  const binding = db.prepare('SELECT body FROM records WHERE kind=? AND id=?');
+  const binding = db.prepare("SELECT body FROM records WHERE kind='kasa-binding' AND id=?");
   const upsert = db.prepare("INSERT INTO records(kind,id,body) VALUES('automation',?,?) ON CONFLICT(kind,id) DO UPDATE SET body=excluded.body");
   const remove = db.prepare("DELETE FROM records WHERE kind='automation' AND id=?");
   const list = () => records.all().map(row => read<Automation>(row.body)!);
@@ -36,7 +33,6 @@ export function automationHome(db: DatabaseSync, options: Options) {
   const standalone = new Set<string>();
   const controls = new Set<Promise<Response>>();
   const snapshots = new Map<string, Snapshot>();
-  const lastPoll = new Map<string, number>();
   const outages = new Map<string, number>();
   let suspension = 0;
   let stopped = false;
@@ -44,13 +40,11 @@ export function automationHome(db: DatabaseSync, options: Options) {
 
   function eligible(id: string): PowerDevice | undefined {
     const row = read<Record<string, unknown>>(deviceRecord.get(id)?.body);
-    if (row?.id !== id || row.simulated !== false || typeof row.on !== 'boolean' ||
+    if (row?.id !== id || row.simulated !== false || row.provider !== 'kasa' || typeof row.on !== 'boolean' ||
       !['switch', 'plug', 'light'].includes(String(row.kind))) return;
-    const provider = row.provider;
-    if (provider !== 'kasa' && provider !== 'smartthings') return;
-    const target = read<{address?: string}>(binding.get(`${provider}-binding`, id)?.body);
-    if (!target || (provider === 'kasa' && !target.address)) return;
-    return {id, provider, lane:target.address ? `kasa:${target.address}` : id, on:row.on, reachable:row.reachable !== false};
+    const target = read<{address?: string}>(binding.get(id)?.body);
+    if (!target?.address) return;
+    return {id, lane:target.address, on:row.on, reachable:row.reachable !== false};
   }
   function members(rule: Automation) {
     return rule.device_ids.map(id => {
@@ -59,11 +53,8 @@ export function automationHome(db: DatabaseSync, options: Options) {
       return device;
     });
   }
-  function epoch(devices: PowerDevice[]) {
-    return devices.some(d => d.provider === 'smartthings') ? options.smartThingsEpoch() : -1;
-  }
-  function snapshot(rule: Automation, values: Map<string, boolean>, generation: number) {
-    snapshots.set(rule.id, {values, observedAt:new Date().toISOString(), epoch:generation});
+  function snapshot(rule: Automation, values: Map<string, boolean>) {
+    snapshots.set(rule.id, {values, observedAt:new Date().toISOString()});
   }
   function guard() {
     if (stopped || options.blocked()) throw new Problem(503, 'Roost is unavailable');
@@ -72,7 +63,6 @@ export function automationHome(db: DatabaseSync, options: Options) {
     if (id === undefined) {
       suspension++;
       snapshots.clear();
-      lastPoll.clear();
     } else {
       outages.set(id,(outages.get(id) ?? 0) + 1);
       for (const [rule,state] of snapshots) if (state.values.has(id)) snapshots.delete(rule);
@@ -89,25 +79,20 @@ export function automationHome(db: DatabaseSync, options: Options) {
     }
     return () => {
       outages.delete(id);
-      if (rule) {
-        snapshots.delete(rule.id);
-        lastPoll.delete(rule.id);
-      }
+      if (rule) snapshots.delete(rule.id);
     };
   }
-  function operationGuard(devices: PowerDevice[], generation: number, recheck?: Guard): Guard {
+  function operationGuard(recheck: Guard): Guard {
     return async () => {
-      if (recheck) await recheck();
+      await recheck();
       guard();
-      if (generation !== epoch(devices)) throw new Problem(409, 'The SmartThings connection changed. Try again.');
     };
   }
   function virtual(rule: Automation) {
     const state = rule.enabled ? snapshots.get(rule.id) : undefined;
     const devices = rule.device_ids.map(eligible).filter(device => device !== undefined);
-    const usesSmartThings = devices.some(device => device.provider === 'smartthings');
-    const reachable = !!state && devices.length === rule.device_ids.length && (!usesSmartThings || options.smartThingsConnected()) &&
-      devices.every(device => device.reachable && state.values.get(device.id) === device.on) && state.epoch === epoch(devices);
+    const reachable = !!state && devices.length === rule.device_ids.length &&
+      devices.every(device => device.reachable && state.values.get(device.id) === device.on);
     const states = reachable ? new Set(state.values.values()) : new Set<boolean>();
     const on = states.size === 1 ? state?.values.get(rule.device_ids[0]) : undefined;
     return {id:rule.virtual_device_id!, name:rule.virtual_device_name!, provider:'roost', kind:'switch', virtual:true,
@@ -144,31 +129,26 @@ export function automationHome(db: DatabaseSync, options: Options) {
     busy.add(rule.id);
     try {
       const devices = members(rule);
-      const generation = epoch(devices);
-      const now = Date.now();
-      if (generation !== -1 && now - (lastPoll.get(rule.id) ?? 0) < cloudPollInterval - 100) return;
-      lastPoll.set(rule.id,now);
       const hold = suspension;
       const health = devices.map(device => outages.get(device.id));
-      const ready = operationGuard(devices, generation);
-      const check = async () => {
-        await ready();
+      const check = () => {
+        guard();
         if (hold !== suspension || devices.some((device,i) => health[i] !== outages.get(device.id))) {
           throw new Problem(503, 'A device became unavailable during synchronization');
         }
       };
       const before = devices.every(device => device.reachable) ? snapshots.get(rule.id) : undefined;
       const sample = async () => {
-        const results = await mapBatch(devices, async device => [device.id, (await options.operate(device, undefined, check, true)).on] as const);
-        await check();
+        const results = await mapBatch(devices, async device => [device.id, (await options.operate(device, undefined, check)).on] as const);
+        check();
         if (results.some(result => result.status === 'rejected')) throw new Problem(503, 'Could not sample the group');
         return new Map(results.flatMap(result => result.status === 'fulfilled' ? [result.value] : []));
       };
       const values = await sample();
-      // Start/restart/edit/reconnect establish a baseline without any writes.
-      const changed = new Set(before?.epoch === generation ? [...values].filter(([id,on]) => before.values.get(id) !== on).map(([,on]) => on) : []);
+      // Start/restart/edit/recovery establish a baseline without any writes.
+      const changed = new Set(before ? [...values].filter(([id,on]) => before.values.get(id) !== on).map(([,on]) => on) : []);
       // Opposite changes in the same sample are ambiguous. Do not elect a winner.
-      if (changed.size !== 1) { snapshot(rule, values, generation); return; }
+      if (changed.size !== 1) { snapshot(rule, values); return; }
       const on = changed.has(true);
       const targets = devices.filter(device => values.get(device.id) !== on);
       if (targets.length) {
@@ -180,12 +160,12 @@ export function automationHome(db: DatabaseSync, options: Options) {
           return;
         }
       }
-      const results = await mapBatch(targets, device => options.operate(device, on, check, false, values.get(device.id)));
-      await check();
+      const results = await mapBatch(targets, device => options.operate(device, on, check, values.get(device.id)));
+      check();
       if (results.some(result => result.status === 'rejected')) snapshots.delete(rule.id);
       else {
         for (const {id} of targets) values.set(id,on);
-        snapshot(rule, values, generation);
+        snapshot(rule, values);
       }
     } catch (error) {
       snapshots.delete(rule.id);
@@ -223,24 +203,23 @@ export function automationHome(db: DatabaseSync, options: Options) {
     busy.add(rule.id);
     try {
       const devices = members(rule);
-      const generation = epoch(devices);
-      const check = operationGuard(devices, generation, recheck);
+      const check = operationGuard(recheck);
       await check();
       const source = devices.find(device => device.id === id);
       // If initiating from a member, confirm that member before operating any peers.
-      const confirmed = source ? await options.operate(source, rawOn, check, false) : undefined;
+      const confirmed = source ? await options.operate(source, rawOn, check) : undefined;
       const targets = devices.filter(device => device !== source);
-      const results = await mapBatch(targets, device => options.operate(device, rawOn, check, false));
+      const results = await mapBatch(targets, device => options.operate(device, rawOn, check));
       await check();
       if (results.some(result => result.status === 'rejected')) {
         throw new Problem(503, 'Roost could not confirm all devices. Some devices may have changed.');
       }
-      snapshot(rule, new Map(devices.map(device => [device.id, rawOn])), generation);
+      snapshot(rule, new Map(devices.map(device => [device.id, rawOn])));
       if (!source) return json(virtual(rule));
-      // The source was confirmed before its peers. Read its current name in
-      // case the owner renamed it while we were waiting for peer readbacks.
-      const row = read<{name: string}>(deviceRecord.get(source.id)?.body);
-      return json(row ? {...confirmed, name:row.name} : confirmed);
+      // Merge current metadata, not an unrelated observation of source power
+      // that may have been saved while we waited for peer readbacks.
+      const row = read<{name: string; room: string; icon?: string}>(deviceRecord.get(source.id)?.body);
+      return json(row ? {...confirmed, name:row.name, room:row.room, icon:row.icon} : confirmed);
     } catch (error) {
       snapshots.delete(rule.id);
       throw error;
@@ -287,7 +266,6 @@ export function automationHome(db: DatabaseSync, options: Options) {
         virtual_device_id:name ? `virtual.${id.slice(5)}` : null};
       upsert.run(id,Buffer.from(JSON.stringify(rule)));
       snapshots.delete(id);
-      lastPoll.delete(id);
       return json(rule, existing ? 200 : 201);
     }
     const match = /^\/api\/v1\/devices\/([^/]+)(\/refresh)?$/.exec(pathname);
@@ -310,8 +288,8 @@ export function automationHome(db: DatabaseSync, options: Options) {
     if (!device) throw new Problem(404, 'Device not found');
     if (standalone.has(id)) throw new Problem(409, 'A device operation is already in progress');
     standalone.add(id);
-    const check = operationGuard([device],epoch([device]),authorize);
-    try { return await track(options.operate(device,on,check,false).then(value => json(value))); }
+    const check = operationGuard(authorize);
+    try { return await track(options.operate(device,on,check).then(value => json(value))); }
     finally { standalone.delete(id); }
   }
   return {route, stop, virtualDevices, invalidate, poll, pruneDevice, changeVirtualDevice};

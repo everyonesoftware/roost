@@ -100,6 +100,105 @@ test('signed-in sidebar stays put while the main pane scrolls', {timeout:30_000}
   }
 });
 
+test('device detail shows recorded state and edits metadata back into Rooms', {timeout:30_000}, async () => {
+  const scratch = await mkdtemp(join(tmpdir(), 'roost-device-detail-ui-'));
+  const password = 'disposable device detail password';
+  const outlet = {key:'tree', address:'192.168.23.10', kind:'switch', name:'Front Room Christmas Lights', model:'HS105(US)', on:false};
+  let server, writes = 0, reachable = true;
+  try {
+    server = await startServer({dbPath:join(scratch, 'private', 'roost.sqlite'), port:0, kasaAdapter:{
+      async discover() { return [outlet]; },
+      async read() { if (!reachable) throw new Error('Fixture device unavailable'); return {...outlet}; },
+      async power() { writes++; return {...outlet}; },
+    }});
+    const request = async (path, status, token, method = 'GET', body) => {
+      const result = await fetch(`${server.url}/api/v1/${path}`, {method,
+        headers:{...(body && {'Content-Type':'application/json'}), ...(token && {Authorization:`Bearer ${token}`})},
+        ...(body && {body:JSON.stringify(body)})});
+      assert.equal(result.status, status, path);
+      return result;
+    };
+    const token = (await request('auth/setup', 201, null, 'POST', {username:'detail-owner', password})).headers.get('X-Roost-Session');
+    const scan = await (await request('integrations/kasa/discover', 200, token, 'POST', {})).json();
+    const {id} = scan.devices[0];
+    await request('integrations/kasa/import', 201, token, 'POST', {scan_id:scan.scan_id, devices:[{id, room:'Unassigned'}]});
+    outlet.on = true;
+    await request(`devices/${id}/refresh`, 200, token, 'POST', {});
+    await withBrowser(join(scratch, 'browser'), async ({send, evaluate, until, waitFor, click, key}) => {
+      const resize = (width, height) => send('Emulation.setDeviceMetricsOverride', {width, height, deviceScaleFactor:1, mobile:false});
+      await resize(1280, 800);
+      await send('Page.navigate', {url:server.url});
+      await waitFor('#auth-form');
+      await evaluate(`(() => { const form = document.querySelector('#auth-form'); form.elements.username.value='detail-owner'; form.elements.password.value=${JSON.stringify(password)}; form.requestSubmit(); })()`);
+      await waitFor('[data-device-detail][aria-disabled=false]');
+      await evaluate(`document.querySelector('[data-device-detail]').focus()`);
+      await key('Enter', 13);
+      await until('Device detail and confirmed history', () => evaluate(`document.querySelector('#view h1').textContent==='Front Room Christmas Lights' && document.querySelector('[data-device-facts]')?.innerText.includes('TP-Link Kasa') && document.querySelector('[data-device-facts]')?.innerText.includes('HS105(US)') && document.querySelector('[data-history-content]')?.innerText.includes('Turned on')`));
+      assert.equal(await evaluate(`document.activeElement.matches('#view h1')`), true);
+      assert.equal(await evaluate(`document.querySelector('[data-history-content]').getBoundingClientRect().right < document.querySelector('[data-device-facts]').getBoundingClientRect().left`), true);
+      await evaluate(`(() => { const select=document.querySelector('#device-history-range'); select.value='7'; select.dispatchEvent(new Event('change',{bubbles:true})); })()`);
+      await until('Seven day history finished', () => evaluate(`document.querySelector('#device-history-range')?.value==='7' && document.querySelector('[data-history-content]')?.innerText.includes('Turned on')`));
+      await click('[data-edit-device]');
+      await waitFor('#device-room');
+      await evaluate(`document.querySelector('#device-name').value='Discard this draft'`);
+      await key('Escape', 27);
+      assert.equal(await evaluate(`document.activeElement.matches('[data-edit-device]')`), true);
+      await click('[data-edit-device]');
+      await evaluate(`(() => { const get=id=>document.getElementById(id); get('device-name').value='  Front Room Tree  '; get('device-room').value='Front Room'; get('device-icon').value='tree'; get('device-icon').dispatchEvent(new Event('change',{bubbles:true})); })()`);
+      assert.equal(await evaluate(`document.querySelector('[data-device-icon-preview] use').getAttribute('href')`), '#i-tree');
+      await evaluate(`(() => {
+        const fetchReal = window.fetch.bind(window);
+        window.detailWrites = 0;
+        let failReadback = true;
+        window.fetch = async (url, init) => {
+          if (String(url).endsWith('/metadata')) {
+            if (init.method === 'PUT') window.detailWrites++;
+            if (init.method === 'GET' && failReadback) { failReadback = false; throw new TypeError('Test readback outage'); }
+          }
+          return fetchReal(url, init);
+        };
+      })()`);
+      await click('[data-confirm-device]');
+      await waitFor('[data-check-device]');
+      assert.equal(await evaluate(`document.querySelector('#view h1').textContent`), 'Front Room Christmas Lights');
+      const saved = await (await request(`devices/${id}/metadata`, 200, token)).json();
+      assert.deepEqual([saved.name, saved.room, saved.icon, saved.on], ['Front Room Tree', 'Front Room', 'tree', true]);
+      assert.equal(writes, 0, 'editing did not send a power command');
+      await click('[data-check-device]');
+      await until('Saved device detail', () => evaluate(`!document.querySelector('#device-dialog').open && document.querySelector('#view h1').textContent==='Front Room Tree'`));
+      assert.equal(await evaluate('window.detailWrites'), 1);
+      await resize(320, 650);
+      assert.equal(await evaluate('document.documentElement.scrollWidth <= document.documentElement.clientWidth'), true);
+      await click('[data-edit-device]');
+      assert.equal(await evaluate(`document.querySelector('#device-dialog').scrollWidth <= document.querySelector('#device-dialog').clientWidth && document.querySelector('[data-confirm-device]').getBoundingClientRect().bottom <= innerHeight`), true);
+      await key('Escape', 27);
+      await until('Device editor closed', () => evaluate(`!document.querySelector('#device-dialog').open`));
+      await click('[data-back-device]');
+      assert.deepEqual(await evaluate(`[document.querySelector('#view h1').textContent, document.activeElement.closest('.room').querySelector('h3').textContent, document.activeElement.querySelector('use').getAttribute('href')]`), ['Home', 'Front Room', '#i-tree']);
+      await click('[data-page=devices]');
+      await click('[data-device-detail]');
+      await waitFor('[data-back-device]');
+      assert.match(await evaluate(`document.querySelector('[data-back-device]').textContent`), /Back to Devices/);
+      await click('[data-power]');
+      await until('Mismatched readback reports the command failure without losing state', () => evaluate(`document.querySelector('#home-error').textContent.includes('did not report the requested power state') && !document.querySelector('[data-reported]').textContent.includes('Not confirmed') && document.querySelector('[data-power]').getAttribute('aria-pressed')==='true' && document.querySelector('[data-power]').getAttribute('aria-disabled')==='false'`));
+      const beforeOutage = await (await request(`devices/${id}/metadata`, 200, token)).json();
+      reachable = false;
+      await click('[data-refresh-device]');
+      await until('Failed device refresh finishes', () => evaluate(`document.querySelector('#home-error').textContent.includes('could not confirm')`));
+      const offline = await (await request(`devices/${id}/metadata`, 200, token)).json();
+      assert.equal(offline.reachable, false);
+      assert.equal(offline.last_seen_at, beforeOutage.last_seen_at);
+      await until('Failed refresh is not confirmed', () => evaluate(`document.querySelector('[data-reported]').textContent.includes('Not confirmed') && document.querySelector('[data-power]').getAttribute('aria-disabled')==='true' && document.querySelector('[data-history-content]').innerText.includes('Not confirmed')`));
+      assert.equal(writes, 1, 'only the explicit power click sent a command');
+    });
+  } finally {
+    await server?.close();
+    await rm(scratch, {recursive:true, force:true, maxRetries:10, retryDelay:100}).catch(error => {
+      if (!['EBUSY','EPERM'].includes(error.code)) throw error;
+    });
+  }
+});
+
 test('owner allows and removes a private HTTPS dashboard from Settings', {timeout:30_000}, async () => {
   const scratch = await mkdtemp(join(tmpdir(), 'roost-urls-ui-'));
   const password = 'fixture-private-passphrase';
@@ -180,7 +279,7 @@ test('owner allows and removes a private HTTPS dashboard from Settings', {timeou
   }
 });
 
-test('owner discovers Kasa and SmartThings independently and imports reviewed devices', {timeout:40_000}, async () => {
+test('owner discovers and imports Kasa devices without retired integration requests', {timeout:40_000}, async () => {
   assert.ok(executable, 'Set ROOST_TEST_BROWSER to a Chromium executable');
   const scratch = await mkdtemp(join(tmpdir(), 'roost-ui-'));
   let added, signedIn = false, role = 'owner', conflict = true, scanCount = 0, claimed = false;
@@ -188,11 +287,9 @@ test('owner discovers Kasa and SmartThings independently and imports reviewed de
   const scanGate = new Promise(resolve => { releaseScan = resolve; });
   const importGate = new Promise(resolve => { releaseImport = resolve; });
   const writes = [];
-  const token = 'synthetic-roost-pat-not-a-real-token';
-  const rejectedToken = 'synthetic-rejected-pat';
-  const cloudDevice = {...device, id:'cloud-switch', name:'Cloud lights', provider:'smartthings', kind:'switch'};
+  const retiredRequests = [];
   const garden = {...device, id:'garden', name:'Garden lights', kind:'switch'};
-  let cloudConnected = false, cloudScans = 0, cloudAdded, gardenAdded, cloudConflict = true;
+  let gardenAdded;
   const accounts = [{username:'test-user', role:'owner'}];
   const server = createServer(async (req, res) => {
     const respond = (code, value, headers) => res.writeHead(code, {'Content-Type': 'application/json', ...headers}).end(JSON.stringify(value));
@@ -210,6 +307,10 @@ test('owner discovers Kasa and SmartThings independently and imports reviewed de
         return;
       }
       const path = req.url.replace('/api/v1/', '');
+      if (/^integrations\/smartthings(?:[/?]|$)/.test(path)) {
+        retiredRequests.push([req.method, path]);
+        return respond(404, {error:'Retired integration'});
+      }
       if (path === 'auth/setup' && req.method === 'GET') return respond(200, {needs_setup:!claimed, setup_code_required:!claimed});
       if (path === 'auth/setup') {
         if ((await requestBody()).setup_code !== 'test-code') return respond(401, {error:'Wrong setup code'});
@@ -220,7 +321,7 @@ test('owner discovers Kasa and SmartThings independently and imports reviewed de
       if (!signedIn || req.headers.authorization !== 'Bearer test-session' || req.headers.cookie) return respond(401, {error: 'Sign in required'});
       if (path === 'auth/sign-out') { signedIn = false; role = 'member'; return res.writeHead(204).end(); }
       if (path === 'auth/session') return respond(200, {role, username:'test-user'});
-      if (path === 'devices' && req.method === 'GET') return respond(200, [added, gardenAdded, cloudAdded].filter(Boolean));
+      if (path === 'devices' && req.method === 'GET') return respond(200, [added, gardenAdded].filter(Boolean));
       if (path === 'accounts') {
         if (role !== 'owner') return respond(403, {error:'Owner only'});
         if (req.method === 'GET') return respond(200, accounts);
@@ -231,29 +332,13 @@ test('owner discovers Kasa and SmartThings independently and imports reviewed de
       if (path === 'scenes') return respond(200, []);
       if (path === 'integrations') return respond(200, {mode:'simulation', providers:[{id:'kasa', name:'TP-Link Kasa'}]});
       if (path === 'integrations/kasa/networks') return respond(200, {networks:[{id:'eth',name:'Ethernet',subnet:'192.168.1.0/24'}, {id:'iot',name:'IoT VLAN',subnet:'192.168.20.0/24'}]});
-      if (path.startsWith('integrations/smartthings/') && role !== 'owner') return respond(403, {error:'Owner only'});
-      if (path === 'integrations/smartthings/connection' && req.method === 'GET') return respond(200, {connected:cloudConnected});
       const body = await requestBody();
       writes.push([req.method, path, body]);
-      if (path === 'integrations/smartthings/connection') {
-        if (req.method === 'POST' && body?.token !== token) return respond(400, {error:`Invalid token: ${body?.token}`});
-        cloudConnected = req.method === 'POST';
-        return respond(200, {connected:cloudConnected});
-      }
-      if (path === 'integrations/smartthings/discover') {
-        if (!cloudConnected) return respond(409, {error:'Connect SmartThings first.'});
-        return respond(200, {scan_id:`cloud-${++cloudScans}`, devices:[{...cloudDevice, added:!!cloudAdded}, {...cloudDevice, id:'cloud-spare', name:'Cloud spare', added:false}]});
-      }
-      if (path === 'integrations/smartthings/import') {
-        if (cloudConflict) { cloudConflict = false; return respond(409, {error:'Discovery expired'}); }
-        cloudAdded = {...cloudDevice, room:body.devices[0].room};
-        return respond(201, {devices:[cloudAdded]});
-      }
-      if (path.endsWith('/discover')) {
+      if (path === 'integrations/kasa/discover') {
         if (++scanCount === 1) await scanGate;
         return respond(200, {scan_id:`fixture-scan-${scanCount}`, devices:[{id:device.id, name:device.name, kind:device.kind, model:'EP40(US)', added:!!added, group_id:'fixture-group',outlet:1},{id:garden.id,name:garden.name,kind:garden.kind,model:'EP40(US)',added:!!gardenAdded,group_id:'fixture-group',outlet:2}], expires_in_seconds:30});
       }
-      if (path.endsWith('/import')) {
+      if (path === 'integrations/kasa/import') {
         if (conflict) { conflict = false; return respond(409, {error:'Discovery expired'}); }
         await importGate;
         if (body.devices[0].id === garden.id) {
@@ -265,8 +350,6 @@ test('owner discovers Kasa and SmartThings independently and imports reviewed de
       }
       if (path === 'devices/test-plug') { added.on = body.on; return respond(200, added); }
       if (path === 'devices/test-plug/refresh') { added.on = false; return respond(200, added); }
-      if (path === 'devices/cloud-switch') { cloudAdded.on = body.on; return respond(200, cloudAdded); }
-      if (path === 'devices/cloud-switch/refresh') { cloudAdded.on = false; return respond(200, cloudAdded); }
       respond(404, {error:'Unexpected fixture route'});
     } catch (e) { res.destroy(e); }
   });
@@ -299,7 +382,8 @@ test('owner discovers Kasa and SmartThings independently and imports reviewed de
     await click('[data-open]');
     assert.equal(await evaluate(visible('#local-options')), 0);
     await click('#integration summary');
-    assert.deepEqual(await evaluate('[...document.querySelectorAll("[data-source]")].map(input => input.dataset.source)'), ['kasa','smartthings']);
+    assert.deepEqual(await evaluate('[...document.querySelectorAll("[data-source]")].map(input => input.dataset.source)'), ['kasa'], 'Add devices offers only Kasa');
+    assert.equal(await evaluate('/SmartThings|personal access token/i.test(document.querySelector("#wizard").innerText)'), false);
     await evaluate(`document.querySelector('[data-source=kasa]').focus()`);
     await key(' ', 32);
     await text('legacy Kasa plugs and switches');
@@ -366,73 +450,27 @@ test('owner discovers Kasa and SmartThings independently and imports reviewed de
       ['PATCH','devices/test-plug',{on:true}],
       ['POST','devices/test-plug/refresh',undefined],
     ]);
-    const smartStart = writes.length;
     await click('[data-page=devices]');
-    await click('[data-open]');
-    await click('#integration summary');
-    await evaluate('document.querySelector("[data-source=smartthings]").focus()');
-    await key(' ', 32);
-    await waitFor('#smartthings-token');
-    assert.equal(await evaluate('document.activeElement.dataset.source'), 'smartthings');
-    assert.equal(await evaluate(visible('#local-options')), 0);
-    assert.equal(cloudScans, 0);
-    await text('24 hours');
-    await text('restart');
-    assert.deepEqual(await evaluate('((input) => [input.type, input.autocomplete, input.labels.length])(document.querySelector("#smartthings-token"))'), ['password','off',1]);
-    const submitToken = value => evaluate(`document.querySelector('#smartthings-token').value=${JSON.stringify(value)}; document.querySelector('[data-smartthings-form]').requestSubmit()`);
-    await submitToken(rejectedToken);
-    await text('Could not connect to SmartThings');
-    assert.equal(await evaluate(`document.querySelector('#smartthings-token').value === '' && !document.documentElement.outerHTML.includes(${JSON.stringify(rejectedToken)})`), true);
-    await submitToken(token);
-    await waitFor('#live-smartthings [data-select=cloud-switch]');
-    assert.equal(await evaluate(`!document.documentElement.outerHTML.includes(${JSON.stringify(token)}) && localStorage.length + sessionStorage.length === 0`), true);
-    assert.equal(await evaluate('document.querySelector("#wizard").scrollWidth <= document.querySelector("#wizard").clientWidth'), true);
-    await click('#live-smartthings [data-select=cloud-switch]');
+    await click('[data-open][aria-disabled=false]');
     await click('#integration summary');
     await click('[data-source=kasa]');
     await waitFor('#live-kasa [data-select=garden]');
     await click('#network summary');
     await click('[data-network=eth]');
     await waitFor('#live-kasa [data-select=garden]');
-    assert.equal(await evaluate('document.querySelector("[data-select=cloud-switch]").checked'), true);
-    assert.equal(cloudScans, 1);
+    await waitFor('#live-kasa [data-select=test-plug]:disabled');
     await click('#live-kasa [data-select=garden]');
     await click('[data-import]');
-    await text('Added 1 device. Samsung SmartThings: Discovery expired');
-    assert.equal(await evaluate('document.querySelector("[data-select=garden]").disabled && !document.querySelector("[data-select=cloud-switch]")'), true);
-    await click('[data-rescan=smartthings]');
-    await click('[data-select=cloud-switch]');
-    await click('[data-import]');
-    await waitFor('[data-power=cloud-switch]');
-    await text('Samsung SmartThings');
-    await click('[data-power=cloud-switch]');
-    await until('SmartThings power is confirmed', () => evaluate('document.querySelector("[data-power=cloud-switch]").getAttribute("aria-pressed") === "true"'));
-    await click('[data-refresh-device=cloud-switch]');
-    await until('SmartThings refresh reports external state', () => evaluate('document.querySelector("[data-power=cloud-switch]").getAttribute("aria-pressed") === "false"'));
-    await click('[data-open]');
-    await click('#integration summary');
-    await click('[data-source=smartthings]');
-    await waitFor('#live-smartthings [data-select=cloud-switch]:disabled');
-    await click('[data-smartthings-disconnect]');
-    await waitFor('#smartthings-token');
-    assert.equal(await evaluate('!!document.querySelector("#live-smartthings [data-select]")'), false);
-    assert.equal(cloudConnected, false);
-    await key('Escape', 27);
-    assert.deepEqual(writes.slice(smartStart).filter(([, path]) => path.includes('smartthings') || path.includes('cloud-switch')), [
-      ['POST','integrations/smartthings/connection',{token:rejectedToken}],
-      ['POST','integrations/smartthings/connection',{token}],
-      ['POST','integrations/smartthings/discover',{}],
-      ['POST','integrations/smartthings/import',{scan_id:'cloud-1',devices:[{id:cloudDevice.id,room:'Unassigned'}]}],
-      ['POST','integrations/smartthings/discover',{}],
-      ['POST','integrations/smartthings/import',{scan_id:'cloud-2',devices:[{id:cloudDevice.id,room:'Unassigned'}]}],
-      ['PATCH','devices/cloud-switch',{on:true}],
-      ['POST','devices/cloud-switch/refresh',undefined],
-      ['POST','integrations/smartthings/discover',{}],
-      ['DELETE','integrations/smartthings/connection',undefined],
+    await waitFor('[data-power=garden]');
+    assert.deepEqual(writes.slice(7), [
+      ['POST','integrations/kasa/discover',{}],
+      ['POST','integrations/kasa/discover',{network_ids:['eth']}],
+      ['POST','integrations/kasa/import',{scan_id:'fixture-scan-5',devices:[{id:garden.id,room:'Unassigned'}]}],
     ]);
     await click('[data-page=settings]');
     await text('2 connected devices');
     await text(expectedVersion);
+    assert.equal(await evaluate('/SmartThings|personal access token/i.test(document.querySelector("#view").innerText)'), false);
     assert.equal(await evaluate('document.documentElement.scrollWidth <= innerWidth'), true);
     await click('[data-tab=household]');
     await click('#member-details summary');
@@ -444,28 +482,15 @@ test('owner discovers Kasa and SmartThings independently and imports reviewed de
     await click('[data-page=devices]');
     assert.equal(await evaluate('!!document.querySelector("[data-open]")'), false);
     await click('[data-page=settings]');
-    assert.equal(await evaluate('!!document.querySelector("[data-smartthings-form], [data-smartthings-disconnect]")'), false);
+    assert.equal(await evaluate('!!document.querySelector("#view [data-open]")'), false);
     assert.equal(await evaluate('!!document.querySelector("[data-tab=access]")'), false);
     await click('[data-tab=household]');
     await text('Only the owner can add household members.');
     await text(expectedVersion);
     assert.equal(await evaluate(visible('#member-details summary')), 0);
     assert.equal(await evaluate('localStorage.length + sessionStorage.length'), 0);
-    role = 'owner';
-    const unsafeOrigin = `http://roost-ui.invalid:${server.address().port}`;
-    const postCount = writes.length;
-    await send('Page.navigate', {url:unsafeOrigin});
-    await signIn();
-    assert.equal(await evaluate('location.origin'), unsafeOrigin);
-    await click('[data-page=devices]');
-    await waitFor('[data-open][aria-disabled=false]');
-    await click('[data-open]');
-    await click('#integration summary');
-    await click('[data-source=smartthings]');
-    await text('Open Roost over HTTPS');
-    assert.equal(await evaluate('!!document.querySelector("#smartthings-token")'), false);
-    assert.equal(writes.length, postCount);
-  }, ['--host-resolver-rules=MAP roost-ui.invalid 127.0.0.1', '--no-proxy-server']).finally(async () => {
+    assert.deepEqual(retiredRequests, [], 'the dashboard never calls retired SmartThings routes');
+  }).finally(async () => {
     releaseScan();
     releaseImport();
     server.closeAllConnections();
@@ -476,39 +501,32 @@ test('owner discovers Kasa and SmartThings independently and imports reviewed de
   });
 });
 
-test('compiled Roost lists and enrolls SmartThings over its real listener', {timeout:30_000}, async () => {
-  const scratch = await mkdtemp(join(tmpdir(), 'roost-smartthings-ui-'));
-  const password = 'disposable Browser SmartThings password';
-  const token = 'synthetic-smartthings-browser-token';
-  const ids = ['1b2feeab-1cbd-4b31-a47a-9977dfcbf914', '072ce776-4626-4b99-b8da-a823f94c7e75'];
-  const leaf = (id, label) => ({deviceId:id, label, name:'Fixture', deviceTypeName:'Test plug', components:[{id:'main', capabilities:[{id:'switch', version:1}]}]});
-  const items = [leaf(ids[0], 'Cloud desk lamp'), leaf(ids[1], 'Cloud spare lamp')];
-  const outboundCalls = [];
-  const commandBodies = [];
-  let power = 'off';
-  let releaseConnect, releaseDiscover;
-  const connectGate = new Promise(resolve => { releaseConnect = resolve; });
+test('compiled Roost enrolls an explicit Kasa subset and keeps it after restart', {timeout:30_000}, async () => {
+  const scratch = await mkdtemp(join(tmpdir(), 'roost-kasa-enrollment-ui-'));
+  const password = 'disposable browser Kasa enrollment password';
+  const outlets = ['Desk lamp', 'Spare lamp'].map((name, index) => ({key:`lamp-${index}`, address:`192.168.23.${index + 10}`,
+    kind:'switch', name, model:'Fixture outlet', on:false}));
+  const lookup = (host, key) => {
+    const item = outlets.find(item => item.key === key && item.address === host);
+    assert.ok(item, `Unexpected fixture device: ${host} ${key}`);
+    return item;
+  };
+  const powerWrites = [];
+  let scans = 0, releaseDiscover;
   const discoverGate = new Promise(resolve => { releaseDiscover = resolve; });
-  const dbPath = join(scratch, 'private', 'roost.sqlite');
-  const options = {dbPath, port:0, smartThingsFetch:async (url, init) => {
-    assert.equal(new Headers(init.headers).get('authorization'), `Bearer ${token}`);
-    assert.equal(init.redirect, 'error');
-    const target = new URL(url);
-    assert.equal(target.origin, 'https://api.smartthings.com');
-    outboundCalls.push([init.method, target.pathname + target.search]);
-    if (target.pathname === '/v1/devices') {
-      await (outboundCalls.length === 1 ? connectGate : discoverGate);
-      return Response.json({items});
-    }
-    if (target.pathname === `/v1/devices/${ids[0]}`) return Response.json(items[0]);
-    if (target.pathname === `/v1/devices/${ids[0]}/components/main/capabilities/switch/status`) return Response.json({switch:{value:power,timestamp:new Date().toISOString()}});
-    if (target.pathname === `/v1/devices/${ids[0]}/commands` && init.method === 'POST') {
-      const body = JSON.parse(init.body);
-      commandBodies.push(body);
-      power = body.commands[0].command;
-      return Response.json({results:[{id:'synthetic-command', status:'ACCEPTED'}]});
-    }
-    throw new Error('Unexpected synthetic SmartThings request');
+  const options = {dbPath:join(scratch, 'private', 'roost.sqlite'), port:0, kasaAdapter:{
+    async discover() {
+      scans++;
+      await discoverGate;
+      return outlets.map(item => ({...item}));
+    },
+    async read(host, key) { return {...lookup(host, key)}; },
+    async power(host, key, on) {
+      const item = lookup(host, key);
+      item.on = on;
+      powerWrites.push([key, on]);
+      return {...item};
+    },
   }};
   let server;
   try {
@@ -519,54 +537,42 @@ test('compiled Roost lists and enrolls SmartThings over its real listener', {tim
         await evaluate(`(() => { const form = document.querySelector('#auth-form'); form.elements.username.value='owner'; form.elements.password.value=${JSON.stringify(password)}; form.requestSubmit(); })()`);
         await waitFor('[data-page=home][aria-current=page]');
       };
-      const select = async () => {
-        await click('[data-page=devices]');
-        await waitFor('[data-open][aria-disabled=false]');
-        await click('[data-open]');
-        await click('#integration summary');
-        await click('[data-source=smartthings]');
-      };
       await send('Page.navigate', {url:server.url});
       await signIn();
-      await select();
-      await waitFor('#smartthings-token');
-      await evaluate(`document.querySelector('#smartthings-token').value=${JSON.stringify(token)}; document.querySelector('[data-smartthings-form]').requestSubmit()`);
-      await until('Token validation reaches synthetic transport', () => outboundCalls.length === 1);
-      await text('Checking SmartThings connection');
-      assert.equal(await evaluate('!!document.querySelector("#smartthings-token, [data-select]")'), false);
-      releaseConnect();
-      await until('Device list reaches synthetic transport', () => outboundCalls.length === 2);
-      await text('Checking SmartThings…');
+      await click('[data-page=devices]');
+      await click('[data-open][aria-disabled=false]');
+      await click('#integration summary');
+      await click('[data-source=kasa]');
+      await until('Discovery reaches the fixture transport', () => scans === 1);
+      await text('Checking the local network…');
       assert.equal(await evaluate('!!document.querySelector("[data-select]")'), false);
       releaseDiscover();
-      await text('Cloud spare lamp');
-      await click('#live-smartthings [data-select]');
+      await text('Spare lamp');
+      const selectedId = await evaluate(`[...document.querySelectorAll('#live-kasa .result')].find(row => row.querySelector('strong').textContent === 'Desk lamp').querySelector('[data-select]').dataset.select`);
+      await click(`#live-kasa [data-select="${selectedId}"]`);
       await click('[data-import]');
       await waitFor('[data-power]');
       await text('Unassigned');
-      await text('Cloud desk lamp');
+      await text('Desk lamp');
       assert.equal(await evaluate('document.querySelectorAll("[data-power]").length'), 1);
       await click('[data-power]');
       await waitFor('[data-power][aria-pressed=true]');
-      assert.deepEqual(commandBodies, [{commands:[{component:'main', capability:'switch', command:'on', arguments:[]}]}]);
-      power = 'off';
+      assert.deepEqual(powerWrites, [['lamp-0', true]]);
+      outlets[0].on = false;
       await click('[data-refresh-device]');
       await waitFor('[data-power][aria-pressed=false]');
-      assert.equal(commandBodies.length, 1);
       await server.close();
       server = undefined;
-      assert.equal((await readFile(dbPath)).includes(token), false);
-      const calls = outboundCalls.length;
       server = await startServer(options);
       await send('Page.navigate', {url:server.url});
       await signIn();
-      await text('Cloud desk lamp');
-      await select();
-      await waitFor('#smartthings-token');
-      assert.equal(outboundCalls.length, calls);
+      await text('Desk lamp');
+      await waitFor('[data-power][aria-pressed=false]');
+      assert.equal(await evaluate('document.querySelectorAll("[data-power]").length'), 1);
+      assert.equal(scans, 1);
+      assert.deepEqual(powerWrites, [['lamp-0', true]]);
     });
   } finally {
-    releaseConnect();
     releaseDiscover();
     await server?.close();
     await rm(scratch, {recursive:true, force:true, maxRetries:10, retryDelay:100}).catch(error => {
@@ -575,22 +581,24 @@ test('compiled Roost lists and enrolls SmartThings over its real listener', {tim
   }
 });
 
-test('owner manages disconnected devices in Chromium without replaying removal on readback retry', {timeout:35_000}, async () => {
+test('owner manages offline Kasa devices in Chromium without replaying removal on readback retry', {timeout:35_000}, async () => {
   const scratch = await mkdtemp(join(tmpdir(), 'roost-device-management-ui-'));
   const password = 'disposable Browser device management password';
   const names = ['Abandoned <plug>', 'Hall plug', 'Spare plug'];
-  const items = names.map((label, index) => ({deviceId:`1b2feeab-1cbd-4b31-a47a-9977dfcbf91${index}`, label,
-    name:'Fixture', deviceTypeName:'Test plug', components:[{id:'main', capabilities:[{id:'switch', version:1}]}]}));
-  let providerCalls = 0, server;
+  const outlets = names.map((name, index) => ({key:`management-${index}`, address:`192.168.23.${index + 10}`,
+    kind:'switch', name, model:'Fixture outlet', on:false}));
+  const powerWrites = [];
+  let offline = false, scans = 0, server;
   try {
-    server = await startServer({port:0, dbPath:join(scratch, 'private', 'roost.sqlite'), smartThingsFetch:async input => {
-      providerCalls++;
-      const path = new URL(input).pathname;
-      if (path === '/v1/devices') return Response.json({items});
-      if (path.endsWith('/status')) return Response.json({switch:{value:'off', timestamp:new Date().toISOString()}});
-      const item = items.find(item => path === `/v1/devices/${item.deviceId}`);
-      assert.ok(item, `Unexpected fixture transport call: ${path}`);
-      return Response.json(item);
+    server = await startServer({port:0, dbPath:join(scratch, 'private', 'roost.sqlite'), kasaAdapter:{
+      async discover() { scans++; return outlets.map(item => ({...item})); },
+      async read(host, key) {
+        const item = outlets.find(item => item.address === host && item.key === key);
+        assert.ok(item, `Unexpected fixture device: ${host} ${key}`);
+        if (offline) throw new Error('Fixture device offline');
+        return {...item};
+      },
+      async power(...args) { powerWrites.push(args); throw new Error('Management must not send power commands'); },
     }});
     let owner;
     const api = async (path, status, method = 'GET', body) => {
@@ -602,16 +610,15 @@ test('owner manages disconnected devices in Chromium without replaying removal o
     };
     owner = (await api('auth/setup', 201, 'POST', {username:'owner', password})).headers.get('X-Roost-Session');
     await api('accounts', 201, 'POST', {username:'member', password});
-    const connection = 'integrations/smartthings/connection';
-    await api(connection, 200, 'POST', {token:'synthetic-device-management-token'});
-    const scan = await (await api('integrations/smartthings/discover', 200, 'POST', {})).json();
+    const scan = await (await api('integrations/kasa/discover', 200, 'POST', {})).json();
     const deviceIds = names.map(name => scan.devices.find(device => device.name === name).id);
     const [target, hall, spare] = deviceIds;
-    await api('integrations/smartthings/import', 201, 'POST', {scan_id:scan.scan_id, devices:deviceIds.map(id => ({id,room:'Unassigned'}))});
+    await api('integrations/kasa/import', 201, 'POST', {scan_id:scan.scan_id, devices:deviceIds.map(id => ({id,room:'Unassigned'}))});
     const rule = await (await api('automations', 201, 'POST', {device_ids:deviceIds, enabled:false, virtual_device_name:'Grouped outlets'})).json();
-    await api(connection, 200, 'DELETE');
-    const callsBeforeManagement = providerCalls;
     const list = path => api(path, 200).then(response => response.json());
+    offline = true;
+    await api(`devices/${target}/refresh`, 503, 'POST');
+    assert.equal((await list('devices')).find(device => device.id === target).reachable, false);
     const launch = id => `[data-manage-device="${id}"]`;
     const dialog = '#device-dialog[open]';
     await withBrowser(join(scratch, 'browser'), async ({send, evaluate, until, waitFor, click, text, key}) => {
@@ -627,7 +634,7 @@ test('owner manages disconnected devices in Chromium without replaying removal o
       await text(names[0]);
       assert.equal(await evaluate('!!document.querySelector("[data-manage-device]")'), false, 'Home has no device management');
       await click('[data-page=devices]');
-      await waitFor(launch(target), 'Owner can manage the enrolled, disconnected SmartThings plug');
+      await waitFor(launch(target), 'Owner can manage the enrolled, offline Kasa plug');
       await waitFor(launch(rule.virtual_device_id), 'Owner can also manage the group’s virtual switch');
 
       // Corrupt only the acknowledgement or readback, after the real listener has answered.
@@ -656,7 +663,7 @@ test('owner manages disconnected devices in Chromium without replaying removal o
       await click('[data-remove-device]');
       await text(`Remove ${names[0]}?`);
       await text('fewer than two devices');
-      assert.match(await evaluate('document.querySelector("#remove-device-description").textContent'), /won’t change its power or remove it from Samsung SmartThings/);
+      assert.match(await evaluate('document.querySelector("#remove-device-description").textContent'), /won’t change its power or remove it from TP-Link Kasa/);
       assert.equal(await evaluate('document.querySelector("#device-dialog").scrollWidth <= document.querySelector("#device-dialog").clientWidth'), true);
       assert.equal(await focused('[data-cancel-device]'), true);
       await key('Escape', 27);
@@ -728,7 +735,8 @@ test('owner manages disconnected devices in Chromium without replaying removal o
       await click('[data-page=devices]');
       await text(names[2]);
       assert.equal(await evaluate('!!document.querySelector("[data-manage-device]")'), false);
-      assert.equal(providerCalls, callsBeforeManagement, 'Management must not contact the vendor');
+      assert.equal(scans, 1, 'Management must not run discovery');
+      assert.deepEqual(powerWrites, [], 'Management must not send power commands');
     });
   } finally {
     await server?.close();

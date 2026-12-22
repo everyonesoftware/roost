@@ -17,8 +17,8 @@ async function fixture(t: TestContext, initial = {a:false,b:false,c:false}) {
   let read: (id: string, on: boolean) => void = () => {};
   let beforeWrite: (id: string) => void = () => {};
   const engine = automationHome(db, {
-    smartThingsConnected:() => false, smartThingsEpoch:() => 0, blocked:() => false,
-    async operate({id},on,guard,_observation,expected) {
+    blocked:() => false,
+    async operate({id},on,guard,expected) {
       await guard();
       if (on !== undefined) {
         beforeWrite(id);

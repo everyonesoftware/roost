@@ -5,6 +5,7 @@
   "type": "module",
   "engines": { "node": ">=24.15.0" },
   "scripts": {
+    "prebuild": "node -e \"for (const file of ['smartthings.js', 'smartthings-home.js', 'smartthings.test.js']) require('node:fs').rmSync('dist/' + file, { force: true })\"",
     "build": "tsc -p tsconfig.json && node scripts/copy-web.mjs",
     "start": "node dist/main.js",
     "test": "npm run build && node --test \"dist/*.test.js\""

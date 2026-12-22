@@ -363,9 +363,9 @@ export function createKasaAdapter(io: { connectTcp?: ConnectTcp; createUdpSocket
       const reply = await request(before.childId ? { context: { child_ids: [before.childId] }, ...command } : command);
       const ack = fields(fields(fields(reply).system).set_relay_state);
       if (ack.err_code !== 0) throw new Error("Kasa device rejected the power command");
-      const after = selected(candidates(await request(sysinfo), address), key);
-      if (after.on !== on) throw new Error("Kasa power state was not confirmed");
-      return after;
+      // Return the verified physical state even when the relay did not change.
+      // The caller records that observation before rejecting the command result.
+      return selected(candidates(await request(sysinfo), address), key);
     }));
   }
 

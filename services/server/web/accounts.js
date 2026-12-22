@@ -36,6 +36,7 @@ let homeLoading = false;
 let mutation = null;
 let flow = null;
 let deviceAction = null;
+let deviceDetail = null;
 
 const owner = () => profile?.role === 'owner';
 const selectionLimit = 16;
@@ -101,6 +102,7 @@ function resetView() {
   automationError = '';
   accountListLoaded = accountLoading = homeLoading = false;
   page = 'home'; tab = 'integrations';
+  deviceDetail = null;
   if (wizard.open) closeWizard(false);
   if (deviceDialog.open) closeDeviceDialog(false);
   el('shell').hidden = true;
@@ -332,8 +334,15 @@ const blank = (title, copy, action = '') => `<section class="panel blank"><h2>${
 const retryHome = '<button type="button" class="soft" data-retry-home>Retry</button>';
 const isReal = device => device?.simulated === false;
 const isVirtual = device => isReal(device) && device.virtual === true && device.provider === 'roost';
-const isManageableDevice = device => isVirtual(device) ||
-  (isReal(device) && !device.virtual && ['kasa', 'smartthings'].includes(device.provider));
+const hasDeviceDetail = device => isReal(device) && !device.virtual && device.provider === 'kasa';
+const isManageableDevice = device => isVirtual(device) || hasDeviceDetail(device);
+const deviceIcons = new Map([['default','Default'], ['switch','Switch'], ['plug','Plug'], ['bulb','Light bulb'], ['tree','Christmas tree']]);
+const iconChoice = device => deviceIcons.has(device.icon) ? device.icon : 'default';
+function deviceGlyph(device, choice = iconChoice(device)) {
+  if (isVirtual(device)) return 'sync';
+  if (choice !== 'default' && deviceIcons.has(choice)) return choice;
+  return device.outlet || device.kind === 'plug' ? 'plug' : 'switch';
+}
 const roomFor = device => device.room || 'Unassigned';
 const kind = device => device.kind === 'plug' ? 'Smart plug' : device.kind === 'switch' ? 'On/off device' : device.kind;
 const provider = device => sources.find(source => source.id === device.provider)?.name ?? device.provider;
@@ -377,7 +386,7 @@ function reportedState(device) {
 
 let readingStatus = false;
 let controlRevision = 0;
-const mayReadStatus = () => profile && !document.hidden && !mutation && !homeLoading && !automationLoading && !wizard.open && !deviceDialog.open && ['home', 'devices'].includes(page) && devices?.some(device => device.provider === 'kasa' || isVirtual(device));
+const mayReadStatus = () => profile && !document.hidden && !mutation && !homeLoading && !automationLoading && !wizard.open && !deviceDialog.open && ['home', 'devices'].includes(page) && devices && (deviceDetail || devices.some(device => device.provider === 'kasa' || isVirtual(device)));
 async function readStatus() {
   if (readingStatus || !mayReadStatus()) return;
   const turn = generation, before = devices, revision = controlRevision;
@@ -393,7 +402,7 @@ async function readStatus() {
     if (latest.length !== before.length || latest.some((next, i) => {
       const prev = before[i];
       return (isVirtual(next) && virtualIsPaused(next, rules) !== virtualIsPaused(next, previousRules)) ||
-        ['id', 'on', 'reachable', 'room', 'name', 'kind', 'provider', 'model', 'outlet', 'virtual'].some(key => prev[key] !== next[key]);
+        ['id', 'on', 'reachable', 'room', 'name', 'kind', 'provider', 'model', 'outlet', 'virtual', 'icon'].some(key => prev[key] !== next[key]);
     })) render();
     else {
       const byId = new Map(latest.map(device => [device.id, device]));
@@ -404,6 +413,7 @@ async function readStatus() {
         if (node.textContent !== reported) node.textContent = reported;
       }
     }
+    if (deviceDetail && devices.some(device => device.id === deviceDetail.id)) loadDeviceHistory(false);
   } catch (error) {
     if (error.status === 401 && turn === generation && revision === controlRevision && mayReadStatus()) refresh(true);
   } finally { readingStatus = false; }
@@ -411,17 +421,24 @@ async function readStatus() {
 setInterval(readStatus, 5000);
 document.addEventListener('visibilitychange', readStatus);
 
-function deviceRow(device) {
+function deviceControls(device, manage = false) {
   const virtual = isVirtual(device);
-  const sub = virtual ? 'Virtual synchronized device' : [device.outlet ? `Outlet ${device.outlet}` : kind(device), provider(device), device.model].filter(Boolean).join(' · ');
   const disabled = !!mutation || homeLoading;
   const refreshButton = sources.some(source => source.id === device.provider) ? `<button type="button" class="ghost icon" data-refresh-device="${escape(device.id)}" aria-label="Refresh ${escape(device.name)}" title="Refresh device state" aria-disabled="${disabled}">${icon('refresh')}</button>` : '';
   const powerButton = virtual ? [true, false].map(on => {
     const label = on ? 'On' : 'Off';
     return `<button type="button" class="power" data-power="${escape(device.id)}" data-on="${on}" aria-label="Turn ${escape(device.name)} ${label.toLowerCase()}" aria-disabled="${disabled || !!automationPending || virtualIsPaused(device)}">${label}</button>`;
   }).join('') : typeof device.on === 'boolean' ? `<button type="button" class="power" data-power="${escape(device.id)}" aria-label="Power for ${escape(device.name)} (last reported)" aria-pressed="${device.on}" aria-disabled="${disabled || device.reachable === false}">${icon('power')}${device.on ? 'On' : 'Off'}</button>` : '';
-  const manageButton = page === 'devices' && owner() && isManageableDevice(device) ? `<button type="button" class="ghost icon" data-manage-device="${escape(device.id)}" aria-label="Options for ${escape(device.name)}" title="Device options" aria-haspopup="dialog" aria-disabled="${disabled || automationLoading}">${icon('more')}</button>` : '';
-  return `<div class="item${virtual ? ' virtual-device' : ''}"><span class="symbol">${icon(virtual ? 'sync' : device.outlet || device.kind === 'plug' ? 'plug' : 'switch')}</span><div class="itemtext"><strong>${escape(device.name)}</strong><small>${escape(sub)}</small><small data-reported="${escape(device.id)}">${escape(reportedState(device))}</small></div><div class="device-actions">${refreshButton}${powerButton}${manageButton}</div></div>`;
+  const manageButton = manage && page === 'devices' && owner() && isManageableDevice(device) ? `<button type="button" class="ghost icon" data-manage-device="${escape(device.id)}" aria-label="Options for ${escape(device.name)}" title="Device options" aria-haspopup="dialog" aria-disabled="${disabled || automationLoading}">${icon('more')}</button>` : '';
+  return `<div class="device-actions">${refreshButton}${powerButton}${manageButton}</div>`;
+}
+
+function deviceRow(device) {
+  const virtual = isVirtual(device);
+  const sub = virtual ? 'Virtual synchronized device' : [device.outlet ? `Outlet ${device.outlet}` : kind(device), provider(device), device.model].filter(Boolean).join(' · ');
+  const content = `<span class="symbol">${icon(deviceGlyph(device))}</span><span class="itemtext"><strong>${escape(device.name)}</strong><small>${escape(sub)}</small><small data-reported="${escape(device.id)}">${escape(reportedState(device))}</small></span>`;
+  const opener = hasDeviceDetail(device) ? `<button type="button" class="device-link" data-device-detail="${escape(device.id)}" aria-label="${escape(device.name)}" aria-disabled="${!!mutation || homeLoading}">${content}${icon('next')}</button>` : content;
+  return `<div class="item${virtual ? ' virtual-device' : ' physical-device'}">${opener}${deviceControls(device, true)}</div>`;
 }
 
 function roomGroups() {
@@ -444,8 +461,7 @@ function savedScenes() {
 function connections() {
   if (!devices) return homeLoading ? '<p class="muted">Loading connections…</p>' : unavailable + retryHome;
   const connected = devices.filter(device => device.provider === 'kasa').length;
-  const cloud = devices.filter(device => device.provider === 'smartthings').length;
-  return `<p><strong>TP-Link Kasa</strong></p><small>Local network · ${count(connected, 'connected device')}</small>${cloud ? `<p><strong>Samsung SmartThings</strong></p><small>Cloud · ${count(cloud, 'added device')}</small>` : ''}`;
+  return `<p><strong>TP-Link Kasa</strong></p><small>Local network · ${count(connected, 'connected device')}</small>`;
 }
 const syncWords = /[\p{L}\p{N}][\p{L}\p{N}\p{M}]*/gu;
 const normalizeWord = word => word.normalize('NFD').replace(/\p{M}/gu, '').toLowerCase();
@@ -494,7 +510,7 @@ function highlighted(value, query) {
 const syncKinds = {plug:'plug', switch:'switch', light:'light'};
 function eligibleAutomationDevices(id) {
   const occupied = new Set(automations.filter(rule => rule.id !== id).flatMap(rule => rule.device_ids));
-  return devices.filter(device => !device.virtual && ['kasa', 'smartthings'].includes(device.provider) && typeof device.on === 'boolean' &&
+  return devices.filter(device => hasDeviceDetail(device) && typeof device.on === 'boolean' &&
     Object.hasOwn(syncKinds, device.kind) && !occupied.has(device.id));
 }
 
@@ -691,14 +707,142 @@ async function saveAutomation(write) {
   }
 }
 
+function openDeviceDetail(id) {
+  if (deviceDetail || mutation || homeLoading || !['home', 'devices'].includes(page) || !hasDeviceDetail(devices?.find(device => device.id === id))) return;
+  deviceDetail = {id, days:1, history:null, error:'', pending:false, request:0};
+  text('home-status'); text('home-error');
+  render(true);
+  loadDeviceHistory();
+}
+
+function leaveDeviceDetail() {
+  const id = deviceDetail?.id;
+  if (!id || mutation) return;
+  deviceDetail = null;
+  text('home-status'); text('home-error');
+  render(true);
+  [...view.querySelectorAll('[data-device-detail]')].find(button => button.dataset.deviceDetail === id)?.focus();
+}
+
+function deviceDetailMarkup() {
+  const device = devices?.find(row => row.id === deviceDetail.id);
+  const back = `<button type="button" class="link automation-back" data-back-device aria-disabled="${!!mutation}">${icon('arrow')}Back to ${page === 'home' ? 'Home' : 'Devices'}</button>`;
+  if (!hasDeviceDetail(device)) return `${back}<div class="pagehead"><h1 tabindex="-1">Device unavailable</h1></div>`;
+  const appearance = iconChoice(device);
+  return `${back}<div class="pagehead device-detail-heading"><div><h1 tabindex="-1">${escape(device.name)}</h1><p>${escape(device.outlet ? `Outlet ${device.outlet}` : kind(device))} · ${escape(roomFor(device))}</p></div></div>
+    <section class="panel device-current" aria-labelledby="device-current-title">
+      <span class="symbol">${icon(deviceGlyph(device))}</span><div class="itemtext"><h2 id="device-current-title">Current state</h2><small data-reported="${escape(device.id)}">${escape(reportedState(device))}</small></div>${deviceControls(device)}
+    </section>
+    <div class="device-detail-grid">
+      <section class="panel" aria-labelledby="device-history-title">
+        <div class="sidehead"><h2 id="device-history-title">State history</h2><select id="device-history-range" class="device-field history-range" aria-label="History range"><option value="1">Last 24 hours</option><option value="7"${deviceDetail.days === 7 ? ' selected' : ''}>Last 7 days</option></select></div>
+        <div data-history-content>${historyMarkup(deviceDetail)}</div>
+      </section>
+      <section class="panel device-facts" aria-labelledby="device-facts-title">
+        <div class="sidehead"><h2 id="device-facts-title">Device details</h2>${owner() ? `<button type="button" class="soft" data-edit-device aria-haspopup="dialog" aria-disabled="${!!mutation || homeLoading}">Edit device</button>` : ''}</div>
+        <dl class="settingsbody" data-device-facts>
+          <div><dt>Integration</dt><dd>${escape(provider(device))}${device.model ? `<small>${escape(device.model)}</small>` : ''}</dd></div>
+          <div><dt>Name</dt><dd>${escape(device.name)}</dd></div>
+          <div><dt>Room</dt><dd>${escape(roomFor(device))}</dd></div>
+          <div><dt>Icon</dt><dd>${icon(deviceGlyph(device))} ${deviceIcons.get(appearance)}</dd></div>
+        </dl>
+      </section>
+    </div>`;
+}
+
+const knownState = value => value === null || typeof value === 'boolean';
+function parseDeviceHistory(data, id) {
+  const start = Date.parse(data?.from), end = Date.parse(data?.to);
+  if (data?.id !== id || !Number.isFinite(start) || !Number.isFinite(end) || start >= end || !knownState(data.initial) ||
+      typeof data.truncated !== 'boolean' || !Array.isArray(data.events)) throw new Error('Invalid device history.');
+  let last = start;
+  const events = data.events.map(entry => {
+    const at = Date.parse(entry?.at);
+    if (!Number.isFinite(at) || at < last || at > end || !knownState(entry.on)) throw new Error('Invalid device history event.');
+    last = at;
+    return {at, on:entry.on};
+  });
+  return {start, end, events, initial:data.initial, truncated:data.truncated};
+}
+
+const historyTime = new Intl.DateTimeFormat(undefined, {hour:'numeric', minute:'2-digit'});
+const historyDay = new Intl.DateTimeFormat(undefined, {month:'short', day:'numeric'});
+const historyStamp = new Intl.DateTimeFormat(undefined, {month:'short', day:'numeric', hour:'numeric', minute:'2-digit'});
+function historyMarkup(state) {
+  const history = state.history;
+  const retry = state.error ? `<div class="settingsbody history-message"><p class="error">Could not refresh state history.</p><button type="button" class="soft" data-retry-history>Retry</button></div>` : '';
+  if (!history) return retry || '<p class="settingsbody muted" role="status">Loading state history…</p>';
+  const {start, end, events, initial, truncated} = history;
+  if (!events.length && initial === null) return retry + '<p class="settingsbody muted">No state history recorded in this range yet.</p>';
+  const x = at => ((at - start) / (end - start) * 600).toFixed(2);
+  const level = on => on ? 10 : 90;
+  let line = '', fill = '', from = start, current = initial;
+  const rows = [];
+  for (const entry of [...events, {at:end, on:null, end:true}]) {
+    if (current !== null) {
+      line += `M${x(from)} ${level(current)}H${x(entry.at)}`;
+      if (entry.on !== null) line += `V${level(entry.on)}`;
+      if (current) fill += `M${x(from)} 90V10H${x(entry.at)}V90Z`;
+    }
+    if (!entry.end) {
+      const label = entry.on === null ? 'Not confirmed' : current === null ? (entry.on ? 'Reported on' : 'Reported off') : (entry.on ? 'Turned on' : 'Turned off');
+      rows.push(`<li><span class="history-dot${entry.on ? ' on' : ''}" aria-hidden="true"></span><strong>${label}</strong><time datetime="${new Date(entry.at).toISOString()}">${escape(historyStamp.format(entry.at))}</time></li>`);
+    }
+    current = entry.on;
+    from = entry.at;
+  }
+  const ticks = Array.from({length:5}, (_, i) => `<span>${escape((state.days === 1 ? historyTime : historyDay).format(start + (end - start) * i / 4))}</span>`).join('');
+  rows.reverse();
+  return `${retry}<div class="settingsbody"><div class="history-chart" aria-hidden="true"><div class="history-axis"><span>On</span><span>Off</span></div><svg viewBox="0 0 600 100" preserveAspectRatio="none"><path class="history-gridline" d="M0 10H600 M0 90H600"/><path class="history-fill" d="${fill}"/><path class="history-line" d="${line}"/></svg><div class="history-times">${ticks}</div></div>
+    ${truncated ? '<small>Only the most recent changes in this range are shown.</small>' : ''}${initial === null || events.some(event => event.on === null) ? '<small class="history-gap">Gaps mean the state wasn’t confirmed.</small>' : ''}</div>
+    ${rows.length ? `<ul class="history-events" aria-label="Most recent state changes">${rows.slice(0, 5).join('')}</ul>${rows.length > 5 ? `<details class="history-more"><summary>Earlier state changes</summary><ul class="history-events" aria-label="Earlier state changes">${rows.slice(5).join('')}</ul></details>` : ''}` : `<p class="settingsbody muted">No state changes in this range. Last recorded state: ${initial ? 'On' : 'Off'}.</p>`}`;
+}
+
+function paintDeviceHistory(state) {
+  const content = view.querySelector('[data-history-content]');
+  if (!content || state !== deviceDetail) return;
+  const details = content.querySelector('details');
+  const expanded = details?.open, restore = content.contains(document.activeElement);
+  content.innerHTML = historyMarkup(state);
+  if (expanded && content.querySelector('details')) content.querySelector('details').open = true;
+  if (restore) (content.querySelector('[data-retry-history], summary') || el('device-history-range')).focus({preventScroll:true});
+}
+
+async function loadDeviceHistory(interactive = true) {
+  const state = deviceDetail;
+  if (!state || (!interactive && state.pending)) return;
+  const request = ++state.request, turn = generation;
+  state.pending = true;
+  if (interactive) { state.error = ''; paintDeviceHistory(state); }
+  try {
+    const raw = await api(`devices/${encodeURIComponent(state.id)}/history?days=${state.days}`);
+    if (turn !== generation || state !== deviceDetail || request !== state.request) return;
+    const history = parseDeviceHistory(raw, state.id);
+    state.history = history;
+    state.error = '';
+  } catch (error) {
+    if (turn !== generation || state !== deviceDetail || request !== state.request) return;
+    if (error.status === 401) return refresh(true);
+    state.error = message(error);
+  } finally {
+    if (turn === generation && state === deviceDetail && request === state.request) {
+      state.pending = false;
+      if (!deviceDialog.open) paintDeviceHistory(state);
+    }
+  }
+}
+
 function render(focus = false) {
   if (!profile) return;
   const previous = document.activeElement;
-  const keys = ['power', 'refreshDevice', 'manageDevice', 'deviceRoom', 'tab', 'open', 'retryHome', 'toggleAutomation', 'newAutomation', 'editAutomation', 'retryAutomations'];
+  const keys = ['power', 'refreshDevice', 'manageDevice', 'deviceRoom', 'deviceDetail', 'backDevice', 'editDevice', 'retryHistory', 'tab', 'open', 'retryHome', 'toggleAutomation', 'newAutomation', 'editAutomation', 'retryAutomations'];
   const active = view.contains(previous) && keys.find(key => Object.hasOwn(previous.dataset, key));
   const activeValue = active && previous.dataset[active];
   const activeOn = active === 'power' ? previous.dataset.on : undefined;
   const headingFocused = view.querySelector('h1') === previous;
+  const historyRangeFocused = previous.id === 'device-history-range';
+  const historyExpanded = view.querySelector('.history-more')?.open;
+  const historySummaryFocused = previous.matches('.history-more summary');
   for (const button of document.querySelectorAll('[data-page]')) {
     if (button.dataset.page === page) button.setAttribute('aria-current', 'page');
     else button.removeAttribute('aria-current');
@@ -716,14 +860,18 @@ function render(focus = false) {
   else if (!devices.length) roomContent = page === 'home' ? '<div class="panel blank muted">No devices yet</div>' :
     blank('No devices yet', owner() ? 'Connect devices already set up in the manufacturer’s app.' : 'Ask the household owner to add compatible devices.', addButton());
   else roomContent = roomsMarkup(roomGroups());
-  if (page === 'home') view.innerHTML = `<div class="pagehead"><h1 tabindex="-1">Home</h1></div><section>${roomsHeading}${roomContent}</section>`;
+  if (deviceDetail) {
+    view.innerHTML = deviceDetailMarkup();
+    if (historyExpanded && view.querySelector('.history-more')) view.querySelector('.history-more').open = true;
+  }
+  else if (page === 'home') view.innerHTML = `<div class="pagehead"><h1 tabindex="-1">Home</h1></div><section>${roomsHeading}${roomContent}</section>`;
   else if (page === 'devices') view.innerHTML = header('Household', 'Devices', 'All connected devices in your home, grouped by room.', devices?.length ? addButton() : '') + `<div class="narrow">${devices?.length ? roomsHeading : ''}${roomContent}</div>`;
   else if (page === 'scenes') view.innerHTML = header('Household', 'Scenes', 'View the household’s saved scenes.') + `<section class="panel settingsbody narrow"><h2>Saved scenes</h2>${savedScenes()}</section>`;
   else if (page === 'automations') renderAutomations();
   else view.innerHTML = header(owner() ? 'Owner workspace' : 'Household', 'Settings', 'Manage connections and household access.') +
     `<div class="narrow">
       <section class="panel version-panel" aria-labelledby="current-version"><h2 id="current-version">Current version</h2><span class="muted">${escape(buildVersion)}</span></section>
-      <div class="settings-tabs" role="group" aria-label="Settings sections">${Object.entries({integrations:'Integrations', household:'Household', ...(owner() && proxySettingsSupported && {access:'Access'})}).map(([name, label]) => `<button type="button" class="ghost" data-tab="${name}" aria-pressed="${tab === name}">${label}</button>`).join('')}</div>${tab === 'integrations' ? `<section class="panel"><div class="sidehead"><h2>Integrations</h2>${addButton()}</div><div class="settingsbody">${connections()}${owner() ? '<p class="muted">To connect or disconnect Samsung SmartThings, choose it in Add devices.</p>' : ''}</div></section>` : ''}
+      <div class="settings-tabs" role="group" aria-label="Settings sections">${Object.entries({integrations:'Integrations', household:'Household', ...(owner() && proxySettingsSupported && {access:'Access'})}).map(([name, label]) => `<button type="button" class="ghost" data-tab="${name}" aria-pressed="${tab === name}">${label}</button>`).join('')}</div>${tab === 'integrations' ? `<section class="panel"><div class="sidehead"><h2>Integrations</h2>${addButton()}</div><div class="settingsbody">${connections()}</div></section>` : ''}
     </div>`;
   document.title = `${view.querySelector('h1').textContent} · Roost`;
   if (household) loadAccounts();
@@ -734,6 +882,8 @@ function render(focus = false) {
     window.scrollTo(0, 0);
   } else if (headingFocused) {
     view.querySelector('h1').focus({preventScroll:true});
+  } else if (historyRangeFocused || historySummaryFocused) {
+    (view.querySelector(historySummaryFocused ? '.history-more summary' : '#device-history-range') || view.querySelector('h1')).focus({preventScroll:true});
   } else if (active && !wizard.open && !deviceDialog.open) {
     const equivalent = [...view.querySelectorAll('button, [data-device-room]')].find(node => node.dataset[active] === activeValue && node.dataset.on === activeOn);
     (equivalent || view.querySelector('h1')).focus();
@@ -751,11 +901,27 @@ function openDeviceDialog(id) {
   deviceDialog.querySelector('[data-rename-device]').focus();
 }
 
+function openDeviceEditor() {
+  if (!deviceDetail || !owner() || mutation || homeLoading || wizard.open || deviceAction) return;
+  const target = devices?.find(device => device.id === deviceDetail.id);
+  if (!hasDeviceDetail(target)) return;
+  controlRevision++;
+  deviceAction = {target, mode:'metadata', name:target.name, room:roomFor(target), icon:iconChoice(target), retry:false};
+  renderDeviceDialog();
+  deviceDialog.showModal();
+  el('device-name').select();
+}
+
 function closeDeviceDialog(restore = true, removed = false) {
   const state = deviceAction;
   deviceAction = null;
   deviceDialog.close();
   deviceDialog.replaceChildren();
+  if (restore && state?.mode === 'metadata' && deviceDetail?.id === state.target.id) {
+    view.querySelector('[data-edit-device]')?.focus();
+    loadDeviceHistory(false);
+    return;
+  }
   if (!restore || !state || page !== 'devices') return;
   const launcher = [...view.querySelectorAll('[data-manage-device]')].find(button => button.dataset.manageDevice === state.target.id);
   const room = [...view.querySelectorAll('[data-device-room]')].find(heading => heading.dataset.deviceRoom === roomFor(state.target));
@@ -768,28 +934,88 @@ function renderDeviceDialog(error = '') {
   const busy = mutation === deviceAction;
   const renaming = mode === 'rename';
   const removing = mode === 'remove';
+  const editing = mode === 'metadata';
   const virtual = isVirtual(target);
-  const title = renaming ? 'Rename device' : removing ? `Remove ${target.name}?` : `Options for ${target.name}`;
+  const title = editing ? 'Edit device' : renaming ? 'Rename device' : removing ? `Remove ${target.name}?` : `Options for ${target.name}`;
   const removal = virtual ? '<p>This removes only the virtual switch. The sync group and its physical devices stay as they are.</p>' :
     `<p>This removes the device from Roost only. It won’t change its power or remove it from ${escape(provider(target))}.</p><p>Roost removes it from any sync group. If fewer than two devices remain, Roost deletes the group and its virtual device, if it has one. Otherwise the group stays.</p>`;
-  const body = renaming ? `<label>Device name<input id="device-name" name="name" autocomplete="off" value="${escape(name)}"${busy || retry ? ' disabled' : ''}></label>` :
+  const locked = busy || retry ? ' disabled' : '';
+  const nameField = `<label>${editing ? 'Name' : 'Device name'}<input id="device-name" name="name" autocomplete="off" value="${escape(name)}"${locked}></label>`;
+  const body = editing ? `${nameField}<label>Room<input id="device-room" name="room" list="device-rooms" autocomplete="off" value="${escape(deviceAction.room)}"${locked}></label>
+    <datalist id="device-rooms">${[...new Set(['Unassigned', ...devices.map(roomFor)])].map(room => `<option value="${escape(room)}"></option>`).join('')}</datalist>
+    <div class="device-appearance"><span class="symbol" data-device-icon-preview>${icon(deviceGlyph(target, deviceAction.icon))}</span><label>Icon<select id="device-icon" name="icon" class="device-field"${locked}>${[...deviceIcons].map(([key, label]) => `<option value="${key}"${deviceAction.icon === key ? ' selected' : ''}>${label}</option>`).join('')}</select></label></div>` :
+    renaming ? nameField :
     removing ? `<div id="remove-device-description">${removal}</div>` :
     `<div class="device-option-actions"><button class="soft" type="button" data-rename-device>Rename device</button>${virtual ? '<button class="soft" type="button" data-edit-virtual-group>Edit sync group</button>' : ''}<button class="soft danger-text" type="button" data-remove-device>Remove from Roost…</button></div>`;
-  deviceDialog.innerHTML = `<form method="post" novalidate><div class="dlghead"><h2 id="device-dialog-title" tabindex="-1">${escape(title)}</h2></div><div class="dlgbody">${body}<div class="error" id="device-dialog-error" role="alert"></div></div><div class="dlgfoot">
+  deviceDialog.innerHTML = `<form method="post" novalidate><div class="dlghead"><h2 id="device-dialog-title" tabindex="-1">${escape(title)}</h2>${editing ? `<button type="button" class="ghost icon" data-cancel-device aria-label="Close"${busy ? ' disabled' : ''}>${icon('close')}</button>` : ''}</div><div class="dlgbody">${body}<div class="error" id="device-dialog-error" role="alert"></div></div><div class="dlgfoot">
     <button class="soft" type="button" data-cancel-device${busy ? ' disabled' : ''}>${retry && !busy ? 'Close without confirmation' : 'Cancel'}</button>${busy ? '<span role="status">Checking device change…</span>' :
     retry ? '<button class="primary" type="button" data-check-device>Check again</button>' :
-    mode === 'options' ? '' : `<button class="${removing ? 'soft danger' : 'primary'}" type="submit" data-confirm-device>${removing ? 'Remove from Roost' : 'Save name'}</button>`}</div></form>`;
+    mode === 'options' ? '' : `<button class="${removing ? 'soft danger' : 'primary'}" type="submit" data-confirm-device>${editing ? 'Save changes' : removing ? 'Remove from Roost' : 'Save name'}</button>`}</div></form>`;
   if (removing) deviceDialog.setAttribute('aria-describedby', 'remove-device-description');
   else deviceDialog.removeAttribute('aria-describedby');
   text('device-dialog-error', error);
-  if (deviceDialog.open) (busy ? el('device-dialog-title') : deviceDialog.querySelector(retry ? '[data-check-device]' : renaming ? '#device-name' : '[data-cancel-device]')).focus();
+  if (deviceDialog.open) (busy ? el('device-dialog-title') : deviceDialog.querySelector(retry ? '[data-check-device]' : renaming || editing ? '#device-name' : '[data-cancel-device]')).focus();
 }
 
 const validDeviceRow = row => row && validKey(row.id) && validKey(row.name) && validKey(row.provider) && validKey(row.kind) && typeof row.simulated === 'boolean';
 
+async function changeDeviceMetadata(state, checking) {
+  const {target} = state;
+  if (deviceDetail?.id !== target.id || !hasDeviceDetail(devices?.find(device => device.id === target.id))) return;
+  if (!checking) {
+    const normalize = value => value.replace(/^\p{White_Space}+|\p{White_Space}+$/gu, '');
+    const name = normalize(el('device-name').value), room = normalize(el('device-room').value) || 'Unassigned';
+    const choice = el('device-icon').value;
+    const valid = value => value && new TextEncoder().encode(value).length <= 120 && !/[\x00-\x1f\x7f]/u.test(value);
+    if (!valid(name) || !valid(room) || !deviceIcons.has(choice)) {
+      const field = !valid(name) ? 'name' : !valid(room) ? 'room' : 'icon';
+      text('device-dialog-error', field === 'icon' ? 'Choose a device icon.' : `Use a ${field} up to 120 UTF-8 bytes without control characters.`);
+      el(`device-${field}`).focus();
+      return;
+    }
+    Object.assign(state, {name, room, icon:choice});
+  }
+  const body = {name:state.name, room:state.room, icon:state.icon};
+  const path = `devices/${encodeURIComponent(target.id)}/metadata`;
+  const matches = row => validDeviceRow(row) && hasDeviceDetail(row) && row.id === target.id && row.provider === target.provider &&
+    row.name === body.name && row.room === body.room && row.icon === body.icon;
+  const turn = generation;
+  mutation = state;
+  controlRevision++;
+  renderDeviceDialog();
+  let verified = false, error = '';
+  try {
+    if (!checking) {
+      const ack = await api(path, 'PUT', body);
+      state.retry = true;
+      if (!matches(ack)) throw new Error('The response did not match the device change.');
+    }
+    if (turn !== generation) return;
+    const saved = await api(path);
+    if (turn !== generation) return;
+    if (!matches(saved)) throw new Error('The device details did not match the requested change.');
+    upsertDevices([saved]);
+    verified = true;
+  } catch (e) {
+    if (turn !== generation) return;
+    if (e.status === 401) return refresh(true);
+    const rejected = !checking && !state.retry && e.hasServerError && [400, 403, 404, 409, 422, 503].includes(e.status);
+    state.retry = !rejected;
+    error = rejected ? message(e) : `Could not confirm the device change. ${message(e)}`;
+  } finally {
+    if (turn === generation) {
+      mutation = null;
+      if (verified) { render(); closeDeviceDialog(); }
+      else renderDeviceDialog(error);
+    }
+  }
+}
+
 async function changeDevice(checking = false) {
   const state = deviceAction;
-  if (!state || !owner() || page !== 'devices' || mutation || state.mode === 'options' || state.retry !== checking) return;
+  if (!state || !owner() || mutation || state.mode === 'options' || state.retry !== checking) return;
+  if (state.mode === 'metadata') return changeDeviceMetadata(state, checking);
+  if (page !== 'devices') return;
   const {target, mode} = state;
   const removing = mode === 'remove';
   const virtual = isVirtual(target);
@@ -935,37 +1161,37 @@ async function control(button, check = false) {
       if (Array.isArray(latest)) devices = latest.filter(isReal);
       else if (devices) devices = devices.map(device => device.id === target.id ? {...device, on:undefined, reachable:false} : device);
     }
+    if (!virtual && e.status === 503 && deviceDetail?.id === target.id) {
+      const detail = deviceDetail;
+      const latest = await api(`devices/${id}/metadata`).catch(error => error);
+      if (turn !== generation) return;
+      if (latest?.status === 401) return refresh(true);
+      if (deviceDetail === detail && validDeviceRow(latest) && hasDeviceDetail(latest) && latest.id === target.id && latest.provider === target.provider) upsertDevices([latest]);
+    }
     if (['home', 'devices'].includes(page)) { text('home-status'); text('home-error', `${target.name}: ${message(e)}`); }
   } finally {
-    if (turn === generation) { mutation = null; render(); }
+    if (turn === generation) {
+      mutation = null;
+      render();
+      if (deviceDetail?.id === target.id) loadDeviceHistory();
+    }
   }
 }
 
 const sources = [
   {id:'kasa', name:'TP-Link Kasa', note:'Scans the local network', pending:'Checking the local network…'},
-  {id:'smartthings', name:'Samsung SmartThings', note:'Lists devices from your SmartThings account', pending:'Checking SmartThings…'},
 ];
-const [kasa, smartthings] = sources;
+const [kasa] = sources;
 const sourceFor = key => key === 'direct' ? kasa : sources.find(source => source.id === key);
 const integrationPath = source => `integrations/${source.id}/`;
 const scanQueues = new Map();
 const back = '<button type="button" class="soft" data-back>Back</button>';
 const add = '<button type="button" class="primary" data-import disabled>Add devices</button>';
 const kasaInfo = '<p class="info">Roost supports compatible legacy Kasa plugs and switches already set up in the Kasa app. No TP-Link account credentials are needed.</p>';
-const tokenOrigin = location.protocol === 'https:' || (location.protocol === 'http:' && ['localhost', '127.0.0.1'].includes(location.hostname));
-const connectionPath = integrationPath(smartthings) + 'connection';
-const flowLocked = () => flow?.busy || flow?.changingConnection;
-const tokenHelp = '<p id="smartthings-token-help" class="muted">This temporary personal access token expires after 24 hours. Roost holds it only in memory and removes it when the server restarts. Disconnect to remove it sooner.</p>';
-
-function clearSmartThingsToken() {
-  const input = el('smartthings-token');
-  if (input) input.value = '';
-}
-window.addEventListener('pagehide', clearSmartThingsToken);
+const flowLocked = () => flow?.busy;
 
 function closeWizard(restore = true) {
   const launch = flow?.launch;
-  clearSmartThingsToken();
   flow = null;
   if (wizard.open) wizard.close();
   el('flow').replaceChildren();
@@ -997,13 +1223,12 @@ function activeChecks() {
   return flow.manual ? ['direct'] : sources.map(({id}) => id).filter(id => flow.included.has(id));
 }
 function renderWizard() {
-  clearSmartThingsToken();
   text('wizard-title', flow.manual ? 'Enter an IP address' : 'Add devices');
   text('wizard-error');
   el('flow').innerHTML = (flow.manual ? `<h3>Check one Kasa device directly</h3><p class="muted">Use a known IP address the Roost server can reach. The local network selection doesn’t apply.</p><div class="entry"><label for="address">Device IP address<input id="address" value="${escape(flow.address)}" inputmode="decimal" autocomplete="off" spellcheck="false" maxlength="15" placeholder="192.168.1.24"></label><button type="button" class="soft" data-scan="manual">Check address</button></div>${kasaInfo}${resultSection('direct')}` :
     `<div class="filterbar"><div><div class="picker-label" aria-hidden="true">Integrations</div>${picker('integration', 'Integrations', sources.map(({id,name,note}) => pickerOption('data-source', id, name, note)).join(''))}</div>
-    <div id="local-options" hidden><div class="picker-label" aria-hidden="true">Local networks to scan <small>· TP-Link Kasa only</small></div>${picker('network', 'Local networks to scan (TP-Link Kasa only)', pickerOption('data-automatic', '', 'Automatic', 'Scan all eligible networks') + (flow.networks ?? []).map(({id,name,subnet}) => pickerOption('data-network', id, name, subnet)).join('') + '<p id="network-note" class="muted" role="status"></p>')}</div></div>
-    <p id="find-hint" class="muted">Choose an integration to start looking for devices. You can choose more than one.</p>
+    <div id="local-options" hidden><div class="picker-label" aria-hidden="true">Local networks to scan</div>${picker('network', 'Local networks to scan', pickerOption('data-automatic', '', 'Automatic', 'Scan all eligible networks') + (flow.networks ?? []).map(({id,name,subnet}) => pickerOption('data-network', id, name, subnet)).join('') + '<p id="network-note" class="muted" role="status"></p>')}</div></div>
+    <p id="find-hint" class="muted">Choose TP-Link Kasa to start looking for devices.</p>
     <div aria-label="Discovery results">${sources.map(({id}) => resultSection(id)).join('')}</div>
     <div id="kasa-info" hidden>${kasaInfo}</div><div class="setup-alternatives"><button type="button" class="link" data-manual>Enter an IP address</button></div>`) + '<p id="live-status" class="sr-only" role="status"></p>';
   el('foot').innerHTML = (flow.manual ? back : '<button type="button" class="soft" data-close>Cancel</button>') + add;
@@ -1061,23 +1286,12 @@ function renderCheck(key, announce = false) {
   const section = el(`live-${key}`);
   if (!section) return;
   const check = flow.checks.get(key);
-  if (key === smartthings.id) clearSmartThingsToken();
   section.hidden = !check || !activeChecks().includes(key);
   if (section.hidden) { section.replaceChildren(); return; }
   const source = sourceFor(key);
-  if (source === smartthings && check.connection !== true) {
-    const status = check.error || (check.connection === false ? 'Not connected' : 'Checking SmartThings connection…');
-    let action = '';
-    if (check.connection === false) {
-      action = tokenHelp + (tokenOrigin && owner() ? `<form data-smartthings-form autocomplete="off"><div class="entry"><label for="smartthings-token">Personal access token<input id="smartthings-token" type="password" autocomplete="off" spellcheck="false" autocapitalize="off" aria-describedby="smartthings-token-help" required></label><button class="soft" type="submit">Connect SmartThings</button></div></form>` : '<p class="info">Open Roost over HTTPS or on this computer’s loopback address to enter a token.</p>');
-    } else if (check.error) action = `<button type="button" class="link" data-rescan="${key}">Check connection again</button>`;
-    renderCheckContent(section, source, status, check.error, action, announce);
-    return;
-  }
   const status = check.error || (!check.devices ? (key === 'direct' ? 'Checking the device address…' : source.pending || 'Checking…') : check.devices.length ? `${count(check.devices.length, 'device')} found` : 'No compatible devices found');
   const contents = (check.devices?.length ? candidateRows(key, check) : '') +
-    (!check.devices?.length && (check.devices || check.error) ? (key === 'direct' ? '<p class="muted">Check that the device is powered on and reachable from the Roost server.</p>' : `<button type="button" class="link" data-rescan="${key}">Scan again</button>`) : '') +
-    (source === smartthings && owner() ? `${tokenHelp}<button type="button" class="link" data-smartthings-disconnect>Disconnect SmartThings</button>` : '');
+    (!check.devices?.length && (check.devices || check.error) ? (key === 'direct' ? '<p class="muted">Check that the device is powered on and reachable from the Roost server.</p>' : `<button type="button" class="link" data-rescan="${key}">Scan again</button>`) : '');
   renderCheckContent(section, source, status, check.error, contents, announce);
 }
 function renderCheckContent(section, source, status, error, contents, announce) {
@@ -1090,9 +1304,8 @@ function updateSelection() {
   const button = wizard.querySelector('[data-import]');
   const total = activeChecks().reduce((sum, key) => sum + (flow.checks.get(key)?.selected.size ?? 0), 0);
   button.disabled = !total && !flow.busy;
-  for (const control of wizard.querySelectorAll('[data-close], [data-back], [data-manual], [data-scan], [data-rescan], [data-import], [data-smartthings-disconnect]')) control.setAttribute('aria-disabled', String(!!flowLocked()));
+  for (const control of wizard.querySelectorAll('[data-close], [data-back], [data-manual], [data-scan], [data-rescan], [data-import]')) control.setAttribute('aria-disabled', String(!!flowLocked()));
   for (const group of wizard.querySelectorAll('.picker-options')) group.disabled = !!flowLocked();
-  for (const control of wizard.querySelectorAll('[data-smartthings-form] input, [data-smartthings-form] button')) control.disabled = !!flowLocked();
   for (const input of wizard.querySelectorAll('[data-select]')) {
     const device = flow.checks.get(input.dataset.check)?.devices?.find(device => device.id === input.dataset.select);
     input.disabled = !!flowLocked() || device?.added === true;
@@ -1103,44 +1316,13 @@ function updateSelection() {
   if (el('address')) el('address').readOnly = flow.busy;
 }
 function scanSource(source) {
-  if (source === smartthings) return checkSmartThings();
   const network_ids = [...flow.scope];
-  return discover(source.id, source === kasa && network_ids.length ? {network_ids} : {});
-}
-async function checkSmartThings(method = 'GET', payload) {
-  const current = flow, key = smartthings.id;
-  if (!owner() || !current || current.manual || !current.included.has(key) || flowLocked()) return;
-  const previous = current.checks.get(key);
-  const check = {selected:new Set()};
-  current.checks.set(key, check);
-  current.changingConnection = method !== 'GET';
-  renderCheck(key, true);
-  updateSelection();
-  const latest = () => flow === current && current.checks.get(key) === check;
-  try {
-    const result = await api(connectionPath, method, payload);
-    if (!latest()) return;
-    if (typeof result?.connected !== 'boolean' || (method !== 'GET' && result.connected !== (method === 'POST'))) throw new Error('Unexpected connection status');
-    check.connection = result.connected;
-  } catch (e) {
-    if (!latest()) return;
-    if (e.status === 401) return refresh(true);
-    if (method !== 'GET') check.connection = previous?.connection;
-    // Never copy a server response to the token form, even on error.
-    check.error = {GET:'Could not check the SmartThings connection.', POST:'Could not connect to SmartThings. Check your token and try again.', DELETE:'Could not disconnect SmartThings. Try again.'}[method];
-  } finally {
-    if (latest()) {
-      current.changingConnection = false;
-      if (check.connection && !check.error) discover(key, {});
-      else { renderCheck(key, true); updateSelection(); }
-    }
-  }
+  return discover(source.id, network_ids.length ? {network_ids} : {});
 }
 async function discover(key, body) {
   const current = flow;
   const source = sourceFor(key);
   const check = {selected:new Set()};
-  if (source === smartthings) check.connection = true;
   current.checks.set(key, check);
   renderCheck(key, true);
   updateSelection();
@@ -1255,6 +1437,7 @@ async function importSelected() {
 }
 function openPage(next) {
   if (!automationPending && !mutation) automationDraft = null;
+  deviceDetail = null;
   page = next;
   text('home-status'); text('home-error');
   if (page === 'automations' && !automationLoading && !automationPending && !mutation) loadAutomations(true);
@@ -1268,6 +1451,10 @@ deviceDialog.addEventListener('cancel', event => {
 deviceDialog.addEventListener('submit', event => {
   event.preventDefault();
   changeDevice();
+});
+deviceDialog.addEventListener('change', ({target}) => {
+  if (target.id !== 'device-icon' || deviceAction?.mode !== 'metadata' || mutation) return;
+  deviceDialog.querySelector('[data-device-icon-preview] use').setAttribute('href', `#i-${deviceGlyph(deviceAction.target, target.value)}`);
 });
 
 wizard.addEventListener('cancel', event => {
@@ -1320,17 +1507,6 @@ wizard.addEventListener('input', ({target}) => {
   if (flow.checks.delete('direct')) { renderCheck('direct'); updateSelection(); }
   text('wizard-error');
 });
-wizard.addEventListener('submit', event => {
-  if (!event.target.matches('[data-smartthings-form]')) return;
-  event.preventDefault();
-  const input = el('smartthings-token');
-  const token = input.value.trim();
-  input.value = '';
-  if (!tokenOrigin || !owner() || flowLocked()) return;
-  if (!token) { text('wizard-error', 'Enter a SmartThings personal access token.'); input.focus(); return; }
-  text('wizard-error');
-  checkSmartThings('POST', {token});
-});
 wizard.addEventListener('keydown', event => {
   if (event.key === 'Escape') {
     if (flowLocked()) event.preventDefault();
@@ -1352,6 +1528,12 @@ view.addEventListener('input', ({target}) => {
   }
 });
 view.addEventListener('change', ({target}) => {
+  if (target.id === 'device-history-range' && deviceDetail && ['1', '7'].includes(target.value)) {
+    deviceDetail.days = Number(target.value);
+    deviceDetail.history = null;
+    loadDeviceHistory();
+    return;
+  }
   if (page !== 'automations' || !automationDraft || mutation || automationPending) return;
   if (target.id === 'create-virtual') automationDraft.virtual = target.checked;
   else if (target.name === 'devices' && automationDraft.options.some(device => device.id === target.value)) {
@@ -1400,6 +1582,10 @@ document.addEventListener('click', event => {
     loadAutomations(true);
   }
   else if ((has('backAutomations') || has('cancelAutomation')) && !mutation && !automationPending) leaveAutomationEditor();
+  else if (has('deviceDetail')) openDeviceDetail(dataset.deviceDetail);
+  else if (has('backDevice')) leaveDeviceDetail();
+  else if (has('retryHistory') && deviceDetail) loadDeviceHistory();
+  else if (has('editDevice')) openDeviceEditor();
   else if (has('manageDevice')) openDeviceDialog(dataset.manageDevice);
   else if (deviceAction && deviceDialog.contains(button)) {
     if (has('cancelDevice') && !mutation) closeDeviceDialog();
@@ -1427,7 +1613,6 @@ document.addEventListener('click', event => {
   else if (has('manual')) manualMode(true);
   else if (has('scan')) checkAddress();
   else if (has('back')) manualMode(false);
-  else if (has('smartthingsDisconnect')) checkSmartThings('DELETE');
   else if (has('rescan')) {
     text('wizard-error');
     const source = sourceFor(dataset.rescan);

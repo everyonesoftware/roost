@@ -1,6 +1,7 @@
 import { createHash, randomUUID } from 'node:crypto';
 import type { DatabaseSync } from 'node:sqlite';
 import { clearInterval, setInterval } from 'node:timers';
+import type { DeviceHistory } from './home.js';
 import { json, jsonBody, Problem } from './http.js';
 import { isKasaAddress, KasaNetworkSelection, KasaTcpCapacity, maxKasaNetworks, type KasaAdapter, type KasaCandidate } from './kasa.js';
 
@@ -23,21 +24,46 @@ type Binding = { key: string; address: string };
 type Connection = { id: string; name: string; model: string; kind: 'switch'; provider: 'kasa'; room: string; simulated: false; on: boolean; last_seen_at: string; outlet?: number; reachable?: boolean };
 type Session = { id: number; role: string };
 
-export function kasaHome(db: DatabaseSync, adapter: KasaAdapter, maintenanceActive?: () => boolean, unavailable?: (id: string) => void) {
+export function kasaHome(db: DatabaseSync, adapter: KasaAdapter, history: DeviceHistory, maintenanceActive?: () => boolean, unavailable?: (id: string) => void) {
   const binding = db.prepare("SELECT body FROM records WHERE kind='kasa-binding' AND id=?");
   const bindings = db.prepare("SELECT id,body FROM records WHERE kind='kasa-binding'");
   const homeDevice = db.prepare("SELECT body FROM records WHERE kind='device' AND id=?");
   const insert = db.prepare('INSERT INTO records(kind,id,body) VALUES(?,?,?)');
-  const update = db.prepare("UPDATE records SET body=? WHERE kind='device' AND id=?");
   let snapshot: { id: string; owner: number; expires: number; candidates: Map<string, KasaCandidate> } | undefined;
   let scanning = false;
   let importing = false;
   const pending = new Set<string>();
   const activeReads = new Map<string, { superseded: boolean }>();
   let stopped = false;
+  let monitoringRevision = 0;
   let polling: Promise<void> | undefined;
   const parse = <T>(body: unknown): T => JSON.parse(Buffer.from(body as Uint8Array).toString('utf8')) as T;
   const encode = (data: unknown) => Buffer.from(JSON.stringify(data));
+
+  // End the old interval at the last observation before recording new state.
+  // Run at startup and after a hold, never write history during the hold itself.
+  function breakMonitoringHistory() {
+    db.exec('BEGIN');
+    try {
+      for (const {id} of bindings.all()) {
+        const row = homeDevice.get(String(id));
+        if (!row) continue;
+        const device = parse<Connection>(row.body);
+        if (device.provider !== 'kasa' || device.simulated !== false || device.reachable === false) continue;
+        const lastSeen = Date.parse(device.last_seen_at);
+        history.update({...device, reachable:false}, null, Number.isFinite(lastSeen) ? Math.min(lastSeen, Date.now()) : undefined);
+      }
+      db.exec('COMMIT');
+    } catch (error) {
+      if (db.isTransaction) db.exec('ROLLBACK');
+      throw error;
+    }
+  }
+  if (!maintenanceActive?.()) breakMonitoringHistory();
+  function suspend() {
+    monitoringRevision++;
+    for (const ticket of activeReads.values()) ticket.superseded = true;
+  }
   function prepareRemoval(id: string) {
     const row = binding.get(id);
     if (!row) throw new Problem(404, 'Device not found');
@@ -82,14 +108,15 @@ export function kasaHome(db: DatabaseSync, adapter: KasaAdapter, maintenanceActi
         }
         finally { activeReads.delete(address); }
         if (stopped || ticket.superseded || maintenanceActive?.()) continue;
+        const at = Date.now();
         for (const target of targets) {
           const row = homeDevice.get(target.id);
           if (!row) continue;
           const device = parse<Connection>(row.body);
           const verified = live.find(item => item.key === target.key && item.address === address);
-          if (verified) update.run(encode({...device, on: verified.on, reachable: true, last_seen_at: new Date().toISOString()}), target.id);
+          if (verified) history.update({...device, on: verified.on, reachable: true, last_seen_at: new Date(at).toISOString()}, verified.on, at);
           else if (device.reachable !== false) {
-            update.run(encode({...device, reachable: false}), target.id);
+            history.update({...device, reachable: false}, null, at);
             unavailable?.(target.id);
           }
         }
@@ -203,6 +230,7 @@ export function kasaHome(db: DatabaseSync, adapter: KasaAdapter, maintenanceActi
           for (const item of saved) {
             insert.run('kasa-binding', item.device.id, encode(item.binding));
             insert.run('device', item.device.id, encode(item.device));
+            history.record(item.device.id, item.device.on, Date.parse(item.device.last_seen_at));
           }
           db.exec('COMMIT');
         } catch (error) {
@@ -229,11 +257,13 @@ export function kasaHome(db: DatabaseSync, adapter: KasaAdapter, maintenanceActi
   }
 
   async function operate(id: string, on: boolean | undefined, guard: () => void | Promise<void>, expected?: boolean) {
+    let observedRevision: number | undefined;
     async function check() {
       await guard();
-      if (stopped || maintenanceActive?.()) throw new Problem(503, 'Roost is unavailable');
+      if (stopped || maintenanceActive?.() || (observedRevision !== undefined && observedRevision !== monitoringRevision)) throw new Problem(503, 'Roost is unavailable');
     }
     await check();
+    observedRevision = monitoringRevision;
     const current = binding.get(id);
     if (!current || !idPattern.test(id)) throw new Problem(404, 'Device not found');
     const target = parse<Binding>(current.body);
@@ -242,6 +272,11 @@ export function kasaHome(db: DatabaseSync, adapter: KasaAdapter, maintenanceActi
     pending.add(target.address);
     const background = activeReads.get(target.address);
     if (background) background.superseded = true;
+    function markUnconfirmed() {
+      const row = homeDevice.get(id);
+      if (row) history.update({...parse<Connection>(row.body), reachable:false}, null);
+      unavailable?.(id);
+    }
     try {
       let live: KasaCandidate;
       async function beforeWrite(current: boolean) {
@@ -253,22 +288,26 @@ export function kasaHome(db: DatabaseSync, adapter: KasaAdapter, maintenanceActi
         if (error instanceof Problem) throw error;
         // A failed targeted read also breaks the group baseline, even if the
         // background reader succeeds before the next automation round.
-        if (!(error instanceof KasaTcpCapacity)) unavailable?.(id);
+        if (!(error instanceof KasaTcpCapacity)) {
+          await check();
+          markUnconfirmed();
+        }
         throw offline();
       }
       await check();
       if (target.key !== live.key || target.address !== live.address) {
-        unavailable?.(id);
+        markUnconfirmed();
         throw offline();
       }
-      // An owner may rename the row while the device is responding.
+      // An owner may edit metadata while the device is responding.
       const row = homeDevice.get(id);
       if (!row) throw new Problem(404, 'Device not found');
-      const confirmed = { ...parse<Connection>(row.body), on: live.on, reachable: true, last_seen_at: new Date().toISOString() };
-      update.run(encode(confirmed), id);
-      if (typeof on === 'boolean' && live.on !== on) throw offline();
+      const at = Date.now();
+      const confirmed = { ...parse<Connection>(row.body), on: live.on, reachable: true, last_seen_at: new Date(at).toISOString() };
+      history.update(confirmed, live.on, at);
+      if (typeof on === 'boolean' && live.on !== on) throw new Problem(503, 'The device did not report the requested power state.');
       return confirmed;
     } finally { pending.delete(target.address); }
   }
-  return { route, stop, operate, prepareRemoval };
+  return { route, stop, operate, prepareRemoval, suspend, resume:breakMonitoringHistory };
 }

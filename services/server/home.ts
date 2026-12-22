@@ -19,7 +19,8 @@ type Section = { id: string; name: string; device_ids: string[] };
 type Dashboard = { sections: Section[] };
 type Action = Settings & { device_id: string };
 type Scene = { id: string; name: string; actions: Action[] };
-type RecordKind = 'device' | 'dashboard' | 'scene';
+type RecordKind = 'device' | 'dashboard' | 'scene' | 'automation';
+const retiredDeviceId = /^smartthings\.[a-f0-9]{32}$/;
 
 const identifier = /^[a-z0-9][a-z0-9_-]{0,47}$/;
 const settingsKeys = ['mode', 'setpoint_f', 'on'];
@@ -63,6 +64,103 @@ function transaction<T>(db: DatabaseSync, action: () => T): T {
     throw error;
   }
 }
+
+function unpinDevices(db: DatabaseSync, ids: ReadonlySet<string>) {
+  const dashboard = read<Dashboard>(db, 'dashboard', 'home');
+  if (dashboard?.sections.some(section => section.device_ids.some(id => ids.has(id)))) {
+    for (const section of dashboard.sections) section.device_ids = section.device_ids.filter(id => !ids.has(id));
+    save(db, 'dashboard', 'home', dashboard);
+  }
+}
+
+// Run before starting providers or serving the home API. The device-delete
+// trigger removes its history in the same transaction as its other references.
+export function retireSmartThings(db: DatabaseSync) {
+  transaction(db, () => {
+    const retired = new Set<string>();
+    const kasa = new Set<string>();
+    for (const row of db.prepare("SELECT id,body FROM records WHERE kind='device'").all()) {
+      const device = readJson<Device>(row.body);
+      if (device.simulated !== false) continue;
+      if (device.provider === 'smartthings') retired.add(String(row.id));
+      if (device.provider === 'kasa') kasa.add(String(row.id));
+    }
+    if (!retired.size) return;
+    unpinDevices(db, retired);
+    const remove = db.prepare('DELETE FROM records WHERE kind=? AND id=?');
+    for (const row of db.prepare("SELECT id,body FROM records WHERE kind='automation'").all()) {
+      const rule = readJson<{device_ids: string[]}>(row.body);
+      if (!rule.device_ids.some(id => retired.has(id))) continue;
+      const device_ids = rule.device_ids.filter(id => kasa.has(id));
+      if (device_ids.length < 2) remove.run('automation', String(row.id));
+      else save(db, 'automation', String(row.id), {...rule, device_ids});
+    }
+    for (const id of retired) {
+      remove.run('smartthings-binding', id);
+      remove.run('device', id);
+    }
+  });
+}
+
+const dayMs = 86_400_000;
+const historyLimit = 1024;
+
+export function deviceHistory(db: DatabaseSync) {
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS device_state_history (
+      sequence INTEGER PRIMARY KEY, device_id TEXT NOT NULL, at_ms INTEGER NOT NULL, state INTEGER CHECK(state IN (0,1))
+    );
+    CREATE INDEX IF NOT EXISTS device_history_timeline ON device_state_history(device_id, at_ms, sequence);
+    CREATE INDEX IF NOT EXISTS device_history_retention ON device_state_history(at_ms);
+    CREATE TRIGGER IF NOT EXISTS discard_device_history AFTER DELETE ON records WHEN OLD.kind='device' BEGIN
+      DELETE FROM device_state_history WHERE device_id=OLD.id;
+    END;
+  `);
+  const latest = db.prepare('SELECT at_ms, state FROM device_state_history WHERE device_id=? ORDER BY at_ms DESC, sequence DESC LIMIT 1');
+  const append = db.prepare('INSERT INTO device_state_history(device_id, at_ms, state) VALUES(?,?,?)');
+  const update = db.prepare("UPDATE records SET body=? WHERE kind='device' AND id=?");
+  const prior = db.prepare('SELECT state FROM device_state_history WHERE device_id=? AND at_ms<? ORDER BY at_ms DESC, sequence DESC LIMIT 1');
+  const range = db.prepare('SELECT at_ms, state FROM device_state_history WHERE device_id=? AND at_ms BETWEEN ? AND ? ORDER BY at_ms DESC, sequence DESC LIMIT ?');
+  const sweep = db.prepare(`DELETE FROM device_state_history AS event WHERE at_ms<? AND sequence != (
+    SELECT sequence FROM device_state_history WHERE device_id=event.device_id AND at_ms<? ORDER BY at_ms DESC, sequence DESC LIMIT 1
+  )`);
+
+  function record(id: string, on: boolean | null, at = Date.now()) {
+    const last = latest.get(id);
+    const state = on === null ? null : Number(on);
+    if (state !== (last?.state ?? null)) append.run(id, Math.max(at, Number(last?.at_ms ?? at)), state);
+  }
+
+  return {
+    record,
+    // Only guarded, identity-checked provider observations use this writer.
+    // Keep the device's current row and its transition in the same commit.
+    update<T extends {id: string}>(device: T, on: boolean | null, at?: number) {
+      const write = () => {
+        if (update.run(Buffer.from(JSON.stringify(device)), device.id).changes) record(device.id, on, at);
+      };
+      if (db.isTransaction) write();
+      else transaction(db, write);
+    },
+    prune() {
+      const cutoff = Date.now() - 8 * dayMs;
+      // Keep one older observed state to establish a quiet device's baseline.
+      sweep.run(cutoff, cutoff);
+    },
+    read(id: string, days: number) {
+      const to = Date.now(), from = to - days * dayMs;
+      const rows = range.all(id, from, to, historyLimit + 1);
+      const truncated = rows.length > historyLimit;
+      if (truncated) rows.pop();
+      const iso = (at: number) => new Date(at).toISOString();
+      const asState = (state: SQLOutputValue | undefined) => state == null ? null : state === 1;
+      return {id, from:iso(from), to:iso(to), initial:truncated ? null : asState(prior.get(id, from)?.state),
+        events:rows.reverse().map(row => ({at:iso(Number(row.at_ms)), on:asState(row.state)})), truncated};
+    },
+  };
+}
+
+export type DeviceHistory = ReturnType<typeof deviceHistory>;
 
 function nestedObject(value: unknown, keys: readonly string[]): Fields {
   if (value === null) return {};
@@ -216,54 +314,96 @@ function decodeId(segment: string): string {
   }
 }
 
+function enrolledDevice(db: DatabaseSync, id: string, switchesOnly = false): Device {
+  const device = read<Device>(db, 'device', id);
+  if (device?.id !== id || device.simulated !== false || device.provider !== 'kasa' ||
+    (switchesOnly && device.kind !== 'switch') ||
+    !db.prepare("SELECT 1 FROM records WHERE kind='kasa-binding' AND id=?").get(id)) throw notFound();
+  return device;
+}
+
+function deviceName(raw: unknown, virtual: boolean) {
+  const name = virtual ? string(raw).trim() : trimmedName(raw);
+  if ((!virtual ? !validName(name) : !name || name.length > 64) || /[\u0000-\u001f\u007f]/u.test(name)) {
+    throw invalid(`Use a device name between 1 and ${virtual ? '64 characters' : '120 bytes'} without control characters`);
+  }
+  return name;
+}
+
+const metadataKeys = ['name', 'room', 'icon'] as const;
+const deviceIcons = ['default', 'switch', 'plug', 'bulb', 'tree'];
+
 export async function routeDeviceManagement(db: DatabaseSync, req: Request, path: string, session: {id: number; role: string}, options: {
   recheck: () => Promise<{id: number; role: string}>;
   blocked: () => boolean;
-  prepareRemoval: (provider: 'kasa' | 'smartthings', id: string) => () => void;
+  prepareRemoval: (id: string) => () => void;
   pruneAutomation: (id: string) => () => void;
   changeVirtualDevice: (id: string, name: string | null) => unknown;
-  containsToken: (name: string) => boolean;
+  history: DeviceHistory;
 }): Promise<Response | null> {
-  const match = /^\/api\/v1\/devices\/([^/]+)(\/name)?$/.exec(path);
-  if (!match || (!match[2] && req.method !== 'DELETE')) return null;
-  const rename = !!match[2];
-  if (rename && req.method !== 'PUT') return new Response(null, {status:405, headers:{Allow:'PUT'}});
-  const ownerOnly = () => new Problem(403, 'Only the owner can rename or remove devices');
-  if (session.role !== 'owner') throw ownerOnly();
+  const match = /^\/api\/v1\/devices\/([^/]+)(\/name|\/metadata|\/history|\/refresh)?$/.exec(path);
+  if (!match) return null;
   const id = decodeId(match[1]);
-  const virtual = id.startsWith('virtual.');
-  const raw = rename ? (await jsonBody(req, ['name'])).name : null;
-  const name = virtual ? string(raw).trim() : trimmedName(raw);
-  if (rename && ((!virtual ? !validName(name) : !name || name.length > 64) || /[\u0000-\u001f\u007f]/u.test(name))) {
-    throw invalid(`Use a device name between 1 and ${virtual ? '64 characters' : '120 bytes'} without control characters`);
+  // Do not let a former physical ID fall through to the simulated PATCH route
+  // (or answer based on role). Decode it the same way as the device routes.
+  if (retiredDeviceId.test(id)) throw notFound();
+  if (match[2] === '/refresh' || (!match[2] && req.method !== 'DELETE')) return null;
+  if (match[2] === '/history') {
+    enrolledDevice(db, id, true);
+    if (req.method !== 'GET' && req.method !== 'HEAD') return new Response(null, {status:405, headers:{Allow:'GET, HEAD'}});
+    const values = new URL(req.url).searchParams.getAll('days');
+    const days = values[0] ?? '1';
+    if (values.length > 1 || (days !== '1' && days !== '7')) throw invalid('History days must be 1 or 7');
+    return json(options.history.read(id, Number(days)));
   }
+  const rename = match[2] === '/name';
+  const metadata = match[2] === '/metadata';
+  if (rename && req.method !== 'PUT') return new Response(null, {status:405, headers:{Allow:'PUT'}});
+  const ownerOnly = () => new Problem(403, metadata ? 'Only the owner can edit device details' : 'Only the owner can rename or remove devices');
+  const recheckOwner = async () => {
+    const current = await options.recheck();
+    if (current.id !== session.id || current.role !== 'owner') throw ownerOnly();
+    if (options.blocked()) throw new Problem(503, 'Roost is in maintenance');
+  };
+  if (metadata) {
+    const device = enrolledDevice(db, id, true);
+    if (req.method === 'GET' || req.method === 'HEAD') return json(device);
+    if (req.method !== 'PUT') return new Response(null, {status:405, headers:{Allow:'GET, HEAD, PUT'}});
+    if (session.role !== 'owner') throw ownerOnly();
+    const fields = await jsonBody(req, metadataKeys);
+    if (metadataKeys.some(key => !Object.hasOwn(fields, key))) throw malformed();
+    const name = deviceName(fields.name, false);
+    const room = trimmedName(fields.room) || 'Unassigned';
+    const {icon} = fields;
+    if (typeof fields.room !== 'string' || Buffer.byteLength(room) > 120 || /[\p{Cc}\p{Cs}]/u.test(room)) {
+      throw invalid('Use a room up to 120 bytes without control characters');
+    }
+    if (typeof icon !== 'string' || !deviceIcons.includes(icon)) throw invalid('Choose a supported device icon');
+    await recheckOwner();
+    const updated = {...enrolledDevice(db, id, true), name, room, icon};
+    save(db, 'device', id, updated);
+    return json(updated);
+  }
+  if (session.role !== 'owner') throw ownerOnly();
+  const virtual = id.startsWith('virtual.');
+  const name = rename ? deviceName((await jsonBody(req, ['name'])).name, virtual) : '';
   if (!rename && req.body) throw new Problem(400, 'Device removal does not accept a request body');
-  const current = await options.recheck();
-  if (current.id !== session.id || current.role !== 'owner') throw ownerOnly();
-  if (options.blocked()) throw new Problem(503, 'Roost is in maintenance');
-  if (rename && options.containsToken(name)) throw invalid('Do not use a credential as a device name');
+  await recheckOwner();
   if (virtual) return json(options.changeVirtualDevice(id, rename ? name : null));
 
-  const device = read<Device>(db, 'device', id);
-  if (device?.id !== id || device.simulated !== false || (device.provider !== 'kasa' && device.provider !== 'smartthings')) throw notFound();
-  const kind = `${device.provider}-binding`;
-  if (!db.prepare('SELECT 1 FROM records WHERE kind=? AND id=?').get(kind, id)) throw notFound();
+  const device = enrolledDevice(db, id);
   if (rename) {
     const updated = {...device, name};
     save(db, 'device', id, updated);
     return json(updated);
   }
 
-  const cleanupProvider = options.prepareRemoval(device.provider, id);
+  const cleanupProvider = options.prepareRemoval(id);
   const cleanupAutomation = transaction(db, () => {
     const cleanup = options.pruneAutomation(id);
-    const dashboard = read<Dashboard>(db, 'dashboard', 'home');
-    if (dashboard?.sections.some(section => section.device_ids.includes(id))) {
-      for (const section of dashboard.sections) section.device_ids = section.device_ids.filter(deviceId => deviceId !== id);
-      save(db, 'dashboard', 'home', dashboard);
-    }
+    unpinDevices(db, new Set([id]));
     const remove = db.prepare('DELETE FROM records WHERE kind=? AND id=?');
-    remove.run(kind, id);
+    remove.run('kasa-binding', id);
     remove.run('device', id);
     return cleanup;
   });

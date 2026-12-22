@@ -29,23 +29,25 @@ Roost starts a read-only poll of enrolled Kasa hardware every five seconds, even
 
 This connector supports compatible single-outlet Kasa plugs and switches and the legacy EP40 two-outlet outdoor plug using the older local protocol. It does not use a TP-Link account, support newer authenticated models, or control physical devices through scenes. Model names alone do not guarantee compatibility because revisions can use different protocols. Roost refuses to reconnect between identity verification and a power command, so devices that close the connection after every request are not controllable. Do not weaken device security settings to make a device appear. Discovery uses UDP port 9999 and control uses TCP port 9999 on a trusted local network; the legacy protocol does not authenticate devices. Do not forward these ports publicly. Reserve the imported device's IP address in DHCP; automatic address recovery is not implemented.
 
-## Add Samsung SmartThings switches
+## View and edit a device
 
-In **Add devices → Integrations**, select **Samsung SmartThings**. Connect using a SmartThings personal access token with device read and execute permissions. Enter it only in Roost over private HTTPS or direct loopback HTTP. Roost keeps the token in memory; disconnecting or restarting clears it, and SmartThings tokens expire after 24 hours. Enrolled devices remain saved. This pilot uses Samsung's API over the internet, not LAN discovery, and supports the main on/off switch only. A command is shown as confirmed only after Roost reads back the requested state.
+Select a Kasa device on **Home** or **Devices** to see its integration, model, current state, and recorded state history for the last 24 hours or 7 days. Owners can use **Edit device** to change its name, room, or icon. These edits only affect Roost. History starts with observations made by this version; it does not reconstruct earlier activity.
 
-## Rename or remove a device
+## Remove a device
 
-As the owner, open **Devices** and use the menu next to an enrolled Kasa or SmartThings device. A rename only changes what Roost calls the device. Removing a physical device does not switch it off, factory-reset it, or change the vendor account. It also removes the device from its sync group. If fewer than two devices remain, Roost removes that group and its virtual device.
+As the owner, open **Devices** and use the menu next to an enrolled Kasa device. Removing a physical device does not switch it off, factory-reset it, or change the vendor account. It removes the device's history and its membership in any sync group. If fewer than two devices remain, Roost removes that group and its virtual device.
 
 The menu on a virtual synchronized device lets you rename it, open its sync group editor, or remove just the virtual switch. Removing the switch leaves the group, its enabled or paused status, and all its physical devices in place. You can recreate a virtual switch from **Automations**.
 
 ## Synchronize on/off devices
 
-As the owner, open **Automations → New automation** and select at least two enrolled Kasa or SmartThings devices. Search by device name, room, type, or integration; checked devices stay selected when filtered out. A physical device can belong to only one group. To give household members one control for the group on **Home** and **Devices**, enable **Create virtual synchronized device** and give it a name. You can edit or pause the group from **Automations**. Unchecking the virtual option removes the group control, not the physical devices or the automation.
+As the owner, open **Automations → New automation** and select at least two enrolled Kasa devices. Search by device name, room, type, or integration; checked devices stay selected when filtered out. A physical device can belong to only one group. To give household members one control for the group on **Home** and **Devices**, enable **Create virtual synchronized device** and give it a name. You can edit or pause the group from **Automations**. Unchecking the virtual option removes the group control, not the physical devices or the automation.
 
-Saving or resuming does not change device power. Roost takes an initial reading, then mirrors confirmed changes without needing an open browser. Kasa-only groups are checked about every five seconds; groups containing SmartThings around every fifteen seconds when connected. After a restart, reconnect SmartThings to resume checking cloud devices. After a missed reading, Roost takes a new baseline rather than replaying old changes. If devices report conflicting changes in the same round, Roost does not choose a winner.
+Saving or resuming does not change device power. Roost takes an initial reading, then checks the group about every five seconds and mirrors confirmed changes without needing an open browser. After a missed reading, Roost takes a new baseline rather than replaying old changes. If devices report conflicting changes in the same round, Roost does not choose a winner.
 
 Group power commands are not atomic: an unreachable member can leave the group partly changed. Roost confirms each write separately and reports group power only when its members agree. Use synchronization for non-critical loads, not for safety equipment.
+
+**Upgrading from the SmartThings pilot:** Back up your database before upgrading. On first start, Roost removes previously enrolled SmartThings devices, their history and dashboard pins, and their membership in sync groups. A group remains only if it still has at least two members. This does not send commands or change anything in Samsung's app or account.
 
 ## Local accounts
 
@@ -114,11 +116,11 @@ Requests with a JSON body use `Content-Type: application/json`. Successful mutat
 | `POST` | `/api/v1/integrations/kasa/discover` | Owner only; send `{}` for automatic discovery, `{"network_ids":["<id>"]}` for selected networks, or `{"address":"192.168.1.40"}` for a direct lookup. Returns `{scan_id, devices, expires_in_seconds}`; candidates include an opaque `id` and an `added` flag |
 | `POST` | `/api/v1/integrations/kasa/import` | Owner only; send `{"scan_id":"<reviewed scan>","devices":[{"id":"<candidate id>","room":"Office"}]}` with up to 16 devices from the latest unexpired discovery |
 | `GET`, `POST` | `/api/v1/devices` | List the home's devices or explicitly add a simulated device |
-| `GET`, `POST`, `DELETE` | `/api/v1/integrations/smartthings/connection` | Owner only; check connection status, connect with `{"token":"<personal access token>"}`, or disconnect |
-| `POST` | `/api/v1/integrations/smartthings/discover`, `/api/v1/integrations/smartthings/import` | Owner only; same scan and import shapes as Kasa, with `{}` for account discovery |
 | `PATCH` | `/api/v1/devices/{id}` | Change simulated settings or set physical switch power with `{"on":true}` / `{"on":false}` |
 | `PUT` | `/api/v1/devices/{id}/name` | Owner only; rename an enrolled physical device or virtual synchronized device with `{"name":"Desk lamp"}`. Returns the updated device |
-| `DELETE` | `/api/v1/devices/{id}` | Owner only; remove a device from Roost. Physical removal cleans up dashboard and sync group references; virtual removal preserves the sync group. Returns `{id}` |
+| `GET`, `HEAD`, `PUT` | `/api/v1/devices/{id}/metadata` | Return the full enrolled physical switch row. Owners can update exactly `{name, room, icon}` with `PUT`, which returns the updated row |
+| `GET`, `HEAD` | `/api/v1/devices/{id}/history?days=1` | Return recorded power transitions for an enrolled physical switch; `days` can be `1` (default) or `7` |
+| `DELETE` | `/api/v1/devices/{id}` | Owner only; remove a device from Roost. Physical removal cleans up history, dashboard and sync group references; virtual removal preserves the sync group. Returns `{id}` |
 | `POST` | `/api/v1/devices/{id}/refresh` | Recheck a physical switch's power state |
 | `GET` | `/api/v1/automations` | List synchronization groups for the household |
 | `POST`, `PUT` | `/api/v1/automations`, `/api/v1/automations/{id}` | Owner only; create or replace a group with `{device_ids, enabled, virtual_device_name}`. Use `null` for no virtual device. Returns the saved group with `id` and `virtual_device_id` (or `null`) |
@@ -136,6 +138,10 @@ Example device (`POST /api/v1/devices`):
 Device kinds: `thermostat`, `light`, `switch`, `lock`. Thermostat settings are `mode` (`heat`, `cool`, `auto`, `off`) and integer `setpoint_f`. The simulation accepts 45–90 °F; a physical adapter must define its own limits. On/off and lock state use boolean `on` (`true` means locked for a simulated lock).
 
 A virtual synchronization device is returned by `GET /api/v1/devices` with `virtual: true` and `provider: "roost"`. Set its power with the same `PATCH` used for physical switches. The `on` field is omitted if no common state is confirmed. A paused virtual device cannot be commanded; the physical switches can still be used independently.
+
+Only enrolled Kasa switches support metadata and history; virtual and simulated devices return `404` at those paths. Signed-in household members can read both endpoints. Metadata edits do not contact the device or change its power. Names follow the rename rules. Rooms are trimmed, default to `Unassigned` when blank, and must be at most 120 UTF-8 bytes without control characters. Icons are `default`, `switch`, `plug`, `bulb`, or `tree`; use `default` when an existing row does not have `icon`.
+
+History returns `{id, from, to, initial, events: [{at, on}], truncated}`. Times are ISO UTC: `from` and `to` bound the requested rolling window, and `initial` is the last recorded state strictly before `from`, or `null` when unknown. Events are ordered oldest to newest, including transitions to `on: null` when Roost observes that it cannot confirm a state. Roost records the first confirmed observation and later changes, not every refresh, metadata edit, or state inferred from a pre-upgrade row. History is not a continuous measurement of the device while Roost is not observing it. Roost retains eight days of transitions and one older baseline per device. If a window contains more than 1,024 events, Roost returns the most recent 1,024 with `truncated: true` and `initial: null` rather than implying coverage of the omitted interval.
 
 Example layout (`PUT /api/v1/dashboard`):
 
