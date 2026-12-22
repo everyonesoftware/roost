@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { mkdtempSync, mkdirSync, readFileSync, rmSync } from 'node:fs';
 import { request } from 'node:http';
 import { join, resolve } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import { test, type TestContext } from 'node:test';
 import { startServer } from './main.js';
 import type { KasaAdapter } from './kasa.js';
@@ -30,22 +31,23 @@ async function fixture(t: TestContext, smartThingsFetch: typeof fetch, kasaAdapt
   let server: Awaited<ReturnType<typeof startServer>> | undefined;
   t.after(async () => { await server?.close(); rmSync(dir, {recursive: true, force: true}); });
   server = await startServer(options);
-  const call = async (route: string, status: number, method = 'GET', body?: unknown, session?: string, extra: Record<string, string> = {}) => {
+  const call = async (route: string, status: number, method = 'GET', body?: unknown, session?: string, extra: Record<string, string> = {}, allow?: string) => {
     const content = body === undefined ? undefined : JSON.stringify(body);
     const headers = {...(content && {'Content-Type':'application/json','Content-Length':String(Buffer.byteLength(content))}),
       ...(session && {Authorization:`Bearer ${session}`}), ...extra};
-    const result = await new Promise<{status: number; text: string; session?: string}>( (done, reject) => {
+    const result = await new Promise<{status: number; text: string; session?: string; allow?: string}>( (done, reject) => {
       const req = request(`${server!.url}${route}`, {method, headers, signal: AbortSignal.timeout(9500)}, res => {
         const chunks: Buffer[] = [];
         res.on('data', chunk => chunks.push(chunk));
         res.on('error', reject);
-        res.on('end', () => done({status: res.statusCode!, text: Buffer.concat(chunks).toString(), session: res.headers['x-roost-session'] as string | undefined}));
+        res.on('end', () => done({status: res.statusCode!, text: Buffer.concat(chunks).toString(), session: res.headers['x-roost-session'] as string | undefined, allow:res.headers.allow}));
       });
       req.on('error', reject);
       req.end(content);
     });
     assert.equal(result.text.includes(fixtureToken), false, 'PAT must never appear in the response');
     assert.equal(result.status, status, `${method} ${route}: ${result.text}`);
+    if (allow) assert.equal(result.allow, allow);
     return {data: result.text ? JSON.parse(result.text) : undefined, session: result.session};
   };
   const owner = (await call('/api/v1/auth/setup', 201, 'POST', credentials('owner'))).session!;
@@ -110,6 +112,155 @@ test('sync groups persist, mirror physical and virtual changes, and can be pause
   const [saved] = (await call(automations, 200, 'GET', undefined, owner)).data;
   assert.deepEqual(saved, {...rule,enabled:false});
   assert.equal((await virtual()).on, undefined, 'mixed group has no confirmed binary state');
+  const virtualPath = `${devices}/${rule.virtual_device_id}`;
+  await call(`${virtualPath}/name`, 401, 'PUT', {name:'New sync name'});
+  await call(`${virtualPath}/name`, 403, 'PUT', {name:'New sync name'}, member);
+  await call(`${virtualPath}/name`, 422, 'PUT', {name:'x'.repeat(65)}, owner);
+  const renamed = (await call(`${virtualPath}/name`, 200, 'PUT', {name:'  New sync name  '}, owner)).data;
+  assert.equal(renamed.id, rule.virtual_device_id);
+  assert.equal(renamed.name, 'New sync name');
+  assert.deepEqual((await call(automations, 200, 'GET', undefined, owner)).data, [{...saved, virtual_device_name:'New sync name'}]);
+  await call(virtualPath, 403, 'DELETE', undefined, member);
+  const writesBefore = writes.length;
+  assert.deepEqual((await call(virtualPath, 200, 'DELETE', undefined, owner)).data, {id:rule.virtual_device_id});
+  await f.restart();
+  assert.equal(await virtual(), undefined);
+  await call(virtualPath, 404, 'PATCH', {on:true}, member);
+  assert.deepEqual((await call(automations, 200, 'GET', undefined, owner)).data, [{...saved, virtual_device_name:null, virtual_device_id:null}]);
+  assert.equal(writes.length, writesBefore, 'renaming and removing a virtual control never commands its members');
+});
+
+test('owner can rename and remove disconnected devices without commanding hardware', async t => {
+  const third = 'fde0061f-62d4-43ea-9003-4697619ca805';
+  const cloudDevices = [leaf(plug), leaf(second, 'Hall switch'), leaf(third, 'Spare plug')];
+  let requests = 0;
+  const f = await fixture(t, async input => {
+    requests++;
+    const url = new URL(String(input));
+    if (url.pathname === '/v1/devices') return Response.json({items:cloudDevices});
+    assert.ok(!url.pathname.endsWith('/commands'), 'device management never sends power commands');
+    if (url.pathname.endsWith('/status')) return Response.json({switch:{value:'off', timestamp:new Date().toISOString()}});
+    return Response.json(cloudDevices.find(device => url.pathname.endsWith(device.deviceId)));
+  });
+  const {call, owner, member} = f;
+  await call(connection, 200, 'POST', {token:fixtureToken}, owner);
+  const scan = (await call(`${base}/discover`, 200, 'POST', {}, owner)).data;
+  const device_ids: string[] = scan.devices.map(({id}: {id:string}) => id);
+  await call(`${base}/import`, 201, 'POST', {scan_id:scan.scan_id,devices:device_ids.map(id => ({id,room:'Office'}))}, owner);
+  const [id, sibling, survivor] = device_ids;
+  const path = `${devices}/${id}`;
+  const automations = '/api/v1/automations';
+  const rule = (await call(automations, 201, 'POST', {device_ids, enabled:false, virtual_device_name:'Office switches'}, owner)).data;
+  const dashboard = '/api/v1/dashboard';
+  await call(dashboard, 200, 'PUT', {sections:[{id:'office', name:'Office',device_ids}]}, owner);
+  const readDevices = async () => (await call(devices, 200, 'GET', undefined, owner)).data;
+  const original = (await readDevices()).find((device: {id:string}) => device.id === id);
+  await f.restart();
+  const baselineRequests = requests;
+  await call(`${path}/name`, 401, 'PUT', {name:'Reading lamp'});
+  await call(`${path}/name`, 403, 'PUT', {name:'Reading lamp'}, member);
+  await call(`${path}/name`, 422, 'PUT', {name:'  '}, owner);
+  await call(`${path}/name`, 422, 'PUT', {name:'é'.repeat(61)}, owner);
+  await call(`${path}/name`, 400, 'PUT', {name:'Reading lamp', on:true}, owner);
+  const renamed = (await call(`${path}/name`, 200, 'PUT', {name:'  Reading lamp  '}, owner)).data;
+  assert.deepEqual(renamed, {...original, name:'Reading lamp'});
+  await f.restart();
+  assert.deepEqual((await readDevices()).find((device: {id:string}) => device.id === id), renamed);
+  await call(path, 401, 'DELETE');
+  await call(path, 403, 'DELETE', undefined, member);
+  await call(path, 405, 'GET', undefined, owner, {}, 'PATCH, DELETE');
+  {
+    using db = new DatabaseSync(f.dbPath);
+    db.exec("CREATE TRIGGER reject_device_removal BEFORE DELETE ON records WHEN old.kind='device' BEGIN SELECT RAISE(ABORT,'fixture'); END");
+    await call(path, 500, 'DELETE', undefined, owner);
+    assert.ok(db.prepare("SELECT 1 FROM records WHERE kind='smartthings-binding' AND id=?").get(id));
+    assert.deepEqual((await call(automations, 200, 'GET', undefined, owner)).data, [rule]);
+    assert.deepEqual((await call(dashboard, 200, 'GET', undefined, owner)).data.sections[0].device_ids, device_ids);
+    db.exec('DROP TRIGGER reject_device_removal');
+  }
+  assert.deepEqual((await call(path, 200, 'DELETE', undefined, owner)).data, {id});
+  await call(path, 404, 'DELETE', undefined, owner);
+  await call(path, 404, 'PATCH', {on:true}, member);
+  assert.deepEqual((await call(automations, 200, 'GET', undefined, owner)).data, [{...rule, device_ids:[sibling, survivor]}]);
+  assert.deepEqual((await call(dashboard, 200, 'GET', undefined, owner)).data.sections[0].device_ids, [sibling,survivor]);
+  await call(`${devices}/${sibling}`, 200, 'DELETE', undefined, owner);
+  await f.restart();
+  assert.deepEqual((await readDevices()).map((device: {id:string}) => device.id), [survivor]);
+  assert.deepEqual((await call(automations, 200, 'GET', undefined, owner)).data, []);
+  assert.equal(requests, baselineRequests, 'rename and removal work without cloud access');
+  using db = new DatabaseSync(f.dbPath, {readOnly:true});
+  assert.deepEqual(db.prepare("SELECT id FROM records WHERE kind='smartthings-binding'").all().map(row => row.id), [survivor]);
+});
+
+test('Kasa readback preserves a concurrent rename and removal waits for an interactive refresh', async t => {
+  const plug = {key:'rename-fixture', address:'192.168.23.3', name:'Original', kind:'switch' as const, model:'Fixture', on:false};
+  const entered = latch(), release = latch();
+  const f = await fixture(t, async () => { throw new Error('Unexpected cloud request'); }, {
+    async discover() { return [plug]; },
+    async read(_address, key) {
+      if (key && hold) { entered.release(); await release.ready; }
+      return plug;
+    },
+    async power() { assert.fail('device management must not change power'); },
+  });
+  let hold = false;
+  const {call, owner} = f;
+  const discover = '/api/v1/integrations/kasa/discover', enroll = '/api/v1/integrations/kasa/import';
+  const scan = (await call(discover, 200, 'POST', {}, owner)).data;
+  const {id} = scan.devices[0];
+  const selection = {scan_id:scan.scan_id, devices:[{id,room:'Office'}]};
+  await call(enroll, 201, 'POST', selection, owner);
+  hold = true;
+  const path = `${devices}/${id}`;
+  const refreshing = call(`${path}/refresh`, 200, 'POST', undefined, owner);
+  try {
+    await Promise.race([entered.ready, refreshing.then(() => assert.fail('read completed without being held'))]);
+    await call(`${path}/name`, 200, 'PUT', {name:'New name'}, owner);
+    await call(path, 409, 'DELETE', undefined, owner);
+  } finally { release.release(); }
+  assert.equal((await refreshing).data.name, 'New name');
+  await call(path, 405, 'GET', undefined, owner, {}, 'PATCH, DELETE');
+  assert.deepEqual((await call(path, 200, 'DELETE', undefined, owner)).data, {id});
+  await call(enroll, 409, 'POST', selection, owner);
+  const fresh = (await call(discover, 200, 'POST', {}, owner)).data;
+  assert.equal(fresh.devices[0].added, false);
+  await call(enroll, 201, 'POST', {...selection, scan_id:fresh.scan_id}, owner);
+});
+
+test('grouped member power returns a rename saved while a peer is responding', {timeout:10_000}, async t => {
+  const address = '192.168.23.3';
+  const source = {key:'source', name:'Original', kind:'switch' as const, address, model:'Fixture', on:false};
+  const peer = {...source, key:'peer', name:'Peer', address:'192.168.23.4'};
+  const entered = latch(), release = latch();
+  const f = await fixture(t, async () => { throw new Error('Unexpected cloud request'); }, {
+    async discover() { return [source, peer]; },
+    async read(address) { return address === source.address ? source : peer; },
+    async power(address, _key, on, beforeWrite) {
+      const target = address === source.address ? source : peer;
+      assert.ok(beforeWrite);
+      await beforeWrite(target.on);
+      if (target === peer) { entered.release(); await release.ready; }
+      target.on = on;
+      return target;
+    },
+  });
+  const {call, owner, member} = f;
+  const scan = (await call('/api/v1/integrations/kasa/discover', 200, 'POST', {}, owner)).data;
+  const device_ids: string[] = scan.devices.map(({id}: {id:string}) => id);
+  await call('/api/v1/integrations/kasa/import', 201, 'POST', {scan_id:scan.scan_id,devices:device_ids.map(id => ({id,room:'Office'}))}, owner);
+  await call('/api/v1/automations', 201, 'POST', {device_ids, enabled:true, virtual_device_name:null}, owner);
+  const path = `${devices}/${device_ids[0]}`;
+  const powering = call(path, 200, 'PATCH', {on:true}, member);
+  try {
+    await Promise.race([entered.ready, powering.then(() => assert.fail('peer power was not held'))]);
+    await call(`${path}/name`, 200, 'PUT', {name:'New name'}, owner);
+    await call(path, 409, 'DELETE', undefined, owner);
+    source.on = false;
+    assert.equal((await call(`${path}/refresh`, 200, 'POST', undefined, member)).data.on, false);
+  } finally { release.release(); }
+  const {data} = await powering;
+  assert.equal(data.name, 'New name');
+  assert.equal(data.on, true);
 });
 
 test('virtual controls serialize Kasa outlets on one host and never report partial power as confirmed', async t => {

@@ -10,7 +10,7 @@ import { parseArgs } from 'node:util';
 import { DatabaseSync } from 'node:sqlite';
 import { prepareDatabase } from './storage.js';
 import { createLocalAuth, pendingSetupCode } from './local-auth.js';
-import { routeHome } from './home.js';
+import { routeDeviceManagement, routeHome } from './home.js';
 import { createKasaAdapter, type KasaAdapter } from './kasa.js';
 import { kasaHome } from './kasa-home.js';
 import { smartThingsHome } from './smartthings-home.js';
@@ -193,6 +193,13 @@ export async function startServer({dbPath,port,origins=[],kasaAdapter=createKasa
         return access.route(req);
       }
       const recheck=()=>auth.session(req);
+      const managementResponse=await routeDeviceManagement(db,req,path,session,{
+        recheck, blocked:maintenanceActive, pruneAutomation:localAutomations.pruneDevice,
+        changeVirtualDevice:localAutomations.changeVirtualDevice,
+        prepareRemoval:(provider,id)=>(provider==='kasa' ? localKasa : localSmartThings).prepareRemoval(id),
+        containsToken:localSmartThings.containsToken,
+      });
+      if(managementResponse)return managementResponse;
       const automationResponse=await localAutomations.route(req,path,session,recheck);
       if(automationResponse)return automationResponse;
       const kasaResponse=await localKasa.route(req,path,session,recheck);

@@ -236,7 +236,7 @@ export function smartThingsHome(db: DatabaseSync, outbound: typeof fetch, listen
 
   async function control(req: Request, id: string, refresh: boolean, session: Session, recheck: Recheck) {
     const method = refresh ? 'POST' : 'PATCH';
-    if (req.method !== method) return new Response(null, {status:405, headers:{Allow:method}});
+    if (req.method !== method) return new Response(null, {status:405, headers:{Allow:!refresh && binding.get(id) ? 'PATCH, DELETE' : method}});
     const on = refresh ? undefined : (await jsonBody(req, ['on'])).on;
     if (!refresh && typeof on !== 'boolean') throw new Problem(422, 'Use a boolean power setting');
     return json(await operate(id, on as boolean | undefined, () => authorize(session, recheck, false)));
@@ -314,5 +314,15 @@ export function smartThingsHome(db: DatabaseSync, outbound: typeof fetch, listen
     catch { throw new Problem(400, 'Invalid path'); }
     return idPattern.test(id) ? control(req, id, !!match[2], session, recheck) : null;
   }
-  return {route, stop, operate, connected: () => !!active(), epoch: () => { active(); return connectionEpoch; }};
+  function prepareRemoval(id: string) {
+    if (pending.has(id)) throw new Problem(409, 'A device operation is already in progress. Try again.');
+    return () => { samples.delete(id); snapshot?.devices.delete(id); };
+  }
+
+  function containsToken(name: string) {
+    const grant = active();
+    return !!grant && name.includes(grant.token);
+  }
+
+  return {route, stop, operate, prepareRemoval, containsToken, connected: () => !!active(), epoch: () => { active(); return connectionEpoch; }};
 }

@@ -30,6 +30,7 @@ export function automationHome(db: DatabaseSync, options: Options) {
   const deviceRecord = db.prepare("SELECT body FROM records WHERE kind='device' AND id=?");
   const binding = db.prepare('SELECT body FROM records WHERE kind=? AND id=?');
   const upsert = db.prepare("INSERT INTO records(kind,id,body) VALUES('automation',?,?) ON CONFLICT(kind,id) DO UPDATE SET body=excluded.body");
+  const remove = db.prepare("DELETE FROM records WHERE kind='automation' AND id=?");
   const list = () => records.all().map(row => read<Automation>(row.body)!);
   const busy = new Set<string>();
   const standalone = new Set<string>();
@@ -77,6 +78,23 @@ export function automationHome(db: DatabaseSync, options: Options) {
       for (const [rule,state] of snapshots) if (state.values.has(id)) snapshots.delete(rule);
     }
   }
+  // Called inside the enrollment removal transaction. Reset the live baseline only after commit.
+  function pruneDevice(id: string) {
+    const rule = list().find(item => item.device_ids.includes(id));
+    if (standalone.has(id) || (rule && busy.has(rule.id))) throw new Problem(409, 'A synchronization or power operation is in progress. Try again.');
+    if (rule) {
+      const device_ids = rule.device_ids.filter(deviceId => deviceId !== id);
+      if (device_ids.length < 2) remove.run(rule.id);
+      else upsert.run(rule.id, Buffer.from(JSON.stringify({...rule, device_ids})));
+    }
+    return () => {
+      outages.delete(id);
+      if (rule) {
+        snapshots.delete(rule.id);
+        lastPoll.delete(rule.id);
+      }
+    };
+  }
   function operationGuard(devices: PowerDevice[], generation: number, recheck?: Guard): Guard {
     return async () => {
       if (recheck) await recheck();
@@ -96,6 +114,15 @@ export function automationHome(db: DatabaseSync, options: Options) {
       simulated:false, room:'Unassigned', reachable, ...(on !== undefined && {on}), ...(state && {last_seen_at:state.observedAt})};
   }
   function virtualDevices() { return list().filter(rule => rule.virtual_device_id).map(virtual); }
+
+  function changeVirtualDevice(id: string, name: string | null) {
+    const rule = list().find(item => item.virtual_device_id === id);
+    if (!rule) throw new Problem(404, 'Device not found');
+    if (busy.has(rule.id)) throw new Problem(409, 'The synchronization group is busy. Try again.');
+    const updated = {...rule, virtual_device_name:name, virtual_device_id:name === null ? null : id};
+    upsert.run(rule.id, Buffer.from(JSON.stringify(updated)));
+    return name === null ? {id} : virtual(updated);
+  }
 
   async function mapBatch<R>(items: readonly PowerDevice[], run: (item: PowerDevice) => Promise<R>) {
     const results: PromiseSettledResult<R>[] = [];
@@ -209,7 +236,11 @@ export function automationHome(db: DatabaseSync, options: Options) {
         throw new Problem(503, 'Roost could not confirm all devices. Some devices may have changed.');
       }
       snapshot(rule, new Map(devices.map(device => [device.id, rawOn])), generation);
-      return json(confirmed ?? virtual(rule));
+      if (!source) return json(virtual(rule));
+      // The source was confirmed before its peers. Read its current name in
+      // case the owner renamed it while we were waiting for peer readbacks.
+      const row = read<{name: string}>(deviceRecord.get(source.id)?.body);
+      return json(row ? {...confirmed, name:row.name} : confirmed);
     } catch (error) {
       snapshots.delete(rule.id);
       throw error;
@@ -242,6 +273,7 @@ export function automationHome(db: DatabaseSync, options: Options) {
       if (current.id !== session.id || current.role !== 'owner') throw new Problem(403, 'Only the owner can manage automations');
       guard();
       const rules = list();
+      if (ids.some(id => !eligible(id as string))) throw new Problem(422, 'Select at least two distinct enrolled on/off devices');
       const existing = detail && rules.find(rule => rule.id === detail[1]);
       if (detail && !existing) throw new Problem(404, 'Automation not found');
       if ((existing && busy.has(existing.id)) || [...ids as string[], ...(existing ? existing.device_ids : [])].some(id => standalone.has(id))) {
@@ -266,7 +298,7 @@ export function automationHome(db: DatabaseSync, options: Options) {
     if (id.startsWith('virtual.')) {
       const rule = list().find(item => item.virtual_device_id === id);
       if (!rule) throw new Problem(404, 'Device not found');
-      if (match[2] || req.method !== 'PATCH') return new Response(null, {status:405,headers:{Allow:'PATCH'}});
+      if (match[2] || req.method !== 'PATCH') return new Response(null, {status:405,headers:{Allow:match[2] ? 'PATCH' : 'PATCH, DELETE'}});
     } else if (match[2] || req.method !== 'PATCH' || !eligible(id)) return null;
     const {on} = await jsonBody(req, ['on']);
     if (typeof on !== 'boolean') throw new Problem(422, 'Use a boolean power setting');
@@ -282,5 +314,5 @@ export function automationHome(db: DatabaseSync, options: Options) {
     try { return await track(options.operate(device,on,check,false).then(value => json(value))); }
     finally { standalone.delete(id); }
   }
-  return {route, stop, virtualDevices, invalidate, poll};
+  return {route, stop, virtualDevices, invalidate, poll, pruneDevice, changeVirtualDevice};
 }

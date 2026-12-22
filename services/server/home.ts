@@ -216,6 +216,62 @@ function decodeId(segment: string): string {
   }
 }
 
+export async function routeDeviceManagement(db: DatabaseSync, req: Request, path: string, session: {id: number; role: string}, options: {
+  recheck: () => Promise<{id: number; role: string}>;
+  blocked: () => boolean;
+  prepareRemoval: (provider: 'kasa' | 'smartthings', id: string) => () => void;
+  pruneAutomation: (id: string) => () => void;
+  changeVirtualDevice: (id: string, name: string | null) => unknown;
+  containsToken: (name: string) => boolean;
+}): Promise<Response | null> {
+  const match = /^\/api\/v1\/devices\/([^/]+)(\/name)?$/.exec(path);
+  if (!match || (!match[2] && req.method !== 'DELETE')) return null;
+  const rename = !!match[2];
+  if (rename && req.method !== 'PUT') return new Response(null, {status:405, headers:{Allow:'PUT'}});
+  const ownerOnly = () => new Problem(403, 'Only the owner can rename or remove devices');
+  if (session.role !== 'owner') throw ownerOnly();
+  const id = decodeId(match[1]);
+  const virtual = id.startsWith('virtual.');
+  const raw = rename ? (await jsonBody(req, ['name'])).name : null;
+  const name = virtual ? string(raw).trim() : trimmedName(raw);
+  if (rename && ((!virtual ? !validName(name) : !name || name.length > 64) || /[\u0000-\u001f\u007f]/u.test(name))) {
+    throw invalid(`Use a device name between 1 and ${virtual ? '64 characters' : '120 bytes'} without control characters`);
+  }
+  if (!rename && req.body) throw new Problem(400, 'Device removal does not accept a request body');
+  const current = await options.recheck();
+  if (current.id !== session.id || current.role !== 'owner') throw ownerOnly();
+  if (options.blocked()) throw new Problem(503, 'Roost is in maintenance');
+  if (rename && options.containsToken(name)) throw invalid('Do not use a credential as a device name');
+  if (virtual) return json(options.changeVirtualDevice(id, rename ? name : null));
+
+  const device = read<Device>(db, 'device', id);
+  if (device?.id !== id || device.simulated !== false || (device.provider !== 'kasa' && device.provider !== 'smartthings')) throw notFound();
+  const kind = `${device.provider}-binding`;
+  if (!db.prepare('SELECT 1 FROM records WHERE kind=? AND id=?').get(kind, id)) throw notFound();
+  if (rename) {
+    const updated = {...device, name};
+    save(db, 'device', id, updated);
+    return json(updated);
+  }
+
+  const cleanupProvider = options.prepareRemoval(device.provider, id);
+  const cleanupAutomation = transaction(db, () => {
+    const cleanup = options.pruneAutomation(id);
+    const dashboard = read<Dashboard>(db, 'dashboard', 'home');
+    if (dashboard?.sections.some(section => section.device_ids.includes(id))) {
+      for (const section of dashboard.sections) section.device_ids = section.device_ids.filter(deviceId => deviceId !== id);
+      save(db, 'dashboard', 'home', dashboard);
+    }
+    const remove = db.prepare('DELETE FROM records WHERE kind=? AND id=?');
+    remove.run(kind, id);
+    remove.run('device', id);
+    return cleanup;
+  });
+  cleanupProvider();
+  cleanupAutomation();
+  return json({id});
+}
+
 export async function routeHome(db: DatabaseSync, req: Request, virtualDevices: () => unknown[] = () => []): Promise<Response | null> {
   const path = new URL(req.url).pathname;
   const { method } = req;

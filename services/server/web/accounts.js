@@ -3,6 +3,7 @@ const el = id => document.getElementById(id);
 const view = el('view');
 const buildVersion = document.querySelector('meta[name="roost-version"]')?.content || 'Development build';
 const wizard = el('wizard');
+const deviceDialog = el('device-dialog');
 const authForm = el('auth-form');
 const memberForm = el('member-form');
 const urlForm = el('url-form');
@@ -34,6 +35,7 @@ let urlsBusy = false;
 let homeLoading = false;
 let mutation = null;
 let flow = null;
+let deviceAction = null;
 
 const owner = () => profile?.role === 'owner';
 const selectionLimit = 16;
@@ -100,6 +102,7 @@ function resetView() {
   accountListLoaded = accountLoading = homeLoading = false;
   page = 'home'; tab = 'integrations';
   if (wizard.open) closeWizard(false);
+  if (deviceDialog.open) closeDeviceDialog(false);
   el('shell').hidden = true;
   el('access-area').hidden = false;
   el('access').hidden = el('retry').hidden = true;
@@ -330,13 +333,15 @@ const blank = (title, copy, action = '') => `<section class="panel blank"><h2>${
 const retryHome = '<button type="button" class="soft" data-retry-home>Retry</button>';
 const isReal = device => device?.simulated === false;
 const isVirtual = device => isReal(device) && device.virtual === true && device.provider === 'roost';
+const isManageableDevice = device => isVirtual(device) ||
+  (isReal(device) && !device.virtual && ['kasa', 'smartthings'].includes(device.provider));
 const roomFor = device => device.room || 'Unassigned';
 const kind = device => device.kind === 'plug' ? 'Smart plug' : device.kind === 'switch' ? 'On/off device' : device.kind;
 const provider = device => sources.find(source => source.id === device.provider)?.name ?? device.provider;
 const unavailable = '<p class="muted">Could not load devices.</p>';
 
 async function loadHome(focus = false) {
-  if (homeLoading || !profile || mutation || wizard.open) return;
+  if (homeLoading || !profile || mutation || wizard.open || deviceDialog.open) return;
   const turn = generation, before = devices;
   homeLoading = true;
   render(focus);
@@ -373,7 +378,7 @@ function reportedState(device) {
 
 let readingStatus = false;
 let controlRevision = 0;
-const mayReadStatus = () => profile && !document.hidden && !mutation && !homeLoading && !automationLoading && !wizard.open && ['home', 'devices'].includes(page) && devices?.some(device => device.provider === 'kasa' || isVirtual(device));
+const mayReadStatus = () => profile && !document.hidden && !mutation && !homeLoading && !automationLoading && !wizard.open && !deviceDialog.open && ['home', 'devices'].includes(page) && devices?.some(device => device.provider === 'kasa' || isVirtual(device));
 async function readStatus() {
   if (readingStatus || !mayReadStatus()) return;
   const turn = generation, before = devices, revision = controlRevision;
@@ -416,7 +421,8 @@ function deviceRow(device) {
     const label = on ? 'On' : 'Off';
     return `<button type="button" class="power" data-power="${escape(device.id)}" data-on="${on}" aria-label="Turn ${escape(device.name)} ${label.toLowerCase()}" aria-disabled="${disabled || !!automationPending || virtualIsPaused(device)}">${label}</button>`;
   }).join('') : typeof device.on === 'boolean' ? `<button type="button" class="power" data-power="${escape(device.id)}" aria-label="Power for ${escape(device.name)} (last reported)" aria-pressed="${device.on}" aria-disabled="${disabled || device.reachable === false}">${icon('power')}${device.on ? 'On' : 'Off'}</button>` : '';
-  return `<div class="item${virtual ? ' virtual-device' : ''}"><span class="symbol">${icon(virtual ? 'sync' : device.outlet || device.kind === 'plug' ? 'plug' : 'switch')}</span><div class="itemtext"><strong>${escape(device.name)}</strong><small>${escape(sub)}</small><small data-reported="${escape(device.id)}">${escape(reportedState(device))}</small></div><div class="device-actions">${refreshButton}${powerButton}</div></div>`;
+  const manageButton = page === 'devices' && owner() && isManageableDevice(device) ? `<button type="button" class="ghost icon" data-manage-device="${escape(device.id)}" aria-label="Options for ${escape(device.name)}" title="Device options" aria-haspopup="dialog" aria-disabled="${disabled || automationLoading}">${icon('more')}</button>` : '';
+  return `<div class="item${virtual ? ' virtual-device' : ''}"><span class="symbol">${icon(virtual ? 'sync' : device.outlet || device.kind === 'plug' ? 'plug' : 'switch')}</span><div class="itemtext"><strong>${escape(device.name)}</strong><small>${escape(sub)}</small><small data-reported="${escape(device.id)}">${escape(reportedState(device))}</small></div><div class="device-actions">${refreshButton}${powerButton}${manageButton}</div></div>`;
 }
 
 function roomGroups() {
@@ -429,7 +435,7 @@ function roomGroups() {
   return groups;
 }
 function roomsMarkup(groups) {
-  return [...groups].map(([name, group]) => `<section class="panel room"><div class="roomhead"><h3>${icon('home')}${escape(name)}</h3><small>${count(group.length, 'device')}</small></div>${group.map(deviceRow).join('')}</section>`).join('');
+  return [...groups].map(([name, group]) => `<section class="panel room"><div class="roomhead"><h3 tabindex="-1" data-device-room="${escape(name)}">${icon('home')}${escape(name)}</h3><small>${count(group.length, 'device')}</small></div>${group.map(deviceRow).join('')}</section>`).join('');
 }
 function savedScenes() {
   if (!scenes) return homeLoading ? '<p class="muted">Loading scenes…</p>' : '<p class="muted">Could not load scenes.</p>' + retryHome;
@@ -689,7 +695,7 @@ async function saveAutomation(write) {
 function render(focus = false) {
   if (!profile) return;
   const previous = document.activeElement;
-  const keys = ['power', 'refreshDevice', 'tab', 'open', 'retryHome', 'connect', 'toggleAutomation', 'newAutomation', 'editAutomation', 'retryAutomations'];
+  const keys = ['power', 'refreshDevice', 'manageDevice', 'deviceRoom', 'tab', 'open', 'retryHome', 'connect', 'toggleAutomation', 'newAutomation', 'editAutomation', 'retryAutomations'];
   const active = view.contains(previous) && keys.find(key => Object.hasOwn(previous.dataset, key));
   const activeValue = active && previous.dataset[active];
   const activeOn = active === 'power' ? previous.dataset.on : undefined;
@@ -736,9 +742,149 @@ function render(focus = false) {
     window.scrollTo(0, 0);
   } else if (headingFocused) {
     view.querySelector('h1').focus({preventScroll:true});
-  } else if (active && !wizard.open) {
-    const equivalent = [...view.querySelectorAll('button')].find(button => button.dataset[active] === activeValue && button.dataset.on === activeOn);
+  } else if (active && !wizard.open && !deviceDialog.open) {
+    const equivalent = [...view.querySelectorAll('button, [data-device-room]')].find(node => node.dataset[active] === activeValue && node.dataset.on === activeOn);
     (equivalent || view.querySelector('h1')).focus();
+  }
+}
+
+function openDeviceDialog(id) {
+  if (!owner() || page !== 'devices' || mutation || homeLoading || automationLoading || wizard.open || deviceAction) return;
+  const target = devices?.find(device => device.id === id);
+  if (!isManageableDevice(target)) return;
+  controlRevision++;
+  deviceAction = {target, mode:'options', name:target.name, retry:false};
+  renderDeviceDialog();
+  deviceDialog.showModal();
+  deviceDialog.querySelector('[data-rename-device]').focus();
+}
+
+function closeDeviceDialog(restore = true, removed = false) {
+  const state = deviceAction;
+  deviceAction = null;
+  deviceDialog.close();
+  deviceDialog.replaceChildren();
+  if (!restore || !state || page !== 'devices') return;
+  const launcher = [...view.querySelectorAll('[data-manage-device]')].find(button => button.dataset.manageDevice === state.target.id);
+  const room = [...view.querySelectorAll('[data-device-room]')].find(heading => heading.dataset.deviceRoom === roomFor(state.target));
+  ((!removed && launcher) || room || view.querySelector('h1')).focus();
+  if (state.retry && !removed && launcher) loadHome();
+}
+
+function renderDeviceDialog(error = '') {
+  const {target, mode, name, retry} = deviceAction;
+  const busy = mutation === deviceAction;
+  const renaming = mode === 'rename';
+  const removing = mode === 'remove';
+  const virtual = isVirtual(target);
+  const title = renaming ? 'Rename device' : removing ? `Remove ${target.name}?` : `Options for ${target.name}`;
+  const removal = virtual ? '<p>This removes only the virtual switch. The sync group and its physical devices stay as they are.</p>' :
+    `<p>This removes the device from Roost only. It won’t change its power or remove it from ${escape(provider(target))}.</p><p>Roost removes it from any sync group. If fewer than two devices remain, Roost deletes the group and its virtual device, if it has one. Otherwise the group stays.</p>`;
+  const body = renaming ? `<label>Device name<input id="device-name" name="name" autocomplete="off" value="${escape(name)}"${busy || retry ? ' disabled' : ''}></label>` :
+    removing ? `<div id="remove-device-description">${removal}</div>` :
+    `<div class="device-option-actions"><button class="soft" type="button" data-rename-device>Rename device</button>${virtual ? '<button class="soft" type="button" data-edit-virtual-group>Edit sync group</button>' : ''}<button class="soft danger-text" type="button" data-remove-device>Remove from Roost…</button></div>`;
+  deviceDialog.innerHTML = `<form method="post" novalidate><div class="dlghead"><h2 id="device-dialog-title" tabindex="-1">${escape(title)}</h2></div><div class="dlgbody">${body}<div class="error" id="device-dialog-error" role="alert"></div></div><div class="dlgfoot">
+    <button class="soft" type="button" data-cancel-device${busy ? ' disabled' : ''}>${retry && !busy ? 'Close without confirmation' : 'Cancel'}</button>${busy ? '<span role="status">Checking device change…</span>' :
+    retry ? '<button class="primary" type="button" data-check-device>Check again</button>' :
+    mode === 'options' ? '' : `<button class="${removing ? 'soft danger' : 'primary'}" type="submit" data-confirm-device>${removing ? 'Remove from Roost' : 'Save name'}</button>`}</div></form>`;
+  if (removing) deviceDialog.setAttribute('aria-describedby', 'remove-device-description');
+  else deviceDialog.removeAttribute('aria-describedby');
+  text('device-dialog-error', error);
+  if (deviceDialog.open) (busy ? el('device-dialog-title') : deviceDialog.querySelector(retry ? '[data-check-device]' : renaming ? '#device-name' : '[data-cancel-device]')).focus();
+}
+
+const validDeviceRow = row => row && validKey(row.id) && validKey(row.name) && validKey(row.provider) && validKey(row.kind) && typeof row.simulated === 'boolean';
+
+async function changeDevice(checking = false) {
+  const state = deviceAction;
+  if (!state || !owner() || page !== 'devices' || mutation || state.mode === 'options' || state.retry !== checking) return;
+  const {target, mode} = state;
+  const removing = mode === 'remove';
+  const virtual = isVirtual(target);
+  if (!checking) {
+    if (!isManageableDevice(devices?.find(device => device.id === target.id))) return;
+    if (!removing) {
+      const input = el('device-name');
+      // Match the server's Unicode whitespace normalization before validating or comparing readback.
+      state.name = virtual ? input.value.trim() : input.value.replace(/^\p{White_Space}+|\p{White_Space}+$/gu, '');
+      const limitError = virtual ? (state.name.length > 64 && 'Use a name up to 64 characters.') :
+        (new TextEncoder().encode(state.name).length > 120 && 'Use a name up to 120 UTF-8 bytes.');
+      const error = !state.name ? 'Enter a device name.' : limitError;
+      if (error) { text('device-dialog-error', error); input.focus(); return; }
+    }
+    state.virtualIds = (automations ?? []).filter(rule => rule.device_ids.includes(target.id) && rule.virtual_device_id).map(rule => rule.virtual_device_id);
+  }
+
+  mutation = state;
+  controlRevision++;
+  renderDeviceDialog();
+  const turn = generation;
+  let error = '', verified = false, writeAttempted = false;
+  try {
+    if (!checking) {
+      let skipWrite = false;
+      if (virtual) {
+        // Bind readback to the exact rule before writing, even if initial rule loading failed.
+        const currentRules = await readAutomationRules();
+        if (turn !== generation) return;
+        const current = currentRules.find(rule => rule.virtual_device_id === target.id);
+        state.ruleId = current?.id;
+        if (!current && !removing) throw new Error('This virtual device is no longer available.');
+        skipWrite = !current;
+      }
+      const path = `devices/${encodeURIComponent(target.id)}`;
+      if (!skipWrite) {
+        writeAttempted = true;
+        const response = removing ? await api(path, 'DELETE') : await api(`${path}/name`, 'PUT', {name:state.name});
+        state.retry = true;
+        if (response?.id !== target.id || (!removing && (!validDeviceRow(response) || !isManageableDevice(response) || response.provider !== target.provider || response.name !== state.name))) {
+          throw new Error('The server response did not match this device change.');
+        }
+      }
+    }
+    if (turn !== generation) return;
+    const [rows, rules] = await Promise.all([api('devices'), readAutomationRules()]);
+    if (turn !== generation) return;
+    if (!Array.isArray(rows) || !rows.every(validDeviceRow) || new Set(rows.map(device => device.id)).size !== rows.length) {
+      throw new Error('The server returned an invalid device list.');
+    }
+    const device = rows.find(device => device.id === target.id);
+    if (removing ? device || rules.some(rule => rule.device_ids.includes(target.id)) :
+      !isManageableDevice(device) || device.provider !== target.provider || device.name !== state.name) {
+      throw new Error('The device list or its sync groups did not confirm the change.');
+    }
+    if (virtual) {
+      const rule = rules.find(row => row.id === state.ruleId);
+      if (removing ? rules.some(row => row.virtual_device_id === target.id) || (state.ruleId && rule?.virtual_device_id !== null) :
+        rule?.virtual_device_id !== target.id || rule.virtual_device_name !== state.name) {
+        throw new Error('The sync group did not confirm the virtual device change.');
+      }
+    }
+    for (const id of removing ? state.virtualIds : []) {
+      const rule = rules.find(rule => rule.virtual_device_id === id);
+      const virtual = rows.find(device => device.id === id);
+      if (rule ? !isVirtual(virtual) || virtual.name !== rule.virtual_device_name : virtual) {
+        throw new Error('The virtual device list did not match the updated sync groups.');
+      }
+    }
+    devices = rows.filter(isReal);
+    automations = rules;
+    verified = true;
+  } catch (e) {
+    if (turn !== generation) return;
+    if (e.status === 401) return refresh(true);
+    const rejected = !checking && !state.retry && (!writeAttempted || (e.hasServerError && [400, 403, 404, 409, 422].includes(e.status)));
+    state.retry = !rejected;
+    error = rejected ? message(e) : `Could not confirm the device change. ${message(e)}`;
+  } finally {
+    if (turn === generation) {
+      mutation = null;
+      if (verified) {
+        state.retry = false;
+        render();
+        closeDeviceDialog(true, removing);
+      } else renderDeviceDialog(error);
+    }
   }
 }
 
@@ -1123,6 +1269,15 @@ function openPage(next) {
   else render(true);
 }
 
+deviceDialog.addEventListener('cancel', event => {
+  event.preventDefault();
+  if (!mutation) closeDeviceDialog();
+});
+deviceDialog.addEventListener('submit', event => {
+  event.preventDefault();
+  changeDevice();
+});
+
 wizard.addEventListener('cancel', event => {
   event.preventDefault();
   if (!flowLocked()) closeWizard();
@@ -1254,6 +1409,26 @@ document.addEventListener('click', event => {
     loadAutomations(true);
   }
   else if ((has('backAutomations') || has('cancelAutomation')) && !mutation && !automationPending) leaveAutomationEditor();
+  else if (has('manageDevice')) openDeviceDialog(dataset.manageDevice);
+  else if (deviceAction && deviceDialog.contains(button)) {
+    if (has('cancelDevice') && !mutation) closeDeviceDialog();
+    else if (has('checkDevice')) changeDevice(true);
+    else if (has('editVirtualGroup') && owner() && deviceAction.mode === 'options' && isVirtual(deviceAction.target) && !mutation) {
+      const id = deviceAction.target.id;
+      closeDeviceDialog(false);
+      page = 'automations';
+      const turn = generation;
+      void loadAutomations(true).then(() => {
+        if (turn !== generation || page !== 'automations' || automationDraft) return;
+        const rule = automations?.find(row => row.virtual_device_id === id);
+        if (rule) editAutomation(rule);
+      });
+    }
+    else if ((has('renameDevice') || has('removeDevice')) && deviceAction.mode === 'options' && !mutation) {
+      deviceAction.mode = has('renameDevice') ? 'rename' : 'remove';
+      renderDeviceDialog();
+    }
+  }
   else if (has('power')) control(button);
   else if (has('refreshDevice')) control(button, true);
   else if (has('open')) openWizard(button);

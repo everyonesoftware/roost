@@ -38,6 +38,17 @@ export function kasaHome(db: DatabaseSync, adapter: KasaAdapter, maintenanceActi
   let polling: Promise<void> | undefined;
   const parse = <T>(body: unknown): T => JSON.parse(Buffer.from(body as Uint8Array).toString('utf8')) as T;
   const encode = (data: unknown) => Buffer.from(JSON.stringify(data));
+  function prepareRemoval(id: string) {
+    const row = binding.get(id);
+    if (!row) throw new Problem(404, 'Device not found');
+    const {address} = parse<Binding>(row.body);
+    if (pending.has(address)) throw new Problem(409, 'A device operation is already in progress. Try again.');
+    return () => {
+      const read = activeReads.get(address);
+      if (read) read.superseded = true;
+      snapshot?.candidates.delete(id);
+    };
+  }
 
   async function poll() {
     if (maintenanceActive?.()) return;
@@ -53,8 +64,14 @@ export function kasaHome(db: DatabaseSync, adapter: KasaAdapter, maintenanceActi
       while (!stopped && !maintenanceActive?.()) {
         const next = queue.next();
         if (next.done) return;
-        const [address, targets] = next.value;
-        if (pending.has(address)) continue;
+        const [address, group] = next.value;
+        const targets = group.filter(({id,key}) => {
+          const row = binding.get(id);
+          if (!row) return false;
+          const current = parse<Binding>(row.body);
+          return current.address === address && current.key === key;
+        });
+        if (!targets.length || pending.has(address)) continue;
         const ticket = {superseded: false};
         activeReads.set(address, ticket);
         let live: KasaCandidate[];
@@ -205,7 +222,7 @@ export function kasaHome(db: DatabaseSync, adapter: KasaAdapter, maintenanceActi
     if (!binding.get(id)) return null;
     const refresh = !!match[2];
     const method = refresh ? 'POST' : 'PATCH';
-    if (req.method !== method) return new Response(null, { status: 405, headers: { Allow: method } });
+    if (req.method !== method) return new Response(null, { status: 405, headers: { Allow: refresh ? method : 'PATCH, DELETE' } });
     const on = !refresh ? (await jsonBody(req, ['on'])).on : undefined;
     if (!refresh && typeof on !== 'boolean') throw new Problem(422, 'Use a boolean power setting');
     return json(await operate(id, on as boolean | undefined, async () => { await recheck(); }));
@@ -221,9 +238,7 @@ export function kasaHome(db: DatabaseSync, adapter: KasaAdapter, maintenanceActi
     if (!current || !idPattern.test(id)) throw new Problem(404, 'Device not found');
     const target = parse<Binding>(current.body);
     if (pending.has(target.address) || pending.size >= selectionLimit) throw new Problem(409, 'A device operation is already in progress');
-    const row = homeDevice.get(id);
-    if (!row) throw new Problem(404, 'Device not found');
-    const device = parse<Connection>(row.body);
+    if (!homeDevice.get(id)) throw new Problem(404, 'Device not found');
     pending.add(target.address);
     const background = activeReads.get(target.address);
     if (background) background.superseded = true;
@@ -246,11 +261,14 @@ export function kasaHome(db: DatabaseSync, adapter: KasaAdapter, maintenanceActi
         unavailable?.(id);
         throw offline();
       }
-      const confirmed = { ...device, on: live.on, reachable: true, last_seen_at: new Date().toISOString() };
+      // An owner may rename the row while the device is responding.
+      const row = homeDevice.get(id);
+      if (!row) throw new Problem(404, 'Device not found');
+      const confirmed = { ...parse<Connection>(row.body), on: live.on, reachable: true, last_seen_at: new Date().toISOString() };
       update.run(encode(confirmed), id);
       if (typeof on === 'boolean' && live.on !== on) throw offline();
       return confirmed;
     } finally { pending.delete(target.address); }
   }
-  return { route, stop, operate };
+  return { route, stop, operate, prepareRemoval };
 }

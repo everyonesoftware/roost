@@ -33,6 +33,12 @@ This connector supports compatible single-outlet Kasa plugs and switches and the
 
 In **Add devices → Integrations**, select **Samsung SmartThings**. Connect using a SmartThings personal access token with device read and execute permissions. Enter it only in Roost over private HTTPS or direct loopback HTTP. Roost keeps the token in memory; disconnecting or restarting clears it, and SmartThings tokens expire after 24 hours. Enrolled devices remain saved. This pilot uses Samsung's API over the internet, not LAN discovery, and supports the main on/off switch only. A command is shown as confirmed only after Roost reads back the requested state.
 
+## Rename or remove a device
+
+As the owner, open **Devices** and use the menu next to an enrolled Kasa or SmartThings device. A rename only changes what Roost calls the device. Removing a physical device does not switch it off, factory-reset it, or change the vendor account. It also removes the device from its sync group. If fewer than two devices remain, Roost removes that group and its virtual device.
+
+The menu on a virtual synchronized device lets you rename it, open its sync group editor, or remove just the virtual switch. Removing the switch leaves the group, its enabled or paused status, and all its physical devices in place. You can recreate a virtual switch from **Automations**.
+
 ## Synchronize on/off devices
 
 As the owner, open **Automations → New automation** and select at least two enrolled Kasa or SmartThings devices. Search by device name, room, type, or integration; checked devices stay selected when filtered out. A physical device can belong to only one group. To give household members one control for the group on **Home** and **Devices**, enable **Create virtual synchronized device** and give it a name. You can edit or pause the group from **Automations**. Unchecking the virtual option removes the group control, not the physical devices or the automation.
@@ -111,6 +117,8 @@ Requests with a JSON body use `Content-Type: application/json`. Successful mutat
 | `GET`, `POST`, `DELETE` | `/api/v1/integrations/smartthings/connection` | Owner only; check connection status, connect with `{"token":"<personal access token>"}`, or disconnect |
 | `POST` | `/api/v1/integrations/smartthings/discover`, `/api/v1/integrations/smartthings/import` | Owner only; same scan and import shapes as Kasa, with `{}` for account discovery |
 | `PATCH` | `/api/v1/devices/{id}` | Change simulated settings or set physical switch power with `{"on":true}` / `{"on":false}` |
+| `PUT` | `/api/v1/devices/{id}/name` | Owner only; rename an enrolled physical device or virtual synchronized device with `{"name":"Desk lamp"}`. Returns the updated device |
+| `DELETE` | `/api/v1/devices/{id}` | Owner only; remove a device from Roost. Physical removal cleans up dashboard and sync group references; virtual removal preserves the sync group. Returns `{id}` |
 | `POST` | `/api/v1/devices/{id}/refresh` | Recheck a physical switch's power state |
 | `GET` | `/api/v1/automations` | List synchronization groups for the household |
 | `POST`, `PUT` | `/api/v1/automations`, `/api/v1/automations/{id}` | Owner only; create or replace a group with `{device_ids, enabled, virtual_device_name}`. Use `null` for no virtual device. Returns the saved group with `id` and `virtual_device_id` (or `null`) |

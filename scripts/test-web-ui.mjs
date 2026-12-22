@@ -492,6 +492,169 @@ test('compiled Roost lists and enrolls SmartThings over its real listener', {tim
   }
 });
 
+test('owner manages disconnected devices in Chromium without replaying removal on readback retry', {timeout:35_000}, async () => {
+  const scratch = await mkdtemp(join(tmpdir(), 'roost-device-management-ui-'));
+  const password = 'disposable Browser device management password';
+  const names = ['Abandoned <plug>', 'Hall plug', 'Spare plug'];
+  const items = names.map((label, index) => ({deviceId:`1b2feeab-1cbd-4b31-a47a-9977dfcbf91${index}`, label,
+    name:'Fixture', deviceTypeName:'Test plug', components:[{id:'main', capabilities:[{id:'switch', version:1}]}]}));
+  let providerCalls = 0, server;
+  try {
+    server = await startServer({port:0, dbPath:join(scratch, 'private', 'roost.sqlite'), smartThingsFetch:async input => {
+      providerCalls++;
+      const path = new URL(input).pathname;
+      if (path === '/v1/devices') return Response.json({items});
+      if (path.endsWith('/status')) return Response.json({switch:{value:'off', timestamp:new Date().toISOString()}});
+      const item = items.find(item => path === `/v1/devices/${item.deviceId}`);
+      assert.ok(item, `Unexpected fixture transport call: ${path}`);
+      return Response.json(item);
+    }});
+    let owner;
+    const api = async (path, status, method = 'GET', body) => {
+      const response = await fetch(`${server.url}/api/v1/${path}`, {method, signal:AbortSignal.timeout(5000),
+        headers:{...(owner && {Authorization:`Bearer ${owner}`}), ...(body && {'Content-Type':'application/json'})},
+        ...(body && {body:JSON.stringify(body)})});
+      assert.equal(response.status, status, `${method} ${path}`);
+      return response;
+    };
+    owner = (await api('auth/setup', 201, 'POST', {username:'owner', password})).headers.get('X-Roost-Session');
+    await api('accounts', 201, 'POST', {username:'member', password});
+    const connection = 'integrations/smartthings/connection';
+    await api(connection, 200, 'POST', {token:'synthetic-device-management-token'});
+    const scan = await (await api('integrations/smartthings/discover', 200, 'POST', {})).json();
+    const deviceIds = names.map(name => scan.devices.find(device => device.name === name).id);
+    const [target, hall, spare] = deviceIds;
+    await api('integrations/smartthings/import', 201, 'POST', {scan_id:scan.scan_id, devices:deviceIds.map(id => ({id,room:'Unassigned'}))});
+    const rule = await (await api('automations', 201, 'POST', {device_ids:deviceIds, enabled:false, virtual_device_name:'Grouped outlets'})).json();
+    await api(connection, 200, 'DELETE');
+    const callsBeforeManagement = providerCalls;
+    const list = path => api(path, 200).then(response => response.json());
+    const launch = id => `[data-manage-device="${id}"]`;
+    const dialog = '#device-dialog[open]';
+    await withBrowser(join(scratch, 'browser'), async ({send, evaluate, until, waitFor, click, text, key}) => {
+      const signIn = async username => {
+        await waitFor('#auth-form');
+        await evaluate(`(() => { const form = document.querySelector('#auth-form'); form.elements.username.value=${JSON.stringify(username)}; form.elements.password.value=${JSON.stringify(password)}; form.requestSubmit(); })()`);
+        await waitFor('#shell');
+      };
+      const focused = selector => evaluate(`document.activeElement.matches(${JSON.stringify(selector)})`);
+      const closed = () => until('Device dialog closed', () => evaluate(`!document.querySelector(${JSON.stringify(dialog)})`));
+      await send('Page.navigate', {url:server.url});
+      await signIn('owner');
+      await text(names[0]);
+      assert.equal(await evaluate('!!document.querySelector("[data-manage-device]")'), false, 'Home has no device management');
+      await click('[data-page=devices]');
+      await waitFor(launch(target), 'Owner can manage the enrolled, disconnected SmartThings plug');
+      await waitFor(launch(rule.virtual_device_id), 'Owner can also manage the group’s virtual switch');
+
+      // Corrupt only the acknowledgement or readback, after the real listener has answered.
+      await evaluate(`(() => {
+        const fetch = window.fetch;
+        window.deviceWrites = [];
+        window.fetch = async (path, init) => {
+          if (path.startsWith('/api/v1/devices/') && ['PUT', 'DELETE'].includes(init.method)) {
+            deviceWrites.push([init.method, path, init.body ? JSON.parse(init.body) : null]);
+          }
+          const response = await fetch(path, init);
+          if (path.endsWith('/name') && init.method === 'PUT' && response.ok) {
+            return Response.json({...await response.json(), id:${JSON.stringify(hall)}});
+          }
+          if (path === '/api/v1/automations' && window.failRulesRead) {
+            return Response.json({error:'Fixture read failed'}, {status:503});
+          }
+          return response;
+        };
+      })()`);
+      await send('Emulation.setDeviceMetricsOverride', {width:320, height:650, deviceScaleFactor:1, mobile:false});
+      assert.equal(await evaluate(`document.querySelector(${JSON.stringify(launch(target))}).closest('.item').querySelector('.itemtext').clientWidth >= 130`), true,
+        'The device name keeps a readable column beside narrow-screen controls');
+      await evaluate(`document.querySelector(${JSON.stringify(launch(target))}).focus()`);
+      await key('Enter', 13);
+      await click('[data-remove-device]');
+      await text(`Remove ${names[0]}?`);
+      await text('fewer than two devices');
+      assert.match(await evaluate('document.querySelector("#remove-device-description").textContent'), /won’t change its power or remove it from Samsung SmartThings/);
+      assert.equal(await evaluate('document.querySelector("#device-dialog").scrollWidth <= document.querySelector("#device-dialog").clientWidth'), true);
+      assert.equal(await focused('[data-cancel-device]'), true);
+      await key('Escape', 27);
+      await closed();
+      assert.equal(await focused(launch(target)), true);
+      await click(launch(target));
+      await click('[data-remove-device]');
+      await click('[data-cancel-device]');
+      await closed();
+      assert.equal(await focused(launch(target)), true);
+      assert.deepEqual(await evaluate('deviceWrites'), []);
+
+      await click(launch(target));
+      await click('[data-rename-device]');
+      assert.equal(await focused('#device-name'), true);
+      await evaluate(`document.querySelector('#device-name').value=${JSON.stringify('é'.repeat(61))}`);
+      await key('Enter', 13);
+      await text('120 UTF-8 bytes');
+      assert.deepEqual(await evaluate('deviceWrites'), []);
+      const renamed = 'Reading lamp';
+      await evaluate(`document.querySelector('#device-name').value=${JSON.stringify('\u0085  Reading lamp  \u0085')}`);
+      await key('Enter', 13);
+      await text('did not match this device');
+      await click('[data-check-device]');
+      await closed();
+      assert.equal(await focused(launch(target)), true);
+      await text(renamed);
+      assert.equal((await list('devices')).find(device => device.id === target).name, renamed);
+      assert.equal((await list('devices')).find(device => device.id === hall).name, names[1]);
+
+      const remove = async (id, keyboard = false) => {
+        await click(launch(id));
+        await click('[data-remove-device]');
+        if (keyboard) {
+          assert.equal(await focused('[data-cancel-device]'), true);
+          await key('Tab', 9);
+          assert.equal(await focused('[data-confirm-device]'), true);
+          await key('Enter', 13);
+        } else await click('[data-confirm-device]');
+      };
+      await evaluate('window.failRulesRead = true');
+      await remove(target, true);
+      await text('Fixture read failed');
+      assert.ok((await list('devices')).every(device => device.id !== target));
+      await evaluate('window.failRulesRead = false');
+      await click('[data-check-device]');
+      await closed();
+      assert.equal(await evaluate('document.activeElement.textContent'), 'Unassigned');
+      assert.equal(await evaluate('!!document.querySelector("#home-status:not(:empty)")'), false);
+      await click('[data-page=automations]');
+      await text('Virtual device: Grouped outlets');
+      assert.deepEqual((await list('automations'))[0], {...rule, device_ids:deviceIds.slice(1)});
+      await click('[data-page=devices]');
+      await remove(hall);
+      await closed();
+      assert.equal(await focused(launch(hall)), false);
+      assert.equal(await evaluate('!!document.querySelector(".virtual-device")'), false);
+      assert.deepEqual(await list('automations'), []);
+      assert.deepEqual((await list('devices')).map(device => device.id), [spare]);
+      assert.deepEqual(await evaluate('deviceWrites'), [
+        ['PUT', `/api/v1/devices/${target}/name`, {name:renamed}],
+        ['DELETE', `/api/v1/devices/${target}`, null],
+        ['DELETE', `/api/v1/devices/${hall}`, null],
+      ]);
+      await click('[data-page=settings]');
+      await click('[data-tab=household]');
+      await click('#sign-out');
+      await signIn('member');
+      await click('[data-page=devices]');
+      await text(names[2]);
+      assert.equal(await evaluate('!!document.querySelector("[data-manage-device]")'), false);
+      assert.equal(providerCalls, callsBeforeManagement, 'Management must not contact the vendor');
+    });
+  } finally {
+    await server?.close();
+    await rm(scratch, {recursive:true, force:true, maxRetries:10, retryDelay:100}).catch(error => {
+      if (!['EBUSY','EPERM'].includes(error.code)) throw error;
+    });
+  }
+});
+
 test('Automations editor preserves fuzzy-filtered selections and verifies writes in Chromium', {timeout:30_000}, async () => {
   const scratch = await mkdtemp(join(tmpdir(), 'roost-automations-ui-'));
   const fixture = [
@@ -661,7 +824,7 @@ test('compiled Roost creates device sync and confirms virtual power in Chromium'
     await api('integrations/kasa/import', 201, {method:'POST', token:owner,
       body:{scan_id:scan.scan_id, devices:device_ids.map(id => ({id, room:'Unassigned'}))}});
     const rules = async () => (await api('automations', 200, {token:owner})).json();
-    await withBrowser(join(scratch, 'browser'), async ({send, evaluate, waitFor, click, text, key}) => {
+    await withBrowser(join(scratch, 'browser'), async ({send, evaluate, until, waitFor, click, text, key}) => {
       const signIn = async username => {
         await waitFor('#auth-form');
         await evaluate(`(() => { const form = document.querySelector('#auth-form'); form.elements.username.value=${JSON.stringify(username)}; form.elements.password.value=${JSON.stringify(password)}; form.requestSubmit(); })()`);
@@ -693,7 +856,9 @@ test('compiled Roost creates device sync and confirms virtual power in Chromium'
       assert.equal(await evaluate('!!document.querySelector("[data-new-automation], [data-toggle-automation], [data-edit-automation]")'), false);
       await click('[data-page=devices]');
       const power = `[data-power="${rule.virtual_device_id}"][data-on=true][aria-disabled=false]`;
+      const menu = `[data-manage-device="${rule.virtual_device_id}"]`;
       await waitFor(power);
+      assert.equal(await evaluate(`!!document.querySelector(${JSON.stringify(menu)})`), false);
       await evaluate(`document.querySelector(${JSON.stringify(power)}).focus()`);
       await key('Enter', 13);
       await text('Confirmed on');
@@ -707,14 +872,37 @@ test('compiled Roost creates device sync and confirms virtual power in Chromium'
       assert.equal((await rules())[0].enabled, false);
       await click('[data-page=devices]');
       await waitFor(`[data-power="${rule.virtual_device_id}"][data-on=true][aria-disabled=true]`);
-      await click('[data-page=automations]');
-      await click(`[data-edit-automation="${rule.id}"][aria-disabled=false]`);
-      await click('#create-virtual');
-      await click('[data-save-automation]');
-      await waitFor(`[data-edit-automation="${rule.id}"]`);
-      assert.deepEqual(await rules(), [{...rule, enabled:false, virtual_device_name:null, virtual_device_id:null}]);
+      await click(menu);
+      await click('[data-edit-virtual-group]');
+      await waitFor('#virtual-name');
+      assert.equal(await evaluate('document.querySelector("#virtual-name").value'), 'All fixture switches');
+      await click('[data-cancel-automation]');
       await click('[data-page=devices]');
-      assert.equal(await evaluate('!!document.querySelector(".virtual-device")'), false);
+      await click(menu);
+      await click('[data-rename-device]');
+      await evaluate('document.querySelector("#device-name").value = "New virtual name"');
+      await click('[data-confirm-device]');
+      await text('New virtual name');
+      assert.equal(await evaluate('document.activeElement.dataset.manageDevice'), rule.virtual_device_id);
+      assert.deepEqual(await rules(), [{...rule, enabled:false, virtual_device_name:'New virtual name'}]);
+      await click('[data-page=automations]');
+      await click(`[data-toggle-automation="${rule.id}"][aria-disabled=false]`);
+      await until('Sync group should be enabled', async () => (await rules())[0].enabled);
+      await waitFor(`[data-toggle-automation="${rule.id}"][aria-disabled=false]`);
+      await click('[data-page=devices]');
+      await click(`${menu}[aria-disabled=false]`);
+      await click('[data-remove-device]');
+      assert.equal(await evaluate('document.querySelector("#remove-device-description").textContent.includes("sync group and its physical devices stay")'), true);
+      await key('Escape', 27);
+      assert.equal((await rules())[0].virtual_device_id, rule.virtual_device_id);
+      await click(menu);
+      await click('[data-remove-device]');
+      await click('[data-confirm-device]');
+      await until('Virtual device should disappear after verified removal', () => evaluate('!document.querySelector(".virtual-device") && !document.querySelector("#device-dialog").open'));
+      assert.deepEqual(await rules(), [{...rule, enabled:true, virtual_device_name:null, virtual_device_id:null}]);
+      assert.deepEqual(powerWrites, [['outlet-1', true], ['outlet-2', true]]);
+      await api(`devices/${device_ids[0]}`, 200, {method:'PATCH', token:owner, body:{on:false}});
+      assert.deepEqual(powerWrites.slice(2).sort(), [['outlet-1', false], ['outlet-2', false]]);
     });
   } finally {
     await server?.close();

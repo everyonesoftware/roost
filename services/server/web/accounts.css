@@ -136,6 +136,14 @@ input[type=checkbox] { accent-color: var(--accent); width: 19px; height: 19px; f
 .dlgfoot { border-top: 1px solid var(--border); padding: 10px 20px; display: flex; justify-content: space-between; gap: 9px; position: sticky; bottom: 0; background: var(--panel); }
 .dlgfoot .primary { margin-left: auto; }
 .wizard-error:not(:empty) { padding: 0 20px 12px; }
+#device-dialog { width: min(440px, calc(100% - 24px)); overflow-wrap: anywhere; }
+#device-dialog form { max-width: none; }
+#device-dialog .dlgfoot { flex-wrap: wrap; }
+.device-option-actions { display: grid; gap: 8px; }
+.device-option-actions button { justify-content: start; }
+.danger { background: #f1b29f; color: #301a15; border-color: transparent; }
+.danger:not(:disabled):hover { background: #ffd0c2; }
+.danger-text { color: #ffbda9; }
 .entry { display: flex; align-items: end; flex-wrap: wrap; gap: 8px; }
 .entry label { flex: 1 0 170px; margin: 0; }
 .automations > .pagehead { flex-wrap: wrap; }
@@ -190,6 +198,8 @@ input[type=checkbox] { accent-color: var(--accent); width: 19px; height: 19px; f
   .summary { grid-template-columns: minmax(0, 1fr) minmax(64px, 100px); padding: 15px; gap: 7px; }
   .summary h2 { font-size: 1.35rem; }
   .right { grid-template-columns: minmax(0, 1fr); }
+  .item:has([data-manage-device]) { display: grid; grid-template-columns: 36px minmax(0, 1fr); gap: 4px 12px; }
+  .item:has([data-manage-device]) .device-actions { grid-column: 2; justify-content: flex-end; }
   .dlghead, .dlgbody, .dlgfoot, .wizard-error:not(:empty) { padding-inline: 12px; }
   .rail nav button { gap: 7px; padding-inline: 8px; }
   .automation-body, .automation-footer { padding-inline: 13px; }
