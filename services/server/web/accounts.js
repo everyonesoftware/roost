@@ -738,7 +738,8 @@ function render(focus = false) {
   if (household) loadAccounts();
   if (enteringAccess) changeUrls();
   if (focus) {
-    view.querySelector('h1').focus();
+    view.querySelector('h1').focus({preventScroll:true});
+    el('main').scrollTop = 0;
     window.scrollTo(0, 0);
   } else if (headingFocused) {
     view.querySelector('h1').focus({preventScroll:true});

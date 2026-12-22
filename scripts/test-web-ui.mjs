@@ -26,6 +26,72 @@ const paths = new Map([['/', 'html'], ['/accounts.css', 'css'], ['/accounts.js',
 const expectedVersion = process.env.ROOST_BUILD_VERSION || 'Development build';
 const device = {id: 'test-plug', provider: 'kasa', name: '<Desk & lamp>', kind: 'plug', model: 'Test model', simulated: false, on: false, last_seen_at: '2026-12-16T16:00:00.000Z'};
 
+test('signed-in sidebar stays put while the main pane scrolls', {timeout:30_000}, async () => {
+  const scratch = await mkdtemp(join(tmpdir(), 'roost-shell-ui-'));
+  const password = 'disposable browser layout password';
+  const outlets = Array.from({length:12}, (_, i) => ({key:`lamp-${i}`, address:`192.168.23.${i + 10}`,
+    kind:'switch', name:`Lamp ${i}`, model:'Fixture outlet', on:false}));
+  let server;
+  try {
+    server = await startServer({dbPath:join(scratch, 'private', 'roost.sqlite'), port:0, kasaAdapter:{
+      async discover() { return outlets; },
+      async read(host, key) { return outlets.find(item => item.address === host && item.key === key); },
+    }});
+    const post = async (path, body, status, token) => {
+      const response = await fetch(`${server.url}/api/v1/${path}`, {method:'POST',
+        headers:{'Content-Type':'application/json', ...(token && {Authorization:`Bearer ${token}`})}, body:JSON.stringify(body)});
+      assert.equal(response.status, status, path);
+      return response;
+    };
+    const token = (await post('auth/setup', {username:'layout-owner', password}, 201)).headers.get('X-Roost-Session');
+    assert.ok(token);
+    const scan = await (await post('integrations/kasa/discover', {}, 200, token)).json();
+    assert.equal(scan.devices.length, outlets.length);
+    await post('integrations/kasa/import', {scan_id:scan.scan_id, devices:scan.devices.map(({id}) => ({id, room:'Unassigned'}))}, 201, token);
+    await withBrowser(join(scratch, 'browser'), async ({send, evaluate, until, waitFor, click, key}) => {
+      const resize = (width, height) => send('Emulation.setDeviceMetricsOverride', {width, height, deviceScaleFactor:1, mobile:false});
+      const footerBounds = () => evaluate('document.querySelector(".railfoot").getBoundingClientRect().toJSON()');
+      await resize(1200, 700);
+      await send('Page.navigate', {url:server.url});
+      await waitFor('#auth-form');
+      await evaluate(`(() => { const form = document.querySelector('#auth-form'); form.elements.username.value='layout-owner'; form.elements.password.value=${JSON.stringify(password)}; form.requestSubmit(); })()`);
+      await waitFor('#view .item');
+      assert.equal(await evaluate('!!document.querySelector(".top")'), false);
+      assert.equal(await evaluate('document.querySelector(".railfoot #identity").textContent'), 'layout-owner');
+      await waitFor('.railfoot [data-page=settings]');
+      const footer = await footerBounds();
+      assert.ok(footer.bottom <= 700 && footer.bottom > 670);
+      assert.ifError((await send('Input.dispatchMouseEvent', {type:'mouseWheel', x:600, y:400, deltaX:0, deltaY:450})).error);
+      await until('Wheel should scroll the main pane', () => evaluate('document.querySelector("#main").scrollTop > 0'));
+      assert.equal(await evaluate('window.scrollY'), 0);
+      assert.deepEqual(await footerBounds(), footer);
+      await evaluate('document.querySelector("#main").focus({preventScroll:true})');
+      await key('End', 35);
+      await until('Keyboard should reach the last device', () => evaluate('[...document.querySelectorAll("#view .item")].at(-1).getBoundingClientRect().bottom <= innerHeight'));
+      await evaluate('document.querySelector(".railfoot [data-page=settings]").focus()');
+      await key('Enter', 13);
+      await waitFor('.railfoot [data-page=settings][aria-current=page]');
+      assert.deepEqual(await evaluate('[document.activeElement.textContent, document.querySelector("#main").scrollTop]'), ['Settings', 0]);
+      await resize(820, 250);
+      await evaluate('document.querySelector(".railfoot [data-page=settings]").focus()');
+      const settingsBottom = () => evaluate('document.querySelector(".railfoot [data-page=settings]").getBoundingClientRect().bottom');
+      assert.ok(await settingsBottom() <= 250);
+      await resize(320, 650);
+      await click('[data-page=home]');
+      await evaluate('[...document.querySelectorAll("#view .item")].at(-1).scrollIntoView()');
+      await until('Narrow layout should allow page scrolling', () => evaluate('window.scrollY > 0'));
+      await evaluate('window.scrollTo(0, 0)');
+      assert.ok(await settingsBottom() <= 650);
+      assert.equal(await evaluate('document.documentElement.scrollWidth <= innerWidth'), true);
+    });
+  } finally {
+    await server?.close();
+    await rm(scratch, {recursive:true, force:true, maxRetries:10, retryDelay:100}).catch(error => {
+      if (!['EBUSY','EPERM'].includes(error.code)) throw error;
+    });
+  }
+});
+
 test('owner allows and removes a private HTTPS dashboard from Settings', {timeout:30_000}, async () => {
   const scratch = await mkdtemp(join(tmpdir(), 'roost-urls-ui-'));
   const password = 'fixture-private-passphrase';
