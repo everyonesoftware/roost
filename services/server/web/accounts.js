@@ -326,7 +326,6 @@ el('retry').addEventListener('click', () => { text('error'); refresh(true); });
 el('retry-accounts').addEventListener('click', loadAccounts);
 window.addEventListener('pageshow', event => { if (event.persisted) refresh(); });
 
-const plan = '<svg class="plan" aria-hidden="true" viewBox="0 0 165 98"><path fill="#354431" d="M10 12h84v74H10z"/><path d="M94 12h61v74H94M94 12v29m0 18v27M94 51h61M50 86v-9m19 9v-9"/><circle cx="43" cy="42" r="4" fill="#d3e5af"/><circle cx="121" cy="69" r="4"/><path d="M36 54h14m65 23h12"/></svg>';
 const header = (eyebrow, title, copy, action = '') => `<div class="pagehead"><div><div class="mono">${eyebrow}</div><h1 tabindex="-1">${title}</h1><p>${copy}</p></div>${action}</div>`;
 const addButton = () => owner() ? `<button type="button" class="primary" data-open aria-disabled="${!!mutation || homeLoading}">${icon('plus')}Add devices</button>` : '';
 const blank = (title, copy, action = '') => `<section class="panel blank"><h2>${title}</h2><p class="muted">${copy}</p>${action}</section>`;
@@ -695,7 +694,7 @@ async function saveAutomation(write) {
 function render(focus = false) {
   if (!profile) return;
   const previous = document.activeElement;
-  const keys = ['power', 'refreshDevice', 'manageDevice', 'deviceRoom', 'tab', 'open', 'retryHome', 'connect', 'toggleAutomation', 'newAutomation', 'editAutomation', 'retryAutomations'];
+  const keys = ['power', 'refreshDevice', 'manageDevice', 'deviceRoom', 'tab', 'open', 'retryHome', 'toggleAutomation', 'newAutomation', 'editAutomation', 'retryAutomations'];
   const active = view.contains(previous) && keys.find(key => Object.hasOwn(previous.dataset, key));
   const activeValue = active && previous.dataset[active];
   const activeOn = active === 'power' ? previous.dataset.on : undefined;
@@ -711,22 +710,14 @@ function render(focus = false) {
   el('allowed-urls').hidden = !access;
   el('manage').hidden = !owner();
   el('member-info').hidden = owner();
+  const roomsHeading = '<div class="sectionhead"><h2>Rooms</h2></div>';
   let roomContent;
   if (!devices) roomContent = homeLoading ? blank('Loading devices…', 'Reading the household’s saved devices.') : blank('Could not load devices', 'Try reading your device list again.', retryHome);
-  else if (!devices.length) roomContent = blank(page === 'home' && owner() ? 'Add your first device' : 'No devices yet', owner() ? 'Connect devices already set up in the manufacturer’s app.' : 'Ask the household owner to add compatible devices.', addButton());
-  else {
-    const groups = roomGroups();
-    roomContent = `<div class="sectionhead"><h2>Rooms</h2></div>${roomsMarkup(groups)}`;
-    if (page === 'home') {
-      const on = devices.filter(device => device.on === true).length;
-      const assigned = [...groups.keys()].filter(room => room !== 'Unassigned').length;
-      const summary = on ? `${count(on, 'device')} on` : devices.every(device => device.on === false) ? 'Everything is off' : 'No devices reported on';
-      roomContent = `<section class="panel summary"><div><div class="mono">At a glance · Last reported</div><h2>${summary}</h2><p class="muted">${count(devices.length, 'device')} · ${count(assigned, 'room')}</p></div>${plan}</section>${roomContent}`;
-    }
-  }
-  if (page === 'home') view.innerHTML = header('Household overview', 'Home', 'See what’s on and control devices by room.', devices?.length ? addButton() : '') +
-    `<div class="cols"><div>${roomContent}</div><aside class="right"><section class="panel"><div class="sidehead"><h2>Scenes</h2></div><div class="sidebody">${savedScenes()}</div></section><section class="panel"><div class="sidehead"><h2>Connections</h2></div><div class="sidebody">${connections()}<div><button type="button" class="link" data-connect>Manage integrations →</button></div></div></section></aside></div>`;
-  else if (page === 'devices') view.innerHTML = header('Household', 'Devices', 'All connected devices in your home, grouped by room.', devices?.length ? addButton() : '') + `<div class="narrow">${roomContent}</div>`;
+  else if (!devices.length) roomContent = page === 'home' ? '<div class="panel blank muted">No devices yet</div>' :
+    blank('No devices yet', owner() ? 'Connect devices already set up in the manufacturer’s app.' : 'Ask the household owner to add compatible devices.', addButton());
+  else roomContent = roomsMarkup(roomGroups());
+  if (page === 'home') view.innerHTML = `<div class="pagehead"><h1 tabindex="-1">Home</h1></div><section>${roomsHeading}${roomContent}</section>`;
+  else if (page === 'devices') view.innerHTML = header('Household', 'Devices', 'All connected devices in your home, grouped by room.', devices?.length ? addButton() : '') + `<div class="narrow">${devices?.length ? roomsHeading : ''}${roomContent}</div>`;
   else if (page === 'scenes') view.innerHTML = header('Household', 'Scenes', 'View the household’s saved scenes.') + `<section class="panel settingsbody narrow"><h2>Saved scenes</h2>${savedScenes()}</section>`;
   else if (page === 'automations') renderAutomations();
   else view.innerHTML = header(owner() ? 'Owner workspace' : 'Household', 'Settings', 'Manage connections and household access.') +
@@ -1391,7 +1382,6 @@ document.addEventListener('click', event => {
   const {dataset} = button;
   const has = key => Object.hasOwn(dataset, key);
   if (has('page')) openPage(dataset.page);
-  else if (has('connect')) { tab = 'integrations'; openPage('settings'); }
   else if (has('tab')) { tab = dataset.tab; render(); }
   else if (has('retryHome')) loadHome();
   else if (has('retryAutomations')) loadAutomations();

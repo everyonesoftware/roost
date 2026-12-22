@@ -56,6 +56,13 @@ test('signed-in sidebar stays put while the main pane scrolls', {timeout:30_000}
       await waitFor('#auth-form');
       await evaluate(`(() => { const form = document.querySelector('#auth-form'); form.elements.username.value='layout-owner'; form.elements.password.value=${JSON.stringify(password)}; form.requestSubmit(); })()`);
       await waitFor('#view .item');
+      const checkHome = async () => {
+        assert.deepEqual(await evaluate('[...document.querySelectorAll("#view h1, #view h2")].map(node => node.textContent)'), ['Home', 'Rooms']);
+        assert.equal(await evaluate('!!document.querySelector("#view .pagehead .mono, #view .pagehead p, #view [data-open]")'), false);
+        await waitFor('#view .room [data-power]');
+        await waitFor('#view .room [data-refresh-device]');
+      };
+      await checkHome();
       assert.equal(await evaluate('!!document.querySelector(".top")'), false);
       assert.equal(await evaluate('document.querySelector(".railfoot #identity").textContent'), 'layout-owner');
       await waitFor('.railfoot [data-page=settings]');
@@ -78,6 +85,7 @@ test('signed-in sidebar stays put while the main pane scrolls', {timeout:30_000}
       assert.ok(await settingsBottom() <= 250);
       await resize(320, 650);
       await click('[data-page=home]');
+      await checkHome();
       await evaluate('[...document.querySelectorAll("#view .item")].at(-1).scrollIntoView()');
       await until('Narrow layout should allow page scrolling', () => evaluate('window.scrollY > 0'));
       await evaluate('window.scrollTo(0, 0)');
@@ -273,14 +281,16 @@ test('owner discovers Kasa and SmartThings independently and imports reviewed de
     await send('Page.navigate', {url:`http://127.0.0.1:${server.address().port}/`});
     await waitFor('#setup-code');
     await signIn(true);
-    await waitFor('[data-open]', 'Signed-in owners should see Add devices');
-    await text('Add your first device');
+    await text('No devices yet');
+    assert.deepEqual(await evaluate('[...document.querySelectorAll("#view h1, #view h2")].map(node => node.textContent)'), ['Home', 'Rooms']);
+    assert.equal(await evaluate('!!document.querySelector("#view [data-open]")'), false);
     assert.equal(await evaluate('document.body.innerText.includes("Current version")'), false);
     await click('[data-page=settings]');
     await text('Current version');
     await text(expectedVersion);
-    await click('[data-page=home]');
+    await click('[data-page=devices]');
     assert.equal(await evaluate(`getComputedStyle(document.querySelector('.shell')).gridTemplateColumns.split(' ')[0]`), '214px');
+    await waitFor('[data-open][aria-disabled=false]');
     await evaluate(`document.querySelector('[data-open]').focus()`);
     await key('Enter', 13);
     await waitFor('#wizard[open]');
@@ -333,6 +343,7 @@ test('owner discovers Kasa and SmartThings independently and imports reviewed de
     assert.equal(await evaluate('!!document.querySelector("[data-power]")'), false);
     releaseImport();
     await waitFor('[data-power]');
+    await click('[data-page=home]');
     await text('Unassigned');
     await text('Last reported');
     await evaluate('document.querySelector("[data-power]").focus()');
@@ -356,6 +367,7 @@ test('owner discovers Kasa and SmartThings independently and imports reviewed de
       ['POST','devices/test-plug/refresh',undefined],
     ]);
     const smartStart = writes.length;
+    await click('[data-page=devices]');
     await click('[data-open]');
     await click('#integration summary');
     await evaluate('document.querySelector("[data-source=smartthings]").focus()');
@@ -429,6 +441,7 @@ test('owner discovers Kasa and SmartThings independently and imports reviewed de
     await click('#sign-out');
     await signIn();
     await waitFor('[data-power]');
+    await click('[data-page=devices]');
     assert.equal(await evaluate('!!document.querySelector("[data-open]")'), false);
     await click('[data-page=settings]');
     assert.equal(await evaluate('!!document.querySelector("[data-smartthings-form], [data-smartthings-disconnect]")'), false);
@@ -444,6 +457,8 @@ test('owner discovers Kasa and SmartThings independently and imports reviewed de
     await send('Page.navigate', {url:unsafeOrigin});
     await signIn();
     assert.equal(await evaluate('location.origin'), unsafeOrigin);
+    await click('[data-page=devices]');
+    await waitFor('[data-open][aria-disabled=false]');
     await click('[data-open]');
     await click('#integration summary');
     await click('[data-source=smartthings]');
@@ -502,9 +517,11 @@ test('compiled Roost lists and enrolls SmartThings over its real listener', {tim
       const signIn = async () => {
         await waitFor('#auth-form');
         await evaluate(`(() => { const form = document.querySelector('#auth-form'); form.elements.username.value='owner'; form.elements.password.value=${JSON.stringify(password)}; form.requestSubmit(); })()`);
-        await waitFor('[data-open][aria-disabled=false]');
+        await waitFor('[data-page=home][aria-current=page]');
       };
       const select = async () => {
+        await click('[data-page=devices]');
+        await waitFor('[data-open][aria-disabled=false]');
         await click('[data-open]');
         await click('#integration summary');
         await click('[data-source=smartthings]');
