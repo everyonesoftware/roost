@@ -73,6 +73,27 @@ test('the shared Add devices workflow pairs Mysa alongside Kasa and checks an un
       await click('[data-import]');
       await waitFor('[data-manage-device][aria-label="Options for Front Room Mysa"]');
       await until('Mysa reading appears beside the Kasa device', () => evaluate(`document.querySelector('#view').textContent.includes('19.5') && document.querySelector('#view').textContent.includes('Desk lamp')`));
+      const mysaRow = '[data-device-detail][aria-label="Front Room Mysa"]';
+      const reported = (selector = mysaRow) => evaluate(`document.querySelector(${JSON.stringify(`${selector} [data-reported]`)})?.textContent ?? ''`);
+      assert.match(await reported(), /19\.5.*42% humidity.*Last reported \S/);
+      online = false;
+      await until('Disconnected Mysa reading is marked stale', async () => (await reported()).includes('stale'));
+      const staleReading = await reported();
+      assert.match(staleReading, /19\.5.*Last reported \S/);
+      await click('[data-page=home]');
+      await waitFor(mysaRow);
+      assert.equal(await reported(), staleReading);
+      await click(mysaRow);
+      await waitFor('.device-current [data-reported]');
+      assert.equal(await reported('.device-current'), staleReading);
+      online = true;
+      const lastReported = text => text.match(/Last reported .+/)?.[0];
+      await until('An unchanged Mysa reading gets a fresh timestamp without reloading', async () => {
+        const text = await reported('.device-current');
+        return text.includes('19.5') && !text.includes('stale') && lastReported(text) && lastReported(text) !== lastReported(staleReading);
+      });
+      await click('[data-page=devices]');
+      await waitFor('[data-manage-device][aria-label="Options for Front Room Mysa"]');
       temperature = 21;
       await until('Temperature updates without browser write', () => evaluate(`document.querySelector('#view').textContent.includes('21.0')`));
       assert.equal(pairs, 1);

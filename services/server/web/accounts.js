@@ -387,10 +387,12 @@ async function loadHome(focus = false) {
 
 const virtualIsPaused = (device, rules = automations) => rules?.some(rule => rule.virtual_device_id === device.id && !rule.enabled) ?? false;
 function reportedState(device) {
+  const seen = new Date(device.last_seen_at);
+  const reported = Number.isNaN(seen.valueOf()) ? '' : `Last reported ${seen.toLocaleString()}`;
   if (isMysa(device)) {
     if (!Number.isFinite(device.temperature_c)) return 'No confirmed room reading';
     const celsius = device.temperature_c, fahrenheit = celsius * 9 / 5 + 32;
-    return `${fahrenheit.toFixed(1)} °F (${celsius.toFixed(1)} °C)${Number.isFinite(device.humidity_percent) ? ` · ${device.humidity_percent}% humidity` : ''}${device.reachable ? '' : ' · stale'}`;
+    return `${fahrenheit.toFixed(1)} °F (${celsius.toFixed(1)} °C)${Number.isFinite(device.humidity_percent) ? ` · ${device.humidity_percent}% humidity` : ''}${device.reachable ? '' : ' · stale'}${reported ? ` · ${reported}` : ''}`;
   }
   if (isVirtual(device)) {
     if (virtualIsPaused(device)) return 'Paused';
@@ -398,9 +400,8 @@ function reportedState(device) {
     if (typeof device.on !== 'boolean') return 'Mixed';
     return device.on ? 'Confirmed on' : 'Confirmed off';
   }
-  const seen = new Date(device.last_seen_at);
-  const reported = Number.isNaN(seen.valueOf()) ? 'Last reported state' : `Last reported ${seen.toLocaleString()}`;
-  return device.reachable === false ? `Not confirmed · ${reported}` : reported;
+  const state = reported || 'Last reported state';
+  return device.reachable === false ? `Not confirmed · ${state}` : state;
 }
 
 let readingStatus = false;
