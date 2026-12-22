@@ -18,7 +18,7 @@ const required = new Set([
   'runtime/node.exe', 'runtime/LICENSE',
   'backend/service.mjs', 'backend/package.json', 'backend/package-lock.json',
   'backend/main.js', 'backend/automation-home.js', 'backend/home.js', 'backend/http.js', 'backend/kasa-home.js', 'backend/kasa.js',
-  'backend/local-auth.js', 'backend/origins.js', 'backend/port.js', 'backend/storage.js',
+  'backend/local-auth.js', 'backend/mysa.js', 'backend/mysa-home.js', 'backend/origins.js', 'backend/port.js', 'backend/storage.js',
   'backend/web/accounts.html', 'backend/web/accounts.js', 'backend/web/accounts.css',
   'backend/node_modules/better-auth/package.json', 'backend/node_modules/better-auth/dist/index.mjs',
 ]);

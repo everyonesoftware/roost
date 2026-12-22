@@ -14,6 +14,8 @@ import { deviceHistory, retireSmartThings, routeDeviceManagement, routeHome } fr
 import { createKasaAdapter, type KasaAdapter } from './kasa.js';
 import { kasaHome } from './kasa-home.js';
 import { automationHome } from './automation-home.js';
+import { createMysaAdapter, type MysaAdapter } from './mysa.js';
+import { mysaHome } from './mysa-home.js';
 import { listenerPort } from './port.js';
 import { allowedUrls, allowedUrlsPath, configuredOrigins } from './origins.js';
 import { Problem, json } from './http.js';
@@ -80,10 +82,14 @@ async function send(out:ServerResponse, method:string|undefined, response:Respon
   out.end(method==='HEAD'?undefined:body);
 }
 
-export async function startServer({dbPath,port,origins=[],kasaAdapter=createKasaAdapter(),windowsServiceOwnerSetup=false,maintenance}: {dbPath:string;port:number;origins?:readonly URL[];kasaAdapter?:KasaAdapter;windowsServiceOwnerSetup?:boolean;maintenance?:()=>boolean}) {
+export async function startServer({dbPath,port,origins=[],kasaAdapter=createKasaAdapter(),mysaAdapter=createMysaAdapter(),mysaPollMs,windowsServiceOwnerSetup=false,maintenance}: {
+  dbPath:string;port:number;origins?:readonly URL[];kasaAdapter?:KasaAdapter;mysaAdapter?:MysaAdapter;mysaPollMs?:number;windowsServiceOwnerSetup?:boolean;maintenance?:()=>boolean
+}) {
   const configured=new Map(origins.map(origin=>[origin.host,origin]));
   let byHost=(host: string)=>configured.get(host);
   const files=assets();
+  const index=files.get('/')!;
+  index.body=index.body.replace('</head>','<meta name="roost-mysa" content="homekit"></head>');
   let held=false;
   const maintenanceActive=()=>{
     let blocked=true; // An indeterminate hold must not admit traffic or polling.
@@ -91,6 +97,7 @@ export async function startServer({dbPath,port,origins=[],kasaAdapter=createKasa
     if (blocked && !held) {
       automations?.invalidate();
       kasa?.suspend();
+      mysa?.suspend();
     } else if (!blocked && held) kasa?.resume();
     held=blocked;
     return blocked;
@@ -99,10 +106,11 @@ export async function startServer({dbPath,port,origins=[],kasaAdapter=createKasa
   // run app queries on that connection, lest they join an unrelated transaction.
   let authDb:DatabaseSync|undefined;
   let kasa:ReturnType<typeof kasaHome>|undefined;
+  let mysa:ReturnType<typeof mysaHome>|undefined;
   let automations:ReturnType<typeof automationHome>|undefined;
   let historySweep:NodeJS.Timeout|undefined;
   let actualPort=0;
-  let handle:((req:Request,peer:string)=>Promise<Response>)|undefined;
+  let handle:((req:Request,peer:string,extendMysaDeadline:()=>void)=>Promise<Response>)|undefined;
   const options={maxHeaderSize:16*1024,headersTimeout:3000,requestTimeout:10000,keepAliveTimeout:5000};
   const server=createServer(options);
   const path=prepareDatabase(dbPath);
@@ -121,7 +129,7 @@ export async function startServer({dbPath,port,origins=[],kasaAdapter=createKasa
         const req=await httpRequest(incoming,actualPort,byHost,!origins.length);
         // A hold could have been placed while the request body was arriving.
         if(requiresGate && maintenanceActive()) throw new Problem(503,'Roost is in maintenance');
-        response=handle?await handle(req,peer):json({error:'Roost is starting'},503);
+        response=handle?await handle(req,peer,()=>out.setTimeout(25_000)):json({error:'Roost is starting'},503);
       } catch(error) {
         if (!(error instanceof Problem)) console.error('Roost request failed:',error instanceof Error?error.name:'unknown error');
         response=error instanceof Problem?json({error:error.message},error.status):json({error:'Internal server error'},500);
@@ -133,9 +141,11 @@ export async function startServer({dbPath,port,origins=[],kasaAdapter=createKasa
   server.setTimeout(10_000, socket=>socket.destroy());
   const shutdown=async()=>{
     clearInterval(historySweep);
+    const endingMysa=mysa?.stop();
     const ending=automations?.stop();
     await kasa?.stop();
     await ending;
+    await endingMysa;
     if(server.listening) await new Promise<void>((done,reject)=>server.close(e=>e?reject(e):done()));
     if(authDb?.isOpen)authDb.close();
     if(db.isOpen)db.close();
@@ -182,11 +192,12 @@ export async function startServer({dbPath,port,origins=[],kasaAdapter=createKasa
     byHost=access.byHost;
     const unavailable=(id: string)=>automations?.invalidate(id);
     const localKasa=kasa=kasaHome(db,kasaAdapter,history,maintenance ? maintenanceActive : undefined,unavailable);
+    const localMysa=mysa=mysaHome(db,mysaAdapter,{blocked:maintenanceActive,localOrigin:localOrigin.origin,pollMs:mysaPollMs});
     const localAutomations=automations=automationHome(db, {
       blocked:maintenanceActive,
       operate:(device,on,guard,expected) => localKasa.operate(device.id,on,guard,expected),
     });
-    handle=async(req,peer)=>{
+    handle=async(req,peer,extendMysaDeadline)=>{
       const path=new URL(req.url).pathname, read=req.method==='GET'||req.method==='HEAD';
       if(path==='/healthz'&&read){db.prepare('SELECT 1').get();return json({status:'ok'});}
       const asset=files.get(path);
@@ -200,6 +211,8 @@ export async function startServer({dbPath,port,origins=[],kasaAdapter=createKasa
         return access.route(req);
       }
       const recheck=()=>auth.session(req);
+      const mysaResponse=await localMysa.route(req,path,session,recheck,extendMysaDeadline);
+      if(mysaResponse)return mysaResponse;
       const managementResponse=await routeDeviceManagement(db,req,path,session,{
         recheck, blocked:maintenanceActive, pruneAutomation:localAutomations.pruneDevice,
         changeVirtualDevice:localAutomations.changeVirtualDevice,

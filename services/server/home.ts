@@ -73,6 +73,16 @@ function unpinDevices(db: DatabaseSync, ids: ReadonlySet<string>) {
   }
 }
 
+// Called only after the enrolled Mysa acknowledges removal of our controller.
+export function forgetMysaDevice(db: DatabaseSync, id: string) {
+  transaction(db, () => {
+    unpinDevices(db, new Set([id]));
+    db.prepare('DELETE FROM mysa_bindings WHERE id=?').run(id);
+    db.prepare("DELETE FROM records WHERE kind='device' AND id=?").run(id);
+    db.prepare('DELETE FROM mysa_attempts WHERE id=?').run(id);
+  });
+}
+
 // Run before starting providers or serving the home API. The device-delete
 // trigger removes its history in the same transaction as its other references.
 export function retireSmartThings(db: DatabaseSync) {
@@ -314,8 +324,10 @@ function decodeId(segment: string): string {
   }
 }
 
-function enrolledDevice(db: DatabaseSync, id: string, switchesOnly = false): Device {
+function enrolledDevice(db: DatabaseSync, id: string, switchesOnly = false, allowMysa = false): Device {
   const device = read<Device>(db, 'device', id);
+  if (allowMysa && device?.id === id && device.simulated === false && device.provider === 'mysa' &&
+      db.prepare('SELECT 1 FROM mysa_bindings WHERE id=?').get(id)) return device;
   if (device?.id !== id || device.simulated !== false || device.provider !== 'kasa' ||
     (switchesOnly && device.kind !== 'switch') ||
     !db.prepare("SELECT 1 FROM records WHERE kind='kasa-binding' AND id=?").get(id)) throw notFound();
@@ -366,7 +378,7 @@ export async function routeDeviceManagement(db: DatabaseSync, req: Request, path
     if (options.blocked()) throw new Problem(503, 'Roost is in maintenance');
   };
   if (metadata) {
-    const device = enrolledDevice(db, id, true);
+    const device = enrolledDevice(db, id, true, true);
     if (req.method === 'GET' || req.method === 'HEAD') return json(device);
     if (req.method !== 'PUT') return new Response(null, {status:405, headers:{Allow:'GET, HEAD, PUT'}});
     if (session.role !== 'owner') throw ownerOnly();
@@ -380,7 +392,7 @@ export async function routeDeviceManagement(db: DatabaseSync, req: Request, path
     }
     if (typeof icon !== 'string' || !deviceIcons.includes(icon)) throw invalid('Choose a supported device icon');
     await recheckOwner();
-    const updated = {...enrolledDevice(db, id, true), name, room, icon};
+    const updated = {...enrolledDevice(db, id, true, true), name, room, icon};
     save(db, 'device', id, updated);
     return json(updated);
   }
@@ -391,7 +403,7 @@ export async function routeDeviceManagement(db: DatabaseSync, req: Request, path
   await recheckOwner();
   if (virtual) return json(options.changeVirtualDevice(id, rename ? name : null));
 
-  const device = enrolledDevice(db, id);
+  const device = enrolledDevice(db, id, false, rename);
   if (rename) {
     const updated = {...device, name};
     save(db, 'device', id, updated);

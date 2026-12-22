@@ -8,6 +8,7 @@ import { createServer, request } from 'node:http';
 import { createServer as createHttpsServer } from 'node:https';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { test } from 'node:test';
 import { pathToFileURL } from 'node:url';
@@ -25,6 +26,235 @@ const csp = "default-src 'none'; script-src 'self'; style-src 'self'; connect-sr
 const paths = new Map([['/', 'html'], ['/accounts.css', 'css'], ['/accounts.js', 'js']]);
 const expectedVersion = process.env.ROOST_BUILD_VERSION || 'Development build';
 const device = {id: 'test-plug', provider: 'kasa', name: '<Desk & lamp>', kind: 'plug', model: 'Test model', simulated: false, on: false, last_seen_at: '2026-12-16T16:00:00.000Z'};
+
+test('the shared Add devices workflow pairs Mysa alongside Kasa and checks an unconfirmed unpair', {timeout:45_000}, async () => {
+  const scratch = await mkdtemp(join(tmpdir(), 'roost-mysa-ui-'));
+  const password = 'disposable Mysa browser password';
+  const endpoint = {address:'192.168.68.69', id:'C2:AA:BB:CC:DD:EE',port:57959,featureFlags:0};
+  const candidate = {endpoint, name:'Front Room Mysa', availableToPair:true};
+  const kasa = {key:'lamp', address:'192.168.68.88', kind:'switch', name:'Desk lamp', model:'Fixture plug', on:false};
+  let server, pairs = 0, removals = 0, reads = 0, temperature = 19.5, online = true, paired = false;
+  try {
+    server = await startServer({dbPath:join(scratch, 'private', 'roost.sqlite'), port:0, mysaPollMs:50, mysaAdapter:{
+      async discover() { return [{...candidate, availableToPair:!paired}]; },
+      async verify(pick) { assert.deepEqual(pick.endpoint, endpoint); return {...candidate, availableToPair:!paired}; },
+      async pair(target, pin) { assert.deepEqual(target, endpoint); assert.equal(pin, '135-79-246'); assert.equal(paired, false); pairs++; paired = true; return {fixture:'private pairing'}; },
+      async read(target, credentials) { assert.deepEqual(target, endpoint); assert.equal(credentials.fixture,'private pairing'); reads++; if (!online || !paired) throw new Error('Fixture disconnected'); return {temperatureC:temperature, humidityPercent:42}; },
+      async unpair(target, credentials) { assert.deepEqual(target, endpoint); assert.equal(credentials.fixture,'private pairing'); assert.equal(paired, true); if (++removals !== 2) throw new Error('Fixture lost removal confirmation'); paired = false; },
+    }, kasaAdapter:{async discover(){return [kasa];}, async read(){return kasa;}}});
+    await withBrowser(join(scratch, 'browser'), async ({send, evaluate, until, waitFor, click, key}) => {
+      await send('Page.navigate', {url:server.url});
+      await waitFor('#auth-form');
+      await evaluate(`(() => { const form = document.querySelector('#auth-form'); form.elements.username.value='mysa-owner'; form.elements.password.value=${JSON.stringify(password)}; form.requestSubmit(); })()`);
+      await waitFor('[data-page=devices]');
+      await click('[data-page=devices]');
+      await waitFor('[data-open][aria-disabled=false]');
+      await click('[data-open]');
+      await click('#integration summary');
+      await click('[data-source=kasa]');
+      await waitFor('[data-source=mysa]');
+      await click('[data-source=mysa]');
+      await click('#integration summary');
+      await waitFor('#live-kasa [data-select]');
+      await waitFor('#live-mysa [data-select]');
+      await click('#live-kasa [data-select]');
+      await click('#live-mysa [data-select]');
+      await waitFor('#live-mysa input[type=password]:enabled');
+      await evaluate(`document.querySelector('#live-mysa input[type=password]').value='135-79-246'`);
+      await click('[data-import]');
+      await waitFor('[data-manage-device][aria-label="Options for Front Room Mysa"]');
+      await until('Mysa reading appears beside the Kasa device', () => evaluate(`document.querySelector('#view').textContent.includes('19.5') && document.querySelector('#view').textContent.includes('Desk lamp')`));
+      temperature = 21;
+      await until('Temperature updates without browser write', () => evaluate(`document.querySelector('#view').textContent.includes('21.0')`));
+      assert.equal(pairs, 1);
+      await click('[data-manage-device][aria-label="Options for Front Room Mysa"]');
+      await click('[data-remove-device]');
+      await waitFor('[data-confirm-device]');
+      await key('Escape', 27);
+      assert.equal(removals, 0);
+      await click('[data-manage-device][aria-label="Options for Front Room Mysa"]');
+      await click('[data-remove-device]');
+      await click('[data-confirm-device]');
+      await waitFor('[data-check-mysa]', 'Unconfirmed removal offers Check connection');
+      assert.equal(await evaluate('document.querySelector("[data-check-mysa]").textContent'), 'Check connection');
+      assert.equal(await evaluate('!!document.querySelector("[data-confirm-device]")'), false);
+      const beforeReopen = reads;
+      await click('[data-cancel-device]');
+      await send('Page.reload');
+      await waitFor('#auth-form');
+      await evaluate(`(() => { const form = document.querySelector('#auth-form'); form.elements.username.value='mysa-owner'; form.elements.password.value=${JSON.stringify(password)}; form.requestSubmit(); })()`);
+      await click('[data-manage-device][aria-label="Options for Front Room Mysa"]');
+      await click('[data-remove-device]');
+      await waitFor('[data-check-mysa]', 'Reopening after reload restores the unconfirmed removal');
+      assert.equal(reads, beforeReopen, 'Reading saved status must not probe the thermostat');
+      online = false;
+      const beforeChecks = reads;
+      await click('[data-check-mysa]');
+      await waitFor('[data-forget-mysa]');
+      assert.equal(await evaluate('!!document.querySelector("[data-confirm-device]")'), false, 'Offline is not proof that retry is safe');
+      await click('[data-forget-mysa]');
+      assert.match(await evaluate('document.querySelector("#device-dialog").textContent'), /does not revoke.*access/i);
+      assert.equal(await evaluate('document.activeElement.hasAttribute("data-cancel-forget-mysa")'), true);
+      await key('Escape', 27);
+      assert.match(await evaluate('document.querySelector("#device-dialog").textContent'), /Unpairing not confirmed/);
+      assert.equal(removals, 1);
+      online = true;
+      await click('[data-check-mysa]');
+      await waitFor('[data-confirm-device]');
+      assert.equal(await evaluate('document.querySelector("[data-confirm-device]").textContent'), 'Retry unpair');
+      await send('Emulation.setDeviceMetricsOverride', {width:390, height:640, deviceScaleFactor:1, mobile:false});
+      assert.equal(await evaluate(`[...document.querySelectorAll('#device-dialog .dlgfoot button')].every(button => {
+        const {left, right} = button.getBoundingClientRect();
+        return left >= 0 && right <= innerWidth;
+      })`), true, 'Every recovery action fits at phone width');
+      assert.equal(removals, 1, 'Authenticated check does not retry the unpair automatically');
+      assert.equal(reads, beforeChecks + 2, 'Each explicit connection check reads once');
+      await click('[data-confirm-device]');
+      await until('Mysa unpaired and Kasa stays', () => evaluate(`!document.querySelector('#view').textContent.includes('Front Room Mysa') && document.querySelector('#view').textContent.includes('Desk lamp')`));
+      assert.equal(removals, 2);
+      assert.equal(paired, false);
+
+      await click('[data-open][aria-disabled=false]');
+      await click('#integration summary');
+      await click('[data-source=mysa]');
+      await click('#integration summary');
+      await click('#live-mysa [data-select]:enabled');
+      await waitFor('#live-mysa [data-mysa-code]:enabled');
+      await evaluate(`document.querySelector('#live-mysa [data-mysa-code]:enabled').value='135-79-246'`);
+      await click('[data-import]');
+      await click('[data-manage-device][aria-label="Options for Front Room Mysa"]');
+      await click('[data-remove-device]');
+      await click('[data-confirm-device]');
+      await waitFor('[data-check-mysa]');
+      const beforeForget = reads;
+      await click('[data-forget-mysa]');
+      await click('[data-confirm-device]');
+      await until('Forgetting removes only the Mysa row', () => evaluate(`!document.querySelector('#view').textContent.includes('Front Room Mysa') && document.querySelector('#view').textContent.includes('Desk lamp')`));
+      assert.equal(removals, 3, 'Forgetting must not send another unpair');
+      assert.equal(reads, beforeForget, 'Forgetting must not read the thermostat');
+      assert.equal(paired, true, 'Forgetting does not revoke the accessory-side pairing');
+    });
+  } finally {
+    await server?.close();
+    await rm(scratch, {recursive:true, force:true, maxRetries:10, retryDelay:100});
+  }
+});
+
+test('ambiguous Mysa pairing keeps confirmed additions and requires a fresh deliberate scan', {timeout:40_000}, async () => {
+  const scratch = await mkdtemp(join(tmpdir(), 'roost-mysa-pair-ui-'));
+  const password = 'disposable Mysa pairing password';
+  const candidate = (last, name) => ({endpoint:{address:`192.168.68.${last}`, id:`C2:AA:BB:CC:DD:${last}`,port:57959,featureFlags:0}, name, availableToPair:true});
+  const good = candidate(60, 'Living Room Mysa');
+  const uncertain = candidate(61, 'Bedroom Mysa');
+  const pending = candidate(62, 'Office Mysa');
+  const dbPath = join(scratch, 'private', 'roost.sqlite');
+  let server, db, calls = 0, pendingPairs = 0, removals = 0, pendingReads = 0, online = true;
+  try {
+    server = await startServer({dbPath, port:0, mysaAdapter:{
+      async discover() {
+        if (!online) throw new Error('Fixture LAN scan failed');
+        return [good, uncertain, ...(pendingPairs ? [] : [pending])];
+      },
+      async verify(pick) { return pick; },
+      async pair(target, pin) {
+        assert.equal(pin, '135-79-246');
+        if (target.id === uncertain.endpoint.id && ++calls <= 2) throw new Error('Fixture lost pairing confirmation');
+        if (target.id === pending.endpoint.id) pendingPairs++;
+        return {fixture:'private pairing'};
+      },
+      async read(target) { if (target.id === pending.endpoint.id) pendingReads++; return {temperatureC:20, humidityPercent:42}; },
+      async unpair(target) { assert.equal(target.id, pending.endpoint.id); removals++; },
+    }});
+    db = new DatabaseSync(dbPath);
+    db.exec(`CREATE TRIGGER fixture_save_failure BEFORE INSERT ON records WHEN NEW.kind='device' AND json_extract(NEW.body, '$.name')='Office Mysa' BEGIN SELECT RAISE(ABORT, 'fixture'); END`);
+    await withBrowser(join(scratch, 'browser'), async ({send, evaluate, until, waitFor, click, key}) => {
+      await send('Page.navigate', {url:server.url});
+      await waitFor('#auth-form');
+      await evaluate(`(() => { const form = document.querySelector('#auth-form'); form.elements.username.value='mysa-owner'; form.elements.password.value=${JSON.stringify(password)}; form.requestSubmit(); })()`);
+      await click('[data-page=devices]');
+      await click('[data-open][aria-disabled=false]');
+      await click('#integration summary');
+      await click('[data-source=mysa]');
+      await click('#integration summary');
+      const row = name => `[...document.querySelectorAll('#live-mysa .result')].find(row => row.querySelector('strong').textContent === ${JSON.stringify(name)})`;
+      await until('Both Mysa results are listed', () => evaluate(`!!(${row(good.name)}) && !!(${row(uncertain.name)})`));
+      await evaluate(`(() => { for (const input of document.querySelectorAll('#live-mysa [data-select]')) input.click();
+        for (const input of document.querySelectorAll('#live-mysa [data-mysa-code]:enabled')) input.value = '135-79-246'; })()`);
+      await click('[data-import]');
+      await waitFor('[data-rescan=mysa][aria-disabled=false]');
+      assert.match(await evaluate('document.querySelector("#wizard-error").textContent'), /Added 1 device/);
+      assert.match(await evaluate(`(${row(good.name)})?.textContent ?? ''`), /Already added/);
+      assert.match(await evaluate(`(${row(uncertain.name)})?.textContent ?? ''`), /Pairing not confirmed/);
+      assert.match(await evaluate(`(${row(pending.name)})?.textContent ?? ''`), /Paired in HomeKit · Roost save pending/);
+      assert.equal(await evaluate(`(${row(uncertain.name)}).querySelector('[data-select]').disabled`), true);
+      online = false;
+      await evaluate('document.querySelector("[data-rescan=mysa]").focus()');
+      await key('Enter', 13);
+      await waitFor('[data-rescan=mysa][aria-disabled=false]');
+      assert.match(await evaluate('document.querySelector("#live-mysa header").textContent'), /Could not scan/);
+      assert.match(await evaluate(`(${row(uncertain.name)})?.textContent ?? ''`), /Pairing not confirmed/);
+      assert.equal(await evaluate('document.activeElement.matches("[data-rescan=mysa]")'), true);
+      assert.equal(await evaluate(`(${row(uncertain.name)}).querySelector('[data-select]').disabled`), true);
+      assert.equal(await evaluate('!!document.querySelector("#live-mysa [data-mysa-code]")'), false);
+      assert.match(await evaluate(`(${row(pending.name)})?.textContent ?? ''`), /Paired in HomeKit · Roost save pending/);
+      await evaluate('document.querySelector("[data-save-mysa]").focus()');
+      await key('Enter', 13);
+      await until('Failed local save stays actionable', () => evaluate(`document.querySelector('#wizard-error').textContent.includes('still pending') && document.activeElement.matches('[data-save-mysa]')`));
+      assert.equal(pendingPairs, 1);
+      assert.equal(pendingReads, 0);
+      online = true;
+      await click('[data-rescan=mysa]');
+      await until('A fresh pairable scan allows a normal selection', () => evaluate(`!!(${row(uncertain.name)})?.querySelector('[data-select]:enabled')`));
+      assert.equal(calls, 1, 'Scanning never replays Pair Setup');
+      const pairBedroom = async () => {
+        await evaluate(`(${row(uncertain.name)}).querySelector('[data-select]').click()`);
+        await waitFor('#live-mysa [data-mysa-code]:enabled');
+        await evaluate(`document.querySelector('#live-mysa [data-mysa-code]:enabled').value = '135-79-246'`);
+        await click('[data-import]');
+      };
+      await pairBedroom();
+      await waitFor('[data-rescan=mysa][aria-disabled=false]');
+      assert.match(await evaluate('document.querySelector("#wizard-error").textContent'), /Pairing not confirmed\. Scan again/);
+      assert.equal(await evaluate(`(${row(uncertain.name)}).querySelector('[data-select]').disabled`), true);
+      await click('[data-rescan=mysa]');
+      await until('Only fresh pairing results allow another attempt', () => evaluate(`!!(${row(uncertain.name)})?.querySelector('[data-select]:enabled')`));
+      assert.equal(calls, 2);
+      await pairBedroom();
+      await until('Bedroom saved without dismissing the pending Office save', () => evaluate(`(${row(uncertain.name)})?.textContent.includes('Already added') && !!document.querySelector('[data-save-mysa]')`));
+      assert.equal(calls, 3);
+      db.exec('DROP TRIGGER fixture_save_failure');
+      await click('[data-save-mysa]');
+      await until('Office Mysa saved locally', () => evaluate(`(${row(pending.name)})?.textContent.includes('Already added')`));
+      assert.equal(pendingPairs, 1);
+      await click('[data-close]');
+      db.exec(`CREATE TRIGGER fixture_remove_failure BEFORE DELETE ON records WHEN OLD.kind='device' AND json_extract(OLD.body, '$.name')='Office Mysa' BEGIN SELECT RAISE(ABORT, 'fixture'); END`);
+      await click('[data-manage-device][aria-label="Options for Office Mysa"]');
+      await click('[data-remove-device]');
+      await click('[data-confirm-device]');
+      const assertCleanup = async () => {
+        await waitFor('[data-check-mysa]');
+        assert.equal(await evaluate('document.querySelector("[data-check-mysa]").textContent'), 'Retry local cleanup');
+        assert.match(await evaluate('document.querySelector("#device-dialog").textContent'), /Unpaired in HomeKit.*cleanup/s);
+        assert.equal(await evaluate('!!document.querySelector("[data-forget-mysa], #device-dialog [data-confirm-device]")'), false);
+      };
+      await assertCleanup();
+      const readsBeforeCleanup = pendingReads;
+      await click('[data-cancel-device]');
+      await click('[data-manage-device][aria-label="Options for Office Mysa"]');
+      await click('[data-remove-device]');
+      await assertCleanup();
+      db.exec('DROP TRIGGER fixture_remove_failure');
+      await click('[data-check-mysa]');
+      await until('Local cleanup removes only Office Mysa', () => evaluate(`!document.querySelector('#device-dialog').open && !document.querySelector('#view').textContent.includes('Office Mysa') && document.querySelector('#view').textContent.includes('Bedroom Mysa')`));
+      assert.equal(removals, 1);
+      assert.equal(pendingReads, readsBeforeCleanup);
+    });
+  } finally {
+    db?.close();
+    await server?.close();
+    await rm(scratch, {recursive:true, force:true, maxRetries:10, retryDelay:100});
+  }
+});
 
 test('signed-in sidebar stays put while the main pane scrolls', {timeout:30_000}, async () => {
   const scratch = await mkdtemp(join(tmpdir(), 'roost-shell-ui-'));
@@ -456,7 +686,7 @@ test('owner discovers and imports Kasa devices without retired integration reque
     await click('[data-open]');
     assert.equal(await evaluate(visible('#local-options')), 0);
     await click('#integration summary');
-    assert.deepEqual(await evaluate('[...document.querySelectorAll("[data-source]")].map(input => input.dataset.source)'), ['kasa'], 'Add devices offers only Kasa');
+    assert.deepEqual(await evaluate('[...document.querySelectorAll("[data-source]")].map(input => input.dataset.source)'), ['kasa'], 'The dashboard does not offer Mysa on a listener without HomeKit support');
     assert.equal(await evaluate('/SmartThings|personal access token/i.test(document.querySelector("#wizard").innerText)'), false);
     await evaluate(`document.querySelector('[data-source=kasa]').focus()`);
     await key(' ', 32);

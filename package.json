@@ -8,8 +8,8 @@
     "prebuild": "node -e \"for (const file of ['smartthings.js', 'smartthings-home.js', 'smartthings.test.js']) require('node:fs').rmSync('dist/' + file, { force: true })\"",
     "build": "tsc -p tsconfig.json && node scripts/copy-web.mjs",
     "start": "node dist/main.js",
-    "test": "npm run build && node --test \"dist/*.test.js\""
+    "test": "npm run build && node --test \"dist/*.test.js\" \"services/server/mysa-*.test.mjs\""
   },
-  "dependencies": { "better-auth": "1.7.29" },
-  "devDependencies": { "@types/node": "^24.0.0", "typescript": "^5.9.3" }
+  "dependencies": { "better-auth": "1.7.29", "dns-packet": "5.6.1", "hap-controller": "0.10.2" },
+  "devDependencies": { "@homebridge/hap-nodejs": "2.1.7", "@types/node": "^24.0.0", "typescript": "^5.9.3" }
 }

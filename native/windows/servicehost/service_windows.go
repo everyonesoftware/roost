@@ -17,7 +17,8 @@ type limits struct {
 	startup, shutdown, checkpoint time.Duration
 }
 
-var defaultLimits = limits{30 * time.Second, 10 * time.Second, time.Second}
+// Leave time for an active HomeKit request (bounded at 15 seconds) to persist its acknowledgement.
+var defaultLimits = limits{30 * time.Second, 22 * time.Second, time.Second}
 
 type serviceHost struct {
 	root    string

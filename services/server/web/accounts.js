@@ -10,6 +10,7 @@ const urlForm = el('url-form');
 const urlControls = el('url-controls');
 const urlSettings = 'settings/allowed-urls';
 const proxySettingsSupported = true;
+const mayEnterMysaCode = location.protocol === 'https:' || location.hostname === '127.0.0.1';
 const setupCode = authForm.elements.setup_code;
 let setup = false;
 let session = '';
@@ -64,7 +65,10 @@ async function api(path, method = 'GET', body, context = profile?.browser_sessio
   });
   if (response.status === 204) return;
   const data = await response.json().catch(() => null);
-  if (!response.ok) throw Object.assign(new Error(data?.error || 'Request failed.'), {status: response.status, hasServerError:typeof data?.error === 'string'});
+  if (!response.ok) throw Object.assign(new Error(data?.error || 'Request failed.'), {
+    status:response.status, hasServerError:typeof data?.error === 'string',
+    ...(path === 'integrations/mysa/import' && {unconfirmed:data?.unconfirmed}),
+  });
   if (!data) throw new Error('The server returned an invalid response.');
   if (!rememberSignIn && ((path === 'auth/setup' && method === 'POST') || path === 'auth/sign-in')) {
     session = response.headers.get('X-Roost-Session') || '';
@@ -338,7 +342,8 @@ const blank = (title, copy, action = '') => `<section class="panel blank"><h2>${
 const retryHome = '<button type="button" class="soft" data-retry-home>Retry</button>';
 const isReal = device => device?.simulated === false;
 const isVirtual = device => isReal(device) && device.virtual === true && device.provider === 'roost';
-const hasDeviceDetail = device => isReal(device) && !device.virtual && device.provider === 'kasa';
+const isMysa = device => isReal(device) && device.provider === 'mysa';
+const hasDeviceDetail = device => isReal(device) && !device.virtual && (device.provider === 'kasa' || isMysa(device));
 const isManageableDevice = device => isVirtual(device) || hasDeviceDetail(device);
 const deviceIcons = new Map([['default','Default'], ['switch','Switch'], ['plug','Plug'], ['bulb','Light bulb'], ['tree','Christmas tree']]);
 const iconChoice = device => deviceIcons.has(device.icon) ? device.icon : 'default';
@@ -348,7 +353,7 @@ function deviceGlyph(device, choice = iconChoice(device)) {
   return device.outlet || device.kind === 'plug' ? 'plug' : 'switch';
 }
 const roomFor = device => device.room || 'Unassigned';
-const kind = device => device.kind === 'plug' ? 'Smart plug' : device.kind === 'switch' ? 'On/off device' : device.kind;
+const kind = device => device.kind === 'plug' ? 'Smart plug' : device.kind === 'switch' ? 'On/off device' : device.kind === 'thermostat' ? 'Thermostat' : device.kind;
 const provider = device => sources.find(source => source.id === device.provider)?.name ?? device.provider;
 const unavailable = '<p class="muted">Could not load devices.</p>';
 
@@ -379,6 +384,11 @@ async function loadHome(focus = false) {
 
 const virtualIsPaused = (device, rules = automations) => rules?.some(rule => rule.virtual_device_id === device.id && !rule.enabled) ?? false;
 function reportedState(device) {
+  if (isMysa(device)) {
+    if (!Number.isFinite(device.temperature_c)) return 'No confirmed room reading';
+    const celsius = device.temperature_c, fahrenheit = celsius * 9 / 5 + 32;
+    return `${fahrenheit.toFixed(1)} °F (${celsius.toFixed(1)} °C)${Number.isFinite(device.humidity_percent) ? ` · ${device.humidity_percent}% humidity` : ''}${device.reachable ? '' : ' · stale'}`;
+  }
   if (isVirtual(device)) {
     if (virtualIsPaused(device)) return 'Paused';
     if (device.reachable !== true) return 'Unknown · Not confirmed';
@@ -392,7 +402,7 @@ function reportedState(device) {
 
 let readingStatus = false;
 let controlRevision = 0;
-const mayReadStatus = () => profile && !document.hidden && !mutation && !homeLoading && !automationLoading && !wizard.open && !deviceDialog.open && ['home', 'devices'].includes(page) && devices && (deviceDetail || devices.some(device => device.provider === 'kasa' || isVirtual(device)));
+const mayReadStatus = () => profile && !document.hidden && !mutation && !homeLoading && !automationLoading && !wizard.open && !deviceDialog.open && ['home', 'devices'].includes(page) && devices && (deviceDetail || devices.some(device => device.provider === 'kasa' || isMysa(device) || isVirtual(device)));
 async function readStatus() {
   if (readingStatus || !mayReadStatus()) return;
   const turn = generation, before = devices, revision = controlRevision;
@@ -430,7 +440,7 @@ document.addEventListener('visibilitychange', readStatus);
 function deviceControls(device, manage = false) {
   const virtual = isVirtual(device);
   const disabled = !!mutation || homeLoading;
-  const refreshButton = sources.some(source => source.id === device.provider) ? `<button type="button" class="ghost icon" data-refresh-device="${escape(device.id)}" aria-label="Refresh ${escape(device.name)}" title="Refresh device state" aria-disabled="${disabled}">${icon('refresh')}</button>` : '';
+  const refreshButton = device.provider === 'kasa' ? `<button type="button" class="ghost icon" data-refresh-device="${escape(device.id)}" aria-label="Refresh ${escape(device.name)}" title="Refresh device state" aria-disabled="${disabled}">${icon('refresh')}</button>` : '';
   const powerButton = virtual ? [true, false].map(on => {
     const label = on ? 'On' : 'Off';
     return `<button type="button" class="power" data-power="${escape(device.id)}" data-on="${on}" aria-label="Turn ${escape(device.name)} ${label.toLowerCase()}" aria-disabled="${disabled || !!automationPending || virtualIsPaused(device)}">${label}</button>`;
@@ -466,8 +476,7 @@ function savedScenes() {
 }
 function connections() {
   if (!devices) return homeLoading ? '<p class="muted">Loading connections…</p>' : unavailable + retryHome;
-  const connected = devices.filter(device => device.provider === 'kasa').length;
-  return `<p><strong>TP-Link Kasa</strong></p><small>Local network · ${count(connected, 'connected device')}</small>`;
+  return sources.map(({id,name}) => `<p><strong>${escape(name)}</strong></p><small>Local network · ${count(devices.filter(device => device.provider === id).length, 'connected device')}</small>`).join('');
 }
 const syncWords = /[\p{L}\p{N}][\p{L}\p{N}\p{M}]*/gu;
 const normalizeWord = word => word.normalize('NFD').replace(/\p{M}/gu, '').toLowerCase();
@@ -744,13 +753,13 @@ function deviceDetailMarkup() {
   const appearance = iconChoice(device);
   return `${back}<div class="pagehead device-detail-heading"><div><h1 tabindex="-1">${escape(device.name)}</h1><p>${escape(device.outlet ? `Outlet ${device.outlet}` : kind(device))} · ${escape(roomFor(device))}</p></div></div>
     <section class="panel device-current" aria-labelledby="device-current-title">
-      <span class="symbol">${icon(deviceGlyph(device))}</span><div class="itemtext"><h2 id="device-current-title">Current state</h2><small data-reported="${escape(device.id)}">${escape(reportedState(device))}</small></div>${deviceControls(device)}
+      <span class="symbol">${icon(deviceGlyph(device))}</span><div class="itemtext"><h2 id="device-current-title">${isMysa(device) ? 'Room readings' : 'Current state'}</h2><small data-reported="${escape(device.id)}">${escape(reportedState(device))}</small></div>${deviceControls(device)}
     </section>
     <div class="device-detail-grid">
-      <section class="panel" aria-labelledby="device-history-title">
+      ${isMysa(device) ? '' : `<section class="panel" aria-labelledby="device-history-title">
         <div class="sidehead"><h2 id="device-history-title">State history</h2><select id="device-history-range" class="device-field history-range" aria-label="History range"><option value="1">Last 24 hours</option><option value="7"${deviceDetail.days === 7 ? ' selected' : ''}>Last 7 days</option></select></div>
         <div data-history-content>${historyMarkup(deviceDetail)}</div>
-      </section>
+      </section>`}
       <section class="panel device-facts" aria-labelledby="device-facts-title">
         <div class="sidehead"><h2 id="device-facts-title">Device details</h2>${owner() ? `<button type="button" class="soft" data-edit-device aria-haspopup="dialog" aria-disabled="${!!mutation || homeLoading}">Edit device</button>` : ''}</div>
         <dl class="settingsbody" data-device-facts>
@@ -823,7 +832,7 @@ function paintDeviceHistory(state) {
 
 async function loadDeviceHistory(interactive = true) {
   const state = deviceDetail;
-  if (!state || (!interactive && state.pending)) return;
+  if (!state || isMysa(devices?.find(row => row.id === state.id)) || (!interactive && state.pending)) return;
   const request = ++state.request, turn = generation;
   state.pending = true;
   if (interactive) { state.error = ''; paintDeviceHistory(state); }
@@ -944,11 +953,14 @@ function closeDeviceDialog(restore = true, removed = false) {
 
 function renderDeviceDialog(error = '') {
   const {target, mode, name, retry} = deviceAction;
+  if (isMysa(target) && (mode === 'remove' || mode === 'forget')) return renderMysaRemoval(error);
   const busy = mutation === deviceAction;
   const renaming = mode === 'rename';
   const removing = mode === 'remove';
   const editing = mode === 'metadata';
   const virtual = isVirtual(target);
+  const climate = isMysa(target);
+  const removeLabel = climate ? 'Unpair from Roost' : 'Remove from Roost';
   const title = editing ? 'Edit device' : renaming ? 'Rename device' : removing ? `Remove ${target.name}?` : `Options for ${target.name}`;
   const removal = virtual ? '<p>This removes only the virtual switch. The sync group and its physical devices stay as they are.</p>' :
     `<p>This removes the device from Roost only. It won’t change its power or remove it from ${escape(provider(target))}.</p><p>Roost removes it from any sync group. If fewer than two devices remain, Roost deletes the group and its virtual device, if it has one. Otherwise the group stays.</p>`;
@@ -959,15 +971,116 @@ function renderDeviceDialog(error = '') {
     <div class="device-appearance"><span class="symbol" data-device-icon-preview>${icon(deviceGlyph(target, deviceAction.icon))}</span><label>Icon<select id="device-icon" name="icon" class="device-field"${locked}>${[...deviceIcons].map(([key, label]) => `<option value="${key}"${deviceAction.icon === key ? ' selected' : ''}>${label}</option>`).join('')}</select></label></div>` :
     renaming ? nameField :
     removing ? `<div id="remove-device-description">${removal}</div>` :
-    `<div class="device-option-actions"><button class="soft" type="button" data-rename-device>Rename device</button>${virtual ? '<button class="soft" type="button" data-edit-virtual-group>Edit sync group</button>' : ''}<button class="soft danger-text" type="button" data-remove-device>Remove from Roost…</button></div>`;
+    `<div class="device-option-actions"><button class="soft" type="button" data-rename-device>Rename device</button>${virtual ? '<button class="soft" type="button" data-edit-virtual-group>Edit sync group</button>' : ''}<button class="soft danger-text" type="button" data-remove-device${climate && !mayEnterMysaCode ? ' disabled' : ''}>${removeLabel}…</button></div>`;
   deviceDialog.innerHTML = `<form method="post" novalidate><div class="dlghead"><h2 id="device-dialog-title" tabindex="-1">${escape(title)}</h2>${editing ? `<button type="button" class="ghost icon" data-cancel-device aria-label="Close"${busy ? ' disabled' : ''}>${icon('close')}</button>` : ''}</div><div class="dlgbody">${body}<div class="error" id="device-dialog-error" role="alert"></div></div><div class="dlgfoot">
     <button class="soft" type="button" data-cancel-device${busy ? ' disabled' : ''}>${retry && !busy ? 'Close without confirmation' : 'Cancel'}</button>${busy ? '<span role="status">Checking device change…</span>' :
     retry ? '<button class="primary" type="button" data-check-device>Check again</button>' :
-    mode === 'options' ? '' : `<button class="${removing ? 'soft danger' : 'primary'}" type="submit" data-confirm-device>${editing ? 'Save changes' : removing ? 'Remove from Roost' : 'Save name'}</button>`}</div></form>`;
+    mode === 'options' ? '' : `<button class="${removing ? 'soft danger' : 'primary'}" type="submit" data-confirm-device>${editing ? 'Save changes' : removing ? removeLabel : 'Save name'}</button>`}</div></form>`;
   if (removing) deviceDialog.setAttribute('aria-describedby', 'remove-device-description');
   else deviceDialog.removeAttribute('aria-describedby');
   text('device-dialog-error', error);
   if (deviceDialog.open) (busy ? el('device-dialog-title') : deviceDialog.querySelector(retry ? '[data-check-device]' : renaming || editing ? '#device-name' : '[data-cancel-device]')).focus();
+}
+
+function renderMysaRemoval(error) {
+  const {target, mode, mysaRemoval, mysaAction} = deviceAction;
+  const busy = mutation === deviceAction;
+  const forgetting = mode === 'forget';
+  const unconfirmed = mysaRemoval === 'unconfirmed' || mysaRemoval === 'still_paired';
+  const cleanup = mysaRemoval === 'unpaired_pending_cleanup';
+  const title = forgetting ? `Forget ${target.name} from Roost?` : cleanup ? `Finish removing ${target.name}` : `Unpair ${target.name}?`;
+  const description = forgetting ? 'This removes the thermostat and its saved pairing keys from Roost only. It does not revoke Roost’s HomeKit access on the thermostat. Roost will no longer be able to use these keys to unpair it.' :
+    cleanup ? 'Unpaired in HomeKit. Roost still needs to finish local cleanup. Retrying cleanup won’t contact the thermostat.' :
+    mysaRemoval === 'still_paired' ? 'Roost confirmed it is still paired. You can retry unpairing, or forget the thermostat from Roost only.' :
+    unconfirmed ? 'Unpairing not confirmed. Roost kept the saved connection. Check whether Roost can still connect to the thermostat before retrying.' :
+    mysaRemoval === 'normal' ? 'Roost removes its HomeKit pairing and stops reading this thermostat. This does not reset the thermostat, remove it from the Mysa app, or change heating settings.' :
+    'Roost must check its saved removal status before unpairing this thermostat.';
+  const buttons = busy ? `<span role="status">${{status:'Checking saved status…', check:cleanup ? 'Retrying local cleanup…' : 'Checking connection…', forget:'Forgetting thermostat…', remove:'Unpairing thermostat…'}[mysaAction]}</span>` :
+    forgetting ? '<button class="soft danger" type="submit" data-confirm-device>Forget from Roost</button>' :
+    cleanup ? '<button class="primary" type="button" data-check-mysa>Retry local cleanup</button>' :
+    unconfirmed ? '<button class="soft danger-text" type="button" data-forget-mysa>Forget from Roost…</button><button class="primary" type="button" data-check-mysa>Check connection</button>' +
+      (mysaRemoval === 'still_paired' ? '<button class="soft danger" type="submit" data-confirm-device>Retry unpair</button>' : '') :
+    mysaRemoval === 'normal' ? '<button class="soft danger" type="submit" data-confirm-device>Unpair from Roost</button>' :
+    '<button class="primary" type="button" data-mysa-status>Check saved status</button>';
+  deviceDialog.innerHTML = `<form method="post" novalidate><div class="dlghead"><h2 id="device-dialog-title" tabindex="-1">${escape(title)}</h2></div>
+    <div class="dlgbody"><p id="remove-device-description">${description}</p><div class="error" id="device-dialog-error" role="alert"></div></div>
+    <div class="dlgfoot"><button class="soft" type="button" ${forgetting && !busy ? 'data-cancel-forget-mysa' : 'data-cancel-device'}${busy ? ' disabled' : ''}>Cancel</button>${buttons}</div></form>`;
+  deviceDialog.setAttribute('aria-describedby', 'remove-device-description');
+  text('device-dialog-error', error);
+  if (deviceDialog.open) (busy ? el('device-dialog-title') : deviceDialog.querySelector(forgetting ? '[data-cancel-forget-mysa]' :
+    unconfirmed || cleanup ? '[data-check-mysa]' : '[data-cancel-device]')).focus();
+}
+
+function cancelDeviceDialog() {
+  if (mutation) return;
+  if (deviceAction?.mode !== 'forget') return closeDeviceDialog();
+  deviceAction.mode = 'remove';
+  renderDeviceDialog();
+  deviceDialog.querySelector('[data-forget-mysa]')?.focus();
+}
+
+async function recoverMysaRemoval(action) {
+  const state = deviceAction;
+  if (!state || !owner() || mutation || !isMysa(state.target) || !mayEnterMysaCode || state.origin !== location.hash) return;
+  const {target, mode, mysaRemoval} = state;
+  const pending = mysaRemoval === 'unconfirmed' || mysaRemoval === 'still_paired';
+  const cleanup = mysaRemoval === 'unpaired_pending_cleanup';
+  if (action === 'forget' ? mode !== 'forget' || !pending : mode !== 'remove' ||
+    (action === 'check' && !pending && !cleanup) || (action === 'remove' && !['normal', 'still_paired'].includes(mysaRemoval))) return;
+  const id = target.id;
+  const turn = generation;
+  const current = () => turn === generation && deviceAction === state;
+  const recover = async (action, allowed) => {
+    const {status} = await api('integrations/mysa/recovery', 'POST', {id, action});
+    if (!allowed.includes(status)) throw new Error('The server returned an invalid Mysa recovery status.');
+    return status;
+  };
+  const readStatus = () => recover('status', ['normal', 'unconfirmed', 'unpaired_pending_cleanup', 'removed']);
+  let error = '';
+  mutation = state;
+  state.mysaAction = action;
+  controlRevision++;
+  renderDeviceDialog();
+  try {
+    if (action === 'check') state.mysaRemoval = await recover('check', ['still_paired', 'unconfirmed', 'unpaired_pending_cleanup', 'removed']);
+    else if (action === 'status') state.mysaRemoval = await readStatus();
+    else {
+      if (action === 'forget') await recover('forget', ['forgotten', 'removed']);
+      else {
+        const response = await api(`devices/${encodeURIComponent(id)}`, 'DELETE');
+        if (response?.id !== id) throw new Error('The response did not match this thermostat.');
+        if (response.status === 'unpaired_pending_cleanup') {
+          state.mysaRemoval = response.status;
+          return;
+        }
+      }
+      if (!current()) return;
+      state.mysaRemoval = await readStatus();
+      if (state.mysaRemoval !== 'removed') throw new Error('Roost could not confirm removal.');
+    }
+  } catch (e) {
+    if (!current()) return;
+    if (e.status === 401) return refresh(true);
+    error = message(e);
+    state.mysaRemoval = cleanup ? mysaRemoval : action === 'check' && e.status !== 409 ? 'unconfirmed' : null;
+    if (action === 'remove' || action === 'forget' || (action === 'check' && e.status === 409)) {
+      // Reconcile using local status only; never replay the operation after a lost reply.
+      try { state.mysaRemoval = await readStatus(); }
+      catch (statusError) { if (current() && statusError.status === 401) return refresh(true); }
+    }
+  } finally {
+    if (current()) {
+      mutation = null;
+      if (state.mysaRemoval === 'removed') {
+        devices = devices.filter(device => device.id !== id);
+        render();
+        closeDeviceDialog(true, true);
+      } else {
+        state.mode = 'remove';
+        showDeviceChangeError(state, error);
+      }
+    }
+  }
 }
 
 const validDeviceRow = row => row && validKey(row.id) && validKey(row.name) && validKey(row.provider) && validKey(row.kind) && typeof row.simulated === 'boolean';
@@ -1037,6 +1150,10 @@ async function changeDevice(checking = false) {
   const state = deviceAction;
   if (!state || !owner() || mutation || state.mode === 'options' || state.retry !== checking) return;
   if (state.mode === 'metadata') return changeDeviceMetadata(state, checking);
+  if (isMysa(state.target) && (state.mode === 'remove' || state.mode === 'forget')) {
+    if (!checking) return recoverMysaRemoval(state.mode);
+    return;
+  }
   if (!checking && page !== 'devices') return;
   const {target, mode} = state;
   const removing = mode === 'remove';
@@ -1200,10 +1317,9 @@ async function control(button, check = false) {
   }
 }
 
-const sources = [
-  {id:'kasa', name:'TP-Link Kasa', note:'Scans the local network', pending:'Checking the local network…'},
-];
-const [kasa] = sources;
+const kasa = {id:'kasa', name:'TP-Link Kasa', note:'Scans the local network', pending:'Checking the local network…'};
+const mysa = {id:'mysa', name:'Mysa HomeKit', note:'Finds Mysa thermostats for room readings', pending:'Looking for HomeKit thermostats…'};
+const sources = document.querySelector('meta[name="roost-mysa"]')?.content === 'homekit' ? [kasa, mysa] : [kasa];
 const sourceFor = key => key === 'direct' ? kasa : sources.find(source => source.id === key);
 const integrationPath = source => `integrations/${source.id}/`;
 const scanQueues = new Map();
@@ -1250,7 +1366,7 @@ function renderWizard() {
   el('flow').innerHTML = (flow.manual ? `<h3>Check one Kasa device directly</h3><p class="muted">Use a known IP address the Roost server can reach. The local network selection doesn’t apply.</p><div class="entry"><label for="address">Device IP address<input id="address" value="${escape(flow.address)}" inputmode="decimal" autocomplete="off" spellcheck="false" maxlength="15" placeholder="192.168.1.24"></label><button type="button" class="soft" data-scan="manual">Check address</button></div>${kasaInfo}${resultSection('direct')}` :
     `<div class="filterbar"><div><div class="picker-label" aria-hidden="true">Integrations</div>${picker('integration', 'Integrations', sources.map(({id,name,note}) => pickerOption('data-source', id, name, note)).join(''))}</div>
     <div id="local-options" hidden><div class="picker-label" aria-hidden="true">Local networks to scan</div>${picker('network', 'Local networks to scan', pickerOption('data-automatic', '', 'Automatic', 'Scan all eligible networks') + (flow.networks ?? []).map(({id,name,subnet}) => pickerOption('data-network', id, name, subnet)).join('') + '<p id="network-note" class="muted" role="status"></p>')}</div></div>
-    <p id="find-hint" class="muted">Choose TP-Link Kasa to start looking for devices.</p>
+    <p id="find-hint" class="muted">Choose an integration to start looking for devices.</p>
     <div aria-label="Discovery results">${sources.map(({id}) => resultSection(id)).join('')}</div>
     <div id="kasa-info" hidden>${kasaInfo}</div><div class="setup-alternatives"><button type="button" class="link" data-manual>Enter an IP address</button></div>`) + '<p id="live-status" class="sr-only" role="status"></p>';
   el('foot').innerHTML = (flow.manual ? back : '<button type="button" class="soft" data-close>Cancel</button>') + add;
@@ -1261,8 +1377,9 @@ function renderWizard() {
 function updatePickers() {
   if (flow.manual) return;
   const kasaIncluded = flow.included.has(kasa.id);
-  el('local-options').hidden = el('kasa-info').hidden = !kasaIncluded;
-  if (!kasaIncluded) el('network').open = false;
+  el('kasa-info').hidden = !kasaIncluded;
+  el('local-options').hidden = !flow.included.size;
+  if (!flow.included.size) el('network').open = false;
   el('find-hint').hidden = !!flow.included.size;
   pickerChips('integration', sources.filter(({id}) => flow.included.has(id)).map(({name}) => name), 'Choose integrations…');
   pickerChips('network', (flow.networks ?? []).filter(({id}) => flow.scope.has(id)).map(({name}) => name), 'Automatic · All eligible networks');
@@ -1294,8 +1411,21 @@ async function readNetworks() {
     if (flow === current) { updatePickers(); updateSelection(); }
   }
 }
+const candidateSelectable = (key, check, device) => !!check?.scanId && !!device && !device.added &&
+  (key !== mysa.id || (!device.pairing_pending_save && device.pairable === true && mayEnterMysaCode));
+
 function candidateRows(key, check) {
-  const row = device => `<div class="result"><label><input type="checkbox" data-check="${key}" data-select="${escape(device.id)}"${check.selected.has(device.id) ? ' checked' : ''}${device.added || flow.busy ? ' disabled' : ''}><span><strong>${escape(device.name)}</strong><small>${escape([device.outlet ? `Outlet ${device.outlet}` : kind(device), !device.outlet && device.model, device.outlet && typeof device.on === 'boolean' && (device.on ? 'On' : 'Off'), device.added && 'Already added'].filter(Boolean).join(' · '))}</small></span></label></div>`;
+  const row = device => {
+    const selectable = candidateSelectable(key, check, device);
+    const saving = key === mysa.id && !device.added && device.pairing_pending_save === true;
+    const pending = key === mysa.id && !device.added && device.pairing_unconfirmed === true;
+    const status = device.added ? 'Already added' : saving ? 'Paired in HomeKit · Roost save pending' : pending ? 'Pairing not confirmed' : key === mysa.id && !device.pairable && 'Paired to another controller';
+    const guidance = selectable ? 'This thermostat is available to pair. Select it and enter its setup code to try again.' :
+      'Make sure the thermostat is online and scan again. You can retry only when it is available to pair.';
+    return `<div class="result"><label><input type="checkbox" data-check="${key}" data-select="${escape(device.id)}"${check.selected.has(device.id) ? ' checked' : ''}${!selectable || flow.busy ? ' disabled' : ''}><span><strong>${escape(device.name)}</strong><small>${escape([device.outlet ? `Outlet ${device.outlet}` : kind(device), !device.outlet && device.model, device.outlet && typeof device.on === 'boolean' && (device.on ? 'On' : 'Off'), status].filter(Boolean).join(' · '))}</small>${pending ? `<small>${guidance}</small>` : ''}</span></label>
+      ${saving && mayEnterMysaCode ? `<button type="button" class="link" data-save-mysa="${escape(device.id)}" aria-label="Retry local save for ${escape(device.name)}">Retry local save</button>` : ''}
+      ${key === mysa.id && selectable ? `<div data-mysa-code-row hidden><label>HomeKit setup code for ${escape(device.name)}<input type="password" data-mysa-code="${escape(device.id)}" inputmode="numeric" autocomplete="off" spellcheck="false" maxlength="10" disabled></label></div>` : ''}</div>`;
+  };
   const groups = new Map();
   for (const device of check.devices) {
     const group = sourceFor(key) === kasa && device.group_id ? `outlets:${device.group_id}` : `device:${device.id}`;
@@ -1312,9 +1442,14 @@ function renderCheck(key, announce = false) {
   if (section.hidden) { section.replaceChildren(); return; }
   const source = sourceFor(key);
   const status = check.error || (!check.devices ? (key === 'direct' ? 'Checking the device address…' : source.pending || 'Checking…') : check.devices.length ? `${count(check.devices.length, 'device')} found` : 'No compatible devices found');
-  const contents = (check.devices?.length ? candidateRows(key, check) : '') +
-    (!check.devices?.length && (check.devices || check.error) ? (key === 'direct' ? '<p class="muted">Check that the device is powered on and reachable from the Roost server.</p>' : `<button type="button" class="link" data-rescan="${key}">Scan again</button>`) : '');
+  const pending = key === mysa.id && check.devices?.some(device => !device.added && device.pairing_unconfirmed === true);
+  const needsScan = check.error || pending || (check.devices && (!check.scanId || !check.devices.length));
+  const contents = (key === mysa.id && !mayEnterMysaCode ? '<p class="muted">Use Roost’s private HTTPS URL or open 127.0.0.1 on the Roost server to pair.</p>' : '') +
+    (check.devices?.length ? candidateRows(key, check) : '') +
+    (needsScan ? (key === 'direct' ? '<p class="muted">Check that the device is powered on and reachable from the Roost server.</p>' : `<button type="button" class="link" data-rescan="${key}">Scan again</button>`) : '');
+  const restoreRescan = check.refocusRescan && document.activeElement === section.querySelector('h3');
   renderCheckContent(section, source, status, check.error, contents, announce);
+  if (restoreRescan) section.querySelector('[data-rescan]')?.focus({preventScroll:true});
 }
 function renderCheckContent(section, source, status, error, contents, announce) {
   const focused = section.contains(document.activeElement);
@@ -1326,15 +1461,22 @@ function updateSelection() {
   const button = wizard.querySelector('[data-import]');
   const total = activeChecks().reduce((sum, key) => sum + (flow.checks.get(key)?.selected.size ?? 0), 0);
   button.disabled = !total && !flow.busy;
-  for (const control of wizard.querySelectorAll('[data-close], [data-back], [data-manual], [data-scan], [data-rescan], [data-import]')) control.setAttribute('aria-disabled', String(!!flowLocked()));
+  for (const control of wizard.querySelectorAll('[data-close], [data-back], [data-manual], [data-scan], [data-rescan], [data-import], [data-save-mysa]')) control.setAttribute('aria-disabled', String(!!flowLocked()));
   for (const group of wizard.querySelectorAll('.picker-options')) group.disabled = !!flowLocked();
   for (const input of wizard.querySelectorAll('[data-select]')) {
-    const device = flow.checks.get(input.dataset.check)?.devices?.find(device => device.id === input.dataset.select);
-    input.disabled = !!flowLocked() || device?.added === true;
-    input.checked = flow.checks.get(input.dataset.check)?.selected.has(input.dataset.select) ?? false;
+    const key = input.dataset.check, check = flow.checks.get(key);
+    const device = check?.devices?.find(device => device.id === input.dataset.select);
+    input.disabled = !!flowLocked() || !candidateSelectable(key, check, device);
+    input.checked = check?.selected.has(input.dataset.select) ?? false;
+  }
+  for (const input of wizard.querySelectorAll('[data-mysa-code]')) {
+    const selected = !!flow.checks.get(mysa.id)?.selected.has(input.dataset.mysaCode);
+    input.closest('[data-mysa-code-row]').hidden = !selected;
+    input.disabled = !!flowLocked() || !selected;
+    if (!selected) input.value = '';
   }
   wizard.setAttribute('closedby', flowLocked() ? 'none' : 'closerequest');
-  button.textContent = flow.busy ? 'Adding devices…' : total ? `Add ${count(total, 'device')}` : 'Add devices';
+  button.textContent = flow.busy === 'save' ? 'Saving pairing…' : flow.busy ? 'Adding devices…' : total ? `Add ${count(total, 'device')}` : 'Add devices';
   if (el('address')) el('address').readOnly = flow.busy;
 }
 function scanSource(source) {
@@ -1344,7 +1486,7 @@ function scanSource(source) {
 async function discover(key, body) {
   const current = flow;
   const source = sourceFor(key);
-  const check = {selected:new Set()};
+  const check = {selected:new Set(), refocusRescan:document.activeElement?.dataset.rescan === key};
   current.checks.set(key, check);
   renderCheck(key, true);
   updateSelection();
@@ -1361,6 +1503,7 @@ async function discover(key, body) {
     if (!latest()) return;
     if (typeof result?.scan_id !== 'string' || !Array.isArray(result.devices)) throw new Error('The server returned invalid discovery results.');
     Object.assign(check, {scanId:result.scan_id, devices:result.devices});
+    if (key === mysa.id && typeof result.scan_error === 'string') check.error = result.scan_error;
   } catch (e) {
     if (!latest()) return;
     if (e.status === 401) return refresh(true);
@@ -1392,23 +1535,87 @@ function manualMode(manual) {
     if (flow.included.has(kasa.id) && !flow.checks.has(kasa.id)) scanSource(kasa);
   }
 }
+function invalidateImportScan(key, check, unconfirmed) {
+  delete check.scanId;
+  if (key !== mysa.id) delete check.devices;
+  else if (Array.isArray(unconfirmed)) {
+    const ids = new Set(unconfirmed);
+    for (const device of check.devices) {
+      if (check.selected.has(device.id) && ids.has(device.id)) device.pairing_unconfirmed = true;
+    }
+  }
+  check.selected.clear();
+}
+
+async function saveMysaPairing(button) {
+  const current = flow;
+  const id = button.dataset.saveMysa;
+  const check = current?.checks.get(mysa.id);
+  const device = check?.devices?.find(device => device.id === id);
+  if (!owner() || !mayEnterMysaCode || flowLocked() || device?.pairing_pending_save !== true || device.added) return;
+  current.busy = 'save';
+  controlRevision++;
+  text('wizard-error');
+  text('live-status', 'Retrying local save…');
+  updateSelection();
+  try {
+    const result = await api('integrations/mysa/recovery', 'POST', {id,action:'save'});
+    if (current !== flow) return;
+    if (result?.status === 'paired_pending_save') {
+      text('wizard-error', 'The local save is still pending. You can retry without pairing again.');
+      return;
+    }
+    if (result?.status !== 'added' || !validDeviceRow(result.device) || !isMysa(result.device) || result.device.id !== id) {
+      throw new Error('The response did not confirm a local save for this thermostat.');
+    }
+    upsertDevices([result.device]);
+    device.added = true;
+    delete device.pairing_pending_save;
+    render();
+    renderCheck(mysa.id);
+    text('live-status', `Added ${device.name}.`);
+  } catch (e) {
+    if (current !== flow) return;
+    if (e.status === 401) return refresh(true);
+    text('wizard-error', message(e));
+  } finally {
+    if (current === flow) {
+      current.busy = false;
+      updateSelection();
+    }
+  }
+}
+
 async function importSelected() {
   const current = flow;
   if (!owner() || !current || flowLocked()) return;
   const origin = location.hash;
+  const codes = new Map();
+  for (const field of wizard.querySelectorAll('[data-mysa-code]:enabled')) {
+    if (!/^(?:\d{8}|\d{3}-\d{2}-\d{3})$/.test(field.value)) {
+      text('wizard-error', 'Enter the eight-digit HomeKit setup code for each selected Mysa.');
+      field.focus();
+      return;
+    }
+    codes.set(field.dataset.mysaCode,field.value);
+  }
   const entries = activeChecks().flatMap(key => {
     const check = current.checks.get(key);
     if (!check?.scanId || !check.selected.size) return [];
-    const devices = check.devices.filter(device => check.selected.has(device.id) && !device.added).map(({id}) => ({id, room:'Unassigned'}));
+    const devices = check.devices.filter(device => check.selected.has(device.id) && candidateSelectable(key, check, device)).map(({id}) => ({id, room:'Unassigned', ...(key === mysa.id && {pin:codes.get(id)})}));
     return devices.length ? [{key, check, payload:{scan_id:check.scanId, devices}}] : [];
   });
   if (!entries.length) return;
+  for (const input of wizard.querySelectorAll('[data-mysa-code]')) input.value = '';
+  codes.clear();
   current.busy = true;
   text('wizard-error');
   text('live-status', 'Adding devices…');
   updateSelection();
   controlRevision++;
-  const results = await Promise.allSettled(entries.map(({key,payload}) => api(integrationPath(sourceFor(key)) + 'import', 'POST', payload)));
+  const requests = entries.map(({key,payload}) => api(integrationPath(sourceFor(key)) + 'import', 'POST', payload));
+  for (const {payload} of entries) for (const item of payload.devices) delete item.pin;
+  const results = await Promise.allSettled(requests);
   if (flow !== current) return;
   let added = 0;
   const errors = [];
@@ -1418,11 +1625,9 @@ async function importSelected() {
     if (result.status === 'rejected') {
       if (result.reason.status === 401) return refresh(true);
       errors.push(`${name}: ${message(result.reason)}`);
-      if (result.reason.status === 409) {
-        check.error = `${message(result.reason)}. Check for devices again before adding them.`;
-        delete check.devices;
-        delete check.scanId;
-        check.selected.clear();
+      if (key === mysa.id || result.reason.status === 409) {
+        check.error = key === mysa.id ? message(result.reason) : `${message(result.reason)}. Check for devices again before adding them.`;
+        invalidateImportScan(key, check, result.reason.unconfirmed);
       }
       continue;
     }
@@ -1433,19 +1638,23 @@ async function importSelected() {
     }
     upsertDevices([...confirmed.values()]);
     added += confirmed.size;
+    const saving = new Set(key === mysa.id && Array.isArray(result.value?.pending_save) ?
+      result.value.pending_save.filter(id => requested.has(id) && !confirmed.has(id)) : []);
     for (const device of check.devices) {
       if (confirmed.has(device.id)) { device.added = true; check.selected.delete(device.id); }
+      if (saving.has(device.id)) { device.pairing_pending_save = true; delete device.pairing_unconfirmed; }
     }
-    if (confirmed.size !== requested.size) errors.push(`${name}: Roost could not confirm all selected devices. Check again before retrying.`);
     // Require fresh discovery for any unconfirmed selections after a success response.
     if (confirmed.size !== requested.size) {
-      check.error = errors.at(-1);
-      delete check.devices;
-      delete check.scanId;
-      check.selected.clear();
+      if (confirmed.size + saving.size !== requested.size) {
+        errors.push(`${name}: Roost could not confirm all selected devices. ${key === mysa.id ? 'Scan' : 'Check'} again before retrying.`);
+        check.error = errors.at(-1);
+      }
+      invalidateImportScan(key, check, result.value?.unconfirmed);
     }
   }
-  if (!errors.length) {
+  const pendingSave = activeChecks().includes(mysa.id) && current.checks.get(mysa.id)?.devices?.some(device => !device.added && device.pairing_pending_save);
+  if (!errors.length && !pendingSave) {
     closeWizard(false);
     if (location.hash === origin && page !== 'devices') navigate({page:'devices'});
     else render(true);
@@ -1456,8 +1665,8 @@ async function importSelected() {
   if (added) render();
   for (const {key} of entries) renderCheck(key);
   updateSelection();
-  text('wizard-error', `${added ? `Added ${count(added, 'device')}. ` : ''}${errors.join(' ')}`);
-  if (wizard.querySelector('[data-import]').disabled) (wizard.querySelector('[data-rescan], [data-scan]') || el('wizard-title')).focus();
+  text('wizard-error', [added && `Added ${count(added, 'device')}.`, pendingSave && 'HomeKit pairing confirmed. Retry the pending local save in the results.', ...errors].filter(Boolean).join(' '));
+  if (wizard.querySelector('[data-import]').disabled) (wizard.querySelector('[data-save-mysa], [data-rescan], [data-scan]') || el('wizard-title')).focus();
 }
 // Fragment routes keep reloads on the existing dashboard endpoint, including behind private proxies.
 const pages = ['home', 'devices', 'scenes', 'automations', 'settings'];
@@ -1539,7 +1748,14 @@ window.addEventListener('hashchange', restoreRoute);
 
 deviceDialog.addEventListener('cancel', event => {
   event.preventDefault();
-  if (!mutation) closeDeviceDialog();
+  cancelDeviceDialog();
+});
+deviceDialog.addEventListener('keydown', event => {
+  if (event.key === 'Escape' && deviceAction?.mode === 'forget') {
+    // This confirmation backs out one step; consume Escape before native dialog dismissal.
+    event.preventDefault();
+    cancelDeviceDialog();
+  }
 });
 deviceDialog.addEventListener('submit', event => {
   event.preventDefault();
@@ -1565,7 +1781,7 @@ wizard.addEventListener('change', ({target}) => {
     if (target.checked) {
       flow.included.add(source);
       scanSource(sourceFor(source));
-      if (source === kasa.id) readNetworks();
+      readNetworks();
     } else {
       flow.included.delete(source);
       flow.checks.delete(source);
@@ -1581,12 +1797,13 @@ wizard.addEventListener('change', ({target}) => {
     else flow.scope.delete(network);
     updatePickers();
     if (flow.networkError) readNetworks();
-    scanSource(kasa);
+    for (const source of sources) if (flow.included.has(source.id)) scanSource(source);
   } else if (select !== undefined) {
     const check = flow.checks.get(key);
-    if (target.checked && check.selected.size >= selectionLimit) {
+    const limit = key === mysa.id ? 4 : selectionLimit;
+    if (target.checked && check.selected.size >= limit) {
       target.checked = false;
-      text('wizard-error', `Select up to ${selectionLimit} devices per integration at a time.`);
+      text('wizard-error', `Select up to ${limit} devices for this integration at a time.`);
       return;
     }
     if (target.checked) check.selected.add(select);
@@ -1682,7 +1899,13 @@ document.addEventListener('click', event => {
   else if (has('editDevice')) openDeviceEditor();
   else if (has('manageDevice')) openDeviceDialog(dataset.manageDevice);
   else if (deviceAction && deviceDialog.contains(button)) {
-    if (has('cancelDevice') && !mutation) closeDeviceDialog();
+    if (has('cancelDevice') || has('cancelForgetMysa')) cancelDeviceDialog();
+    else if (has('checkMysa')) recoverMysaRemoval('check');
+    else if (has('mysaStatus')) recoverMysaRemoval('status');
+    else if (has('forgetMysa') && !mutation && deviceAction.mode === 'remove' && ['unconfirmed', 'still_paired'].includes(deviceAction.mysaRemoval)) {
+      deviceAction.mode = 'forget';
+      renderDeviceDialog();
+    }
     else if (has('checkDevice')) changeDevice(true);
     else if (has('editVirtualGroup') && owner() && deviceAction.mode === 'options' && isVirtual(deviceAction.target) && !mutation) {
       const id = deviceAction.target.id;
@@ -1696,7 +1919,8 @@ document.addEventListener('click', event => {
     }
     else if ((has('renameDevice') || has('removeDevice')) && deviceAction.mode === 'options' && !mutation) {
       deviceAction.mode = has('renameDevice') ? 'rename' : 'remove';
-      renderDeviceDialog();
+      if (deviceAction.mode === 'remove' && isMysa(deviceAction.target)) recoverMysaRemoval('status');
+      else renderDeviceDialog();
     }
   }
   else if (has('power')) control(button);
@@ -1712,6 +1936,7 @@ document.addEventListener('click', event => {
     if (source === kasa && flow.networkError) readNetworks();
     scanSource(source);
   }
+  else if (has('saveMysa')) saveMysaPairing(button);
   else if (has('import')) importSelected();
 });
 refresh();
