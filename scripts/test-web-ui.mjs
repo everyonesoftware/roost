@@ -31,7 +31,7 @@ test('the shared Add devices workflow pairs Mysa alongside Kasa and checks an un
   const scratch = await mkdtemp(join(tmpdir(), 'roost-mysa-ui-'));
   const password = 'disposable Mysa browser password';
   const endpoint = {address:'192.168.68.69', id:'C2:AA:BB:CC:DD:EE',port:57959,featureFlags:0};
-  const candidate = {endpoint, name:'Front Room Mysa', availableToPair:true};
+  const candidate = {endpoint, name:'Mysa-C2AABBCCDDEE', model:'Mysa-1234', availableToPair:true};
   const kasa = {key:'lamp', address:'192.168.68.88', kind:'switch', name:'Desk lamp', model:'Fixture plug', on:false};
   let server, pairs = 0, removals = 0, reads = 0, temperature = 19.5, online = true, paired = false;
   try {
@@ -57,9 +57,18 @@ test('the shared Add devices workflow pairs Mysa alongside Kasa and checks an un
       await click('#integration summary');
       await waitFor('#live-kasa [data-select]');
       await waitFor('#live-mysa [data-select]');
+      const discovery = '#live-mysa .result';
+      assert.match(await evaluate(`document.querySelector('${discovery}').innerText`), /Mysa thermostat · CCDDEE/);
+      assert.match(await evaluate(`document.querySelector('${discovery}').innerText`), /Mysa-1234/);
+      assert.doesNotMatch(await evaluate(`document.querySelector('${discovery}').innerText`), /192\.168\.68\.69/);
+      await evaluate(`document.querySelector('${discovery} summary').focus()`);
+      await key('Enter', 13);
+      assert.match(await evaluate(`document.querySelector('${discovery}').innerText`), /192\.168\.68\.69/);
+      assert.equal(pairs,0);
       await click('#live-kasa [data-select]');
       await click('#live-mysa [data-select]');
       await waitFor('#live-mysa input[type=password]:enabled');
+      await evaluate(`document.querySelector('#live-mysa [data-mysa-name]').value='Front Room Mysa'`);
       await evaluate(`document.querySelector('#live-mysa input[type=password]').value='135-79-246'`);
       await click('[data-import]');
       await waitFor('[data-manage-device][aria-label="Options for Front Room Mysa"]');
@@ -120,6 +129,11 @@ test('the shared Add devices workflow pairs Mysa alongside Kasa and checks an un
       await click('#integration summary');
       await click('#live-mysa [data-select]:enabled');
       await waitFor('#live-mysa [data-mysa-code]:enabled');
+      assert.equal(await evaluate(`[...document.querySelectorAll('#live-mysa .result input:enabled')].every(input => {
+        const {left,right} = input.getBoundingClientRect();
+        return left >= 0 && right <= innerWidth;
+      })`), true, 'Mysa inputs fit at phone width');
+      await evaluate(`document.querySelector('#live-mysa [data-mysa-name]').value='Front Room Mysa'`);
       await evaluate(`document.querySelector('#live-mysa [data-mysa-code]:enabled').value='135-79-246'`);
       await click('[data-import]');
       await click('[data-manage-device][aria-label="Options for Front Room Mysa"]');

@@ -15,7 +15,7 @@ const otherSource = "10.23.45.2";
 const id = "C2:AA:BB:CC:DD:EE";
 const port = 51311;
 const endpoint = { address: peer, port, id, featureFlags: 0 };
-const candidate = { endpoint, name: "Mysa-Fixture", availableToPair: true };
+const candidate = { endpoint, name: "Mysa-Fixture", model: "Mysa-1234", availableToPair: true };
 
 function inventory(): ReturnType<typeof networkInterfaces> {
   function entry(address: string) {

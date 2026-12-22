@@ -10,8 +10,8 @@ import type { MysaAdapter } from './mysa.js';
 
 const password = 'disposable fixture account password';
 const endpoint = {address:'192.168.68.69',port:57959,id:'C2:AA:BB:CC:DD:EE',featureFlags:0};
-const candidate = {endpoint,name:'Front Room fixture',availableToPair:true};
-const other = {...candidate, endpoint:{...endpoint,id:'C2:AA:BB:CC:DD:EF',address:'192.168.68.70'},name:'Other fixture'};
+const candidate = {endpoint,name:'Mysa-C2AABBCCDDEE',model:'Mysa-1234',availableToPair:true};
+const other = {...candidate, endpoint:{...endpoint,id:'C2:AA:BB:CC:DD:EF',address:'192.168.68.70'},name:'Mysa-C2AABBCCDDEF'};
 
 async function eventually(predicate: () => Promise<boolean>) {
   for (let i=0;i<60;i++) { if (await predicate()) return; await delay(25); }
@@ -26,7 +26,7 @@ test('Mysa enrollment is owner-only, persists separately from telemetry, and unp
   let discoveries=0, pairs=0, removals=0, failedReads=0, offline=false, temperature=19.5;
   const pairing = {key:'fixture-admin-key'};
   const adapter:MysaAdapter = {
-    async discover() { discoveries++; return [candidate,other]; },
+    async discover() { return ++discoveries % 2 ? [candidate,other] : [other,candidate]; },
     async verify(pick) { return pick; },
     async pair(target,code) { assert.deepEqual(target,endpoint); assert.equal(code,'135-79-246'); pairs++; return pairing; },
     async read(target,keys) {
@@ -50,17 +50,24 @@ test('Mysa enrollment is owner-only, persists separately from telemetry, and unp
   assert.equal((await request('integrations/mysa/discover','POST',undefined,{})).status,401);
   assert.equal((await request('integrations/mysa/discover','POST',member,{})).status,403);
   assert.equal(discoveries,0);
-  const scan = async () => {
-    const response = await request('integrations/mysa/discover','POST',token,{});
+  const scan = async (origin = true) => {
+    const response = await request('integrations/mysa/discover','POST',token,{},origin);
     assert.equal(response.status,200);
     const text = await response.text();
-    assert.doesNotMatch(text,/192\.168\.68|C2:AA/);
+    assert.doesNotMatch(text,/C2:AA|C2AABBCC|57959/);
+    if (!origin) assert.doesNotMatch(text,/192\.168\.68/);
     return JSON.parse(text);
   };
-  const old = await scan(), fresh = await scan();
+  const old = await scan(false), fresh = await scan();
   assert.equal(fresh.devices.length,2);
-  const id = fresh.devices.find((device:{name:string})=>device.name===candidate.name).id;
-  const body = {scan_id:fresh.scan_id,devices:[{id,pin:'135-79-246',room:'Unassigned'}]};
+  assert.deepEqual(fresh.devices.map(({name,model,local_ip}:Record<string,string>)=>({name,model,local_ip})),[
+    {name:'Mysa thermostat · CCDDEF',model:'Mysa-1234',local_ip:other.endpoint.address},
+    {name:'Mysa thermostat · CCDDEE',model:'Mysa-1234',local_ip:endpoint.address},
+  ]);
+  assert.deepEqual(old.devices.map(({id,name}:Record<string,string>)=>[id,name]),fresh.devices.toReversed().map(({id,name}:Record<string,string>)=>[id,name]));
+  const id = fresh.devices[1].id;
+  const body = {scan_id:fresh.scan_id,devices:[{id,pin:'135-79-246',room:'Unassigned',name:' Office Mysa '}]};
+  assert.equal((await request('integrations/mysa/import','POST',token,{...body,devices:[{...body.devices[0],name:'é'.repeat(61)}]})).status,422);
   assert.equal((await request('integrations/mysa/import','POST',token,{...body,scan_id:old.scan_id})).status,409);
   assert.equal((await request('integrations/mysa/import','POST',token,body,false)).status,403);
   assert.equal(pairs,0);
@@ -71,6 +78,8 @@ test('Mysa enrollment is owner-only, persists separately from telemetry, and unp
   const devices = async () => (await request('devices','GET',token)).json();
   await eventually(async()=> (await devices())[0]?.temperature_c===19.5);
   assert.equal((await devices()).length,1);
+  assert.equal((await devices())[0].name,'Office Mysa');
+  assert.equal((await devices())[0].model,'Mysa-1234');
   // Both household polling and readback are independent of the pairing browser.
   offline = true;
   await eventually(async()=> failedReads > 0 && (await devices())[0]?.reachable===false);
@@ -100,6 +109,7 @@ test('Mysa enrollment is owner-only, persists separately from telemetry, and unp
   assert.deepEqual(await (await request(recovery,'POST',token,{id,action:'status'})).json(),{status:'unconfirmed'});
   assert.deepEqual(await (await request(recovery,'POST',token,{id,action:'check'})).json(),{status:'still_paired'});
   const pending = (await devices())[0];
+  assert.equal(pending.name,'Office Mysa');
   assert.equal(pending.reachable,false);
   assert.equal(pending.temperature_c,before.temperature_c);
   assert.equal(removals,1);

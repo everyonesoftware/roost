@@ -1423,8 +1423,9 @@ function candidateRows(key, check) {
     const guidance = selectable ? 'This thermostat is available to pair. Select it and enter its setup code to try again.' :
       'Make sure the thermostat is online and scan again. You can retry only when it is available to pair.';
     return `<div class="result"><label><input type="checkbox" data-check="${key}" data-select="${escape(device.id)}"${check.selected.has(device.id) ? ' checked' : ''}${!selectable || flow.busy ? ' disabled' : ''}><span><strong>${escape(device.name)}</strong><small>${escape([device.outlet ? `Outlet ${device.outlet}` : kind(device), !device.outlet && device.model, device.outlet && typeof device.on === 'boolean' && (device.on ? 'On' : 'Off'), status].filter(Boolean).join(' · '))}</small>${pending ? `<small>${guidance}</small>` : ''}</span></label>
+      ${key === mysa.id && mayEnterMysaCode && device.local_ip ? `<details class="mysa-discovery-details"><summary aria-label="Details for ${escape(device.name)}">Details</summary><small>Local IP: <code>${escape(device.local_ip)}</code></small><small>Match this IP to the Wi-Fi MAC in your router, then check Thermostat Info in the Mysa app.</small></details>` : ''}
       ${saving && mayEnterMysaCode ? `<button type="button" class="link" data-save-mysa="${escape(device.id)}" aria-label="Retry local save for ${escape(device.name)}">Retry local save</button>` : ''}
-      ${key === mysa.id && selectable ? `<div data-mysa-code-row hidden><label>HomeKit setup code for ${escape(device.name)}<input type="password" data-mysa-code="${escape(device.id)}" inputmode="numeric" autocomplete="off" spellcheck="false" maxlength="10" disabled></label></div>` : ''}</div>`;
+      ${key === mysa.id && selectable ? `<div data-mysa-code-row hidden><label>Device name (optional)<input type="text" data-mysa-name="${escape(device.id)}" aria-label="Device name for ${escape(device.name)} (optional)" maxlength="120" placeholder="${escape(device.name)}" disabled></label><label>HomeKit setup code for ${escape(device.name)}<input type="password" data-mysa-code="${escape(device.id)}" inputmode="numeric" autocomplete="off" spellcheck="false" maxlength="10" disabled></label></div>` : ''}</div>`;
   };
   const groups = new Map();
   for (const device of check.devices) {
@@ -1469,11 +1470,11 @@ function updateSelection() {
     input.disabled = !!flowLocked() || !candidateSelectable(key, check, device);
     input.checked = check?.selected.has(input.dataset.select) ?? false;
   }
-  for (const input of wizard.querySelectorAll('[data-mysa-code]')) {
-    const selected = !!flow.checks.get(mysa.id)?.selected.has(input.dataset.mysaCode);
+  for (const input of wizard.querySelectorAll('[data-mysa-code], [data-mysa-name]')) {
+    const selected = !!flow.checks.get(mysa.id)?.selected.has(input.dataset.mysaCode ?? input.dataset.mysaName);
     input.closest('[data-mysa-code-row]').hidden = !selected;
     input.disabled = !!flowLocked() || !selected;
-    if (!selected) input.value = '';
+    if (!selected && input.hasAttribute('data-mysa-code')) input.value = '';
   }
   wizard.setAttribute('closedby', flowLocked() ? 'none' : 'closerequest');
   button.textContent = flow.busy === 'save' ? 'Saving pairing…' : flow.busy ? 'Adding devices…' : total ? `Add ${count(total, 'device')}` : 'Add devices';
@@ -1590,6 +1591,17 @@ async function importSelected() {
   const current = flow;
   if (!owner() || !current || flowLocked()) return;
   const origin = location.hash;
+  const names = new Map();
+  for (const field of wizard.querySelectorAll('[data-mysa-name]:enabled')) {
+    const name = field.value.trim();
+    if (!name) continue;
+    if (new TextEncoder().encode(name).length > 120 || /[\p{Cc}\p{Cs}]/u.test(name)) {
+      text('wizard-error', 'Use a device name up to 120 UTF-8 bytes without control characters.');
+      field.focus();
+      return;
+    }
+    names.set(field.dataset.mysaName,name);
+  }
   const codes = new Map();
   for (const field of wizard.querySelectorAll('[data-mysa-code]:enabled')) {
     if (!/^(?:\d{8}|\d{3}-\d{2}-\d{3})$/.test(field.value)) {
@@ -1602,7 +1614,7 @@ async function importSelected() {
   const entries = activeChecks().flatMap(key => {
     const check = current.checks.get(key);
     if (!check?.scanId || !check.selected.size) return [];
-    const devices = check.devices.filter(device => check.selected.has(device.id) && candidateSelectable(key, check, device)).map(({id}) => ({id, room:'Unassigned', ...(key === mysa.id && {pin:codes.get(id)})}));
+    const devices = check.devices.filter(device => check.selected.has(device.id) && candidateSelectable(key, check, device)).map(({id}) => ({id, room:'Unassigned', ...(key === mysa.id && {pin:codes.get(id), name:names.get(id)})}));
     return devices.length ? [{key, check, payload:{scan_id:check.scanId, devices}}] : [];
   });
   if (!entries.length) return;

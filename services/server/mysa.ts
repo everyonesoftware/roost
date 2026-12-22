@@ -9,7 +9,7 @@ import type { PairingData } from "hap-controller/lib/protocol/pairing-protocol.j
 import { KasaNetworkSelection, maxKasaNetworks } from "./kasa.js";
 
 export type MysaEndpoint = { address: string; port: number; id: string; featureFlags: number };
-export type MysaCandidate = { endpoint: MysaEndpoint; name: string; availableToPair: boolean };
+export type MysaCandidate = { endpoint: MysaEndpoint; name: string; model?: string; availableToPair: boolean };
 export type MysaPairing = Record<string, string>;
 export type MysaReading = { temperatureC: number; humidityPercent: number | null };
 export interface MysaAdapter {
@@ -127,8 +127,10 @@ function serviceAdvertisements(address: string, records: DnsRecord[]): Advertise
     const id = txt.get("id");
     const status = byte(txt.get("sf"));
     const featureFlags = byte(txt.get("ff"));
-    if (txt.get("ci") !== "9" || !/^Mysa(?:-|$)/i.test(txt.get("md") ?? "") || !id || !accessoryId.test(id) || status === undefined || featureFlags === undefined) continue;
-    results.push({ endpoint: { address, port: srv.port, id: id.toUpperCase(), featureFlags }, name, status, availableToPair: (status & 1) !== 0 });
+    const model = txt.get("md") ?? "";
+    if (txt.get("ci") !== "9" || !/^Mysa(?:-|$)/i.test(model) || !id || !accessoryId.test(id) || status === undefined || featureFlags === undefined) continue;
+    results.push({ endpoint: { address, port: srv.port, id: id.toUpperCase(), featureFlags }, name,
+      ...(safeName(model) && {model}), status, availableToPair: (status & 1) !== 0 });
   }
   return results;
 }
@@ -459,10 +461,10 @@ export function createMysaTransport({ inventory = networkInterfaces, openUdp = (
   type Verification = { expires: number; used: boolean };
   type AdvertisementEvidence = { key: string; status: number; verification?: Verification };
   const evidence = new WeakMap<MysaEndpoint, AdvertisementEvidence>();
-  function expose({ endpoint, name, availableToPair, status }: Advertisement, verification?: Verification): MysaCandidate {
+  function expose({ endpoint, name, model, availableToPair, status }: Advertisement, verification?: Verification): MysaCandidate {
     const copy = { ...endpoint };
     evidence.set(copy, { key: endpointKey(endpoint), status, verification });
-    return { endpoint: copy, name, availableToPair };
+    return { endpoint: copy, name, ...(model && {model}), availableToPair };
   }
   function localNetworks() {
     const current = inventory();

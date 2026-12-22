@@ -11,11 +11,18 @@ const retryLife = 60_000;
 const maxDevices = 4;
 const idFor = (endpoint: MysaEndpoint) => 'mysa.' + createHash('sha256').update(endpoint.id.toUpperCase()).digest('hex').slice(0, 32);
 const equalEndpoint = (a: MysaEndpoint, b: MysaEndpoint) => a.id === b.id && a.address === b.address && a.port === b.port && a.featureFlags === b.featureFlags;
-const cleanName = (value: string) => {
-  const name = value.trim();
-  // Default names derived from the accessory identifier would expose the hardware ID.
-  return name && Buffer.byteLength(name) <= 120 && !/[\p{Cc}\p{Cs}]/u.test(name) && !/^mysa(?:[- ](?:[a-f0-9:-]{6,}|\d+))?$/i.test(name) ? name : 'Mysa thermostat';
-};
+const validName = (name: string) => !!name && Buffer.byteLength(name) <= 120 && !/[\p{Cc}\p{Cs}]/u.test(name);
+const genericName = 'Mysa thermostat';
+const compactId = (value: string) => value.replace(/[:\s-]/g,'').toUpperCase();
+const containsId = (value: string, candidate: MysaCandidate) => compactId(value).includes(compactId(candidate.endpoint.id));
+function discoveryName(candidate: MysaCandidate) {
+  const name = candidate.name.trim();
+  // Keep a stable suffix, but do not echo a factory name containing a full hardware ID.
+  return validName(name) && !containsId(name,candidate) && !/^mysa(?:[- ](?:[a-f0-9:-]{6,}|\d+))?$/i.test(name)
+    ? name : `${genericName} · ${compactId(candidate.endpoint.id).slice(-6)}`;
+}
+const discoveryModel = (candidate:MysaCandidate) => candidate.model && validName(candidate.model) && !containsId(candidate.model,candidate)
+  ? candidate.model : 'HomeKit';
 type Profile = { id: number; role: string };
 export type MysaDevice = { id: string; name: string; provider: 'mysa'; kind: 'thermostat'; model: string;
   simulated: false; room: string; reachable: boolean; temperature_c?: number; humidity_percent?: number | null; last_seen_at?: string };
@@ -140,9 +147,12 @@ export function mysaHome(db: DatabaseSync, adapter: MysaAdapter, { blocked, loca
     if (profile.role !== 'owner') throw new Problem(403,'Only the owner can discover, pair, or unpair Mysa thermostats');
     if (stopped()) throw new Problem(503,'Roost is not available for Mysa operations');
   };
-  const requirePrivateWrite = (req: Request) => {
+  const isPrivateRequest = (req: Request) => {
     const url = new URL(req.url);
-    if (req.headers.get('origin') !== url.origin || (url.protocol !== 'https:' && url.origin !== localOrigin)) {
+    return req.headers.get('origin') === url.origin && (url.protocol === 'https:' || url.origin === localOrigin);
+  };
+  const requirePrivateWrite = (req: Request) => {
+    if (!isPrivateRequest(req)) {
       throw new Problem(403,'Pair or unpair Mysa from the direct Roost listener or configured HTTPS dashboard');
     }
   };
@@ -266,11 +276,14 @@ export function mysaHome(db: DatabaseSync, adapter: MysaAdapter, { blocked, loca
         const pending = new Map(pendingPairs.all().map(row=>{
           const save = row.phase === 'paired';
           const receipt = row.body ? unpack(row.body) : null;
-          return [String(row.id), {name:cleanName((save ? receipt?.device?.name : receipt?.name) ?? ''),
+          const name = (save ? receipt?.device?.name : receipt?.name) ?? '';
+          return [String(row.id), {name:validName(name) ? name : genericName,
             flags:save ? {pairing_pending_save:true} : {pairing_unconfirmed:true}}];
         }));
-        const devices = [...candidates].map(([id,candidate],index) => ({id,
-          name:getDevice(id)?.name ?? (cleanName(candidate.name) === 'Mysa thermostat' ? `Mysa thermostat ${index + 1}` : cleanName(candidate.name)), model:'HomeKit', kind:'thermostat',
+        const showLocalIp = isPrivateRequest(req);
+        const devices = [...candidates].map(([id,candidate]) => ({id,
+          name:getDevice(id)?.name ?? pending.get(id)?.name ?? discoveryName(candidate), model:discoveryModel(candidate), kind:'thermostat',
+          ...(showLocalIp && {local_ip:candidate.endpoint.address}),
           added:!!binding.get(id), pairable:candidate.availableToPair && !pending.get(id)?.flags.pairing_pending_save,
           ...pending.get(id)?.flags}));
         for (const [id,{name,flags}] of pending) {
@@ -287,13 +300,15 @@ export function mysaHome(db: DatabaseSync, adapter: MysaAdapter, { blocked, loca
     if (!Array.isArray(devices) || devices.length < 1 || devices.length > maxDevices) throw new Problem(422,'Select one to four Mysa thermostats');
     const picks = devices.map((pick:unknown) => {
       if (!pick || typeof pick !== 'object') throw new Problem(422,'Invalid Mysa selection');
-      const {id,pin,room,...extra} = pick as Record<string,unknown>;
+      const {id,pin,room,name,...extra} = pick as Record<string,unknown>;
       if (typeof id !== 'string' || !physical.test(id) || typeof pin !== 'string' || (room !== undefined && room !== 'Unassigned') || Object.keys(extra).length) {
         throw new Problem(422,'Select a discovered Mysa and enter its setup code');
       }
       const code = /^\d{8}$/.test(pin) ? pin.replace(/^(\d{3})(\d{2})(\d{3})$/,'$1-$2-$3') : pin;
       if (!/^\d{3}-\d{2}-\d{3}$/.test(code)) throw new Problem(422,'Enter the eight-digit HomeKit setup code for every selection');
-      return {id,code};
+      const label = typeof name === 'string' ? name.trim() : undefined;
+      if (name !== undefined && (!label || !validName(label))) throw new Problem(422,'Use a device name up to 120 UTF-8 bytes without control characters');
+      return {id,code,label};
     });
     if (new Set(picks.map(pick=>pick.id)).size !== picks.length) throw new Problem(422,'Each Mysa can only be selected once');
     const scan = scans.get(profile.id);
@@ -304,14 +319,17 @@ export function mysaHome(db: DatabaseSync, adapter: MysaAdapter, { blocked, loca
     scans.delete(profile.id);
     extendDeadline();
     for (const {id} of picks) operations.add(id);
-    const added = await Promise.all(picks.map(async ({id,code}):Promise<MysaDevice | 'pending_save' | null> => {
+    const added = await Promise.all(picks.map(async ({id,code,label}):Promise<MysaDevice | 'pending_save' | null> => {
       const selected = scan.candidates.get(id)!;
       try {
         const current = await adapter.verify(selected);
         if (!current?.availableToPair || !equalEndpoint(current.endpoint,selected.endpoint) || scans.has(profile.id)) return null;
         await verifyOwner();
         if (scans.has(profile.id) || discovery.has(profile.id)) return null;
-        const device: MysaDevice = {id, name:cleanName(selected.name), provider:'mysa', kind:'thermostat', model:'HomeKit',
+        const previous = savedAttempt.get(id);
+        const priorName = previous?.phase === 'pairing' && previous.body ? unpack(previous.body)?.name : undefined;
+        const device: MysaDevice = {id, name:label ?? (validName(priorName ?? '') ? priorName : discoveryName(selected)),
+          provider:'mysa', kind:'thermostat', model:discoveryModel(current),
           simulated:false, room:'Unassigned', reachable:false};
         journal(id,'pairing',{name:device.name});
         const confirm = (pairing:MysaPairing) => journal(id,'paired',{device,binding:{endpoint:selected.endpoint,pairing}} satisfies Receipt);
