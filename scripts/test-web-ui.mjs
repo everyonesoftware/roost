@@ -27,6 +27,118 @@ const paths = new Map([['/', 'html'], ['/accounts.css', 'css'], ['/accounts.js',
 const expectedVersion = process.env.ROOST_BUILD_VERSION || 'Development build';
 const device = {id: 'test-plug', provider: 'kasa', name: '<Desk & lamp>', kind: 'plug', model: 'Test model', simulated: false, on: false, last_seen_at: '2026-12-16T16:00:00.000Z'};
 
+test('Daikin uses shared LAN discovery and stays read-only after enrollment', {timeout:40_000}, async () => {
+  const scratch = await mkdtemp(join(tmpdir(), 'roost-daikin-ui-'));
+  const password = 'disposable Daikin browser password';
+  const network = {id:'iot', name:'IoT LAN', subnet:'192.168.1.0/24'};
+  const endpoint = {address:'192.168.1.40', key:'021234567890', name:'Fixture Daikin'};
+  const lamp = {address:'192.168.1.41', key:'lamp', name:'Fixture Kasa', kind:'switch', model:'Fixture plug', on:false};
+  const kasaScans = [], daikinScans = [], requests = [];
+  let server, online = true;
+  try {
+    server = await startServer({dbPath:join(scratch, 'private', 'roost.sqlite'), port:0, daikinPollMs:100, daikinAdapter:{
+      listNetworks:() => [network],
+      async discover(ids) { daikinScans.push(ids ?? []); return [endpoint]; },
+      async read(address, expectedKey) {
+        assert.equal(address, endpoint.address);
+        assert.equal(expectedKey, endpoint.key);
+        if (!online) throw new Error('Fixture disconnected');
+        return {...endpoint, temperature_c:21.5, outdoor_temperature_c:8, setpoint_c:22, power_on:true, reported_mode:'heat'};
+      },
+    }, kasaAdapter:{
+      listNetworks:() => [network],
+      async discover(address, ids) { assert.equal(address, undefined); kasaScans.push(ids ?? []); return [lamp]; },
+      async read() { return lamp; },
+    }});
+    await withBrowser(join(scratch, 'browser'), async ({send, evaluate, until, waitFor, click, key, onEvent}) => {
+      onEvent('Network.requestWillBeSent', ({request}) => {
+        if (request.url.startsWith(`${server.url}/api/v1/`)) requests.push([request.method, new URL(request.url).pathname]);
+      });
+      assert.ifError((await send('Network.enable')).error);
+      await send('Page.navigate', {url:server.url});
+      await waitFor('#auth-form');
+      await evaluate(`(() => { const form = document.querySelector('#auth-form'); form.elements.username.value='daikin-owner'; form.elements.password.value=${JSON.stringify(password)}; form.requestSubmit(); })()`);
+      await click('[data-page=devices]');
+      await waitFor('[data-open][aria-disabled=false]');
+      await click('[data-open]');
+      await click('#integration summary');
+      assert.equal(await evaluate('!!document.querySelector("[data-source=daikin]")'), true, 'Daikin is offered on the Daikin-enabled listener');
+      await click('[data-source=daikin]');
+      await click('[data-source=kasa]');
+      await click('#integration summary');
+      await waitFor('#live-daikin [data-select]:enabled');
+      await waitFor('#live-kasa [data-select]:enabled');
+      await click('#network summary');
+      await click('[data-network=iot]');
+      await click('#network summary');
+      await waitFor('#live-daikin [data-select]:enabled');
+      await waitFor('#live-kasa [data-select]:enabled');
+      assert.deepEqual(daikinScans, [[], ['iot']]);
+      assert.deepEqual(kasaScans, [[], ['iot']]);
+      const details = '#live-daikin summary';
+      await waitFor(details);
+      await evaluate(`document.querySelector('${details}').focus()`);
+      await key('Enter', 13);
+      assert.match(await evaluate('document.querySelector("#live-daikin .result").innerText'), /Local IP: 192\.168\.1\.40/);
+      assert.equal(await evaluate('!!document.querySelector("#live-daikin input[type=password]")'), false);
+      await click('#live-daikin [data-select]');
+      await click('#live-kasa [data-select]');
+      await click('[data-import]:enabled');
+
+      const row = '[data-device-detail][aria-label="Fixture Daikin"]';
+      const reported = (selector = row) => evaluate(`document.querySelector(${JSON.stringify(`${selector} [data-reported]`)})?.textContent ?? ''`);
+      const assertReadings = value => assert.match(value, /Room: .*21\.5 °C.*Outdoor: .*8\.0 °C.*Setpoint: .*22\.0 °C.*Power setting: On.*Mode: heat.*Last reported \S/i);
+      await waitFor(row);
+      await waitFor('[data-power][aria-label*="Fixture Kasa"]');
+      assertReadings(await reported());
+      assert.equal(await evaluate(`!!document.querySelector('${row}').closest('.item').querySelector('[data-power], [data-refresh-device]')`), false);
+      online = false;
+      await until('Daikin preserves values and marks a failed poll stale', async () => (await reported()).includes('stale'));
+      const stale = await reported();
+      assertReadings(stale);
+      await click('[data-page=home]');
+      await waitFor(row);
+      assert.equal(await reported(), stale);
+      await click(row);
+      await waitFor('.device-current [data-reported]');
+      assert.equal(await reported('.device-current'), stale);
+      assert.equal(await evaluate('!!document.querySelector("#view [data-power], #view [data-refresh-device], #device-history-title")'), false);
+      assert.doesNotMatch(await evaluate('document.querySelector("#view").innerText'), /192\.168\.1\.40/);
+      const stamp = value => value.match(/Last reported .+/)?.[0];
+      online = true;
+      const fresh = await until('Daikin recovers with a new observation timestamp', async () => {
+        const value = await reported('.device-current');
+        return value && !value.includes('stale') && stamp(value) !== stamp(stale) && value;
+      });
+      assertReadings(fresh);
+      await evaluate('window.daikinReading = document.querySelector(".device-current [data-reported]")');
+      await until('The same Daikin reading node gets a later observation timestamp', async () => {
+        const value = await reported('.device-current');
+        return stamp(value) && stamp(value) !== stamp(fresh) && evaluate('window.daikinReading === document.querySelector(".device-current [data-reported]")');
+      });
+
+      const id = await evaluate('document.querySelector(".device-current [data-reported]").dataset.reported');
+      await click('[data-edit-device][aria-disabled=false]');
+      await waitFor('#device-room');
+      await evaluate('document.querySelector("#device-room").value = "Office"');
+      await click('[data-confirm-device]');
+      await until('Daikin room edit appears on the detail page', () => evaluate('!document.querySelector("#device-dialog").open && document.querySelector("[data-device-facts]").innerText.includes("Office")'));
+      await click('[data-page=devices]');
+      await click('[data-manage-device][aria-label="Options for Fixture Daikin"][aria-disabled=false]');
+      await click('[data-remove-device]');
+      await click('[data-confirm-device]');
+      await until('Only the selected Daikin enrollment is removed', () => evaluate(`!document.querySelector('#device-dialog').open && !document.querySelector('${row}') && document.querySelector('#view').innerText.includes('Fixture Kasa')`));
+      const devicePath = `/api/v1/devices/${encodeURIComponent(id)}`;
+      assert.deepEqual(requests.filter(([, path]) => path === devicePath || path.startsWith(`${devicePath}/`)), [
+        ['PUT', `${devicePath}/metadata`], ['GET', `${devicePath}/metadata`], ['DELETE', devicePath],
+      ], 'Only metadata writes and readback and local removal; no history, refresh, or command request');
+    });
+  } finally {
+    await server?.close();
+    await rm(scratch, {recursive:true, force:true, maxRetries:10, retryDelay:100});
+  }
+});
+
 test('the shared Add devices workflow pairs Mysa alongside Kasa and checks an unconfirmed unpair', {timeout:45_000}, async () => {
   const scratch = await mkdtemp(join(tmpdir(), 'roost-mysa-ui-'));
   const password = 'disposable Mysa browser password';
@@ -732,7 +844,7 @@ test('owner discovers and imports Kasa devices without retired integration reque
     await click('[data-open]');
     assert.equal(await evaluate(visible('#local-options')), 0);
     await click('#integration summary');
-    assert.deepEqual(await evaluate('[...document.querySelectorAll("[data-source]")].map(input => input.dataset.source)'), ['kasa'], 'The dashboard does not offer Mysa on a listener without HomeKit support');
+    assert.deepEqual(await evaluate('[...document.querySelectorAll("[data-source]")].map(input => input.dataset.source)'), ['kasa'], 'Mysa and Daikin require their server capability markers');
     assert.equal(await evaluate('/SmartThings|personal access token/i.test(document.querySelector("#wizard").innerText)'), false);
     await evaluate(`document.querySelector('[data-source=kasa]').focus()`);
     await key(' ', 32);
@@ -1399,11 +1511,12 @@ async function withBrowser(scratch, run, flags = []) {
     socket = new WebSocket(target.webSocketDebuggerUrl);
     await once(socket, 'open');
     let next = 0;
-    const pending = new Map();
+    const pending = new Map(), listeners = new Map();
     socket.addEventListener('message', event => {
       const message = JSON.parse(event.data);
       pending.get(message.id)?.(message);
       pending.delete(message.id);
+      listeners.get(message.method)?.(message.params);
     });
     const send = (method, params) => new Promise(resolve => {
       pending.set(++next, resolve);
@@ -1425,7 +1538,7 @@ async function withBrowser(scratch, run, flags = []) {
         assert.ifError(reply.error);
       }
     };
-    await run({send, until, evaluate, visible, waitFor, click, text, key});
+    await run({send, until, evaluate, visible, waitFor, click, text, key, onEvent:(method, listener) => listeners.set(method, listener)});
   } finally {
     socket?.close();
     if (browser.exitCode === null && browser.pid) { const exited = once(browser, 'exit'); browser.kill(); await exited; }

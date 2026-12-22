@@ -16,6 +16,8 @@ import { kasaHome } from './kasa-home.js';
 import { automationHome } from './automation-home.js';
 import { createMysaAdapter, type MysaAdapter } from './mysa.js';
 import { mysaHome } from './mysa-home.js';
+import { createDaikinAdapter, type DaikinAdapter } from './daikin.js';
+import { daikinHome } from './daikin-home.js';
 import { listenerPort } from './port.js';
 import { allowedUrls, allowedUrlsPath, configuredOrigins } from './origins.js';
 import { logsPath, operationalLogs, type RecordOperationalLog } from './operational-logs.js';
@@ -83,14 +85,15 @@ async function send(out:ServerResponse, method:string|undefined, response:Respon
   out.end(method==='HEAD'?undefined:body);
 }
 
-export async function startServer({dbPath,port,origins=[],kasaAdapter=createKasaAdapter(),mysaAdapter=createMysaAdapter(),mysaPollMs,windowsServiceOwnerSetup=false,maintenance}: {
-  dbPath:string;port:number;origins?:readonly URL[];kasaAdapter?:KasaAdapter;mysaAdapter?:MysaAdapter;mysaPollMs?:number;windowsServiceOwnerSetup?:boolean;maintenance?:()=>boolean
+export async function startServer({dbPath,port,origins=[],kasaAdapter=createKasaAdapter(),mysaAdapter=createMysaAdapter(),mysaPollMs,daikinAdapter=createDaikinAdapter(),daikinPollMs,windowsServiceOwnerSetup=false,maintenance}: {
+  dbPath:string;port:number;origins?:readonly URL[];kasaAdapter?:KasaAdapter;mysaAdapter?:MysaAdapter;mysaPollMs?:number;
+  daikinAdapter?:DaikinAdapter;daikinPollMs?:number;windowsServiceOwnerSetup?:boolean;maintenance?:()=>boolean
 }) {
   const configured=new Map(origins.map(origin=>[origin.host,origin]));
   let byHost=(host: string)=>configured.get(host);
   const files=assets();
   const index=files.get('/')!;
-  index.body=index.body.replace('</head>','<meta name="roost-mysa" content="homekit"><meta name="roost-logs" content="available"></head>');
+  index.body=index.body.replace('</head>','<meta name="roost-mysa" content="homekit"><meta name="roost-daikin" content="lan"><meta name="roost-logs" content="available"></head>');
   let held=false;
   const maintenanceActive=()=>{
     let blocked=true; // An indeterminate hold must not admit traffic or polling.
@@ -99,6 +102,7 @@ export async function startServer({dbPath,port,origins=[],kasaAdapter=createKasa
       automations?.invalidate();
       kasa?.suspend();
       mysa?.suspend();
+      daikin?.suspend();
     } else if (!blocked && held) kasa?.resume();
     held=blocked;
     return blocked;
@@ -108,6 +112,7 @@ export async function startServer({dbPath,port,origins=[],kasaAdapter=createKasa
   let authDb:DatabaseSync|undefined;
   let kasa:ReturnType<typeof kasaHome>|undefined;
   let mysa:ReturnType<typeof mysaHome>|undefined;
+  let daikin:ReturnType<typeof daikinHome>|undefined;
   let automations:ReturnType<typeof automationHome>|undefined;
   let historySweep:NodeJS.Timeout|undefined;
   let recordLog:RecordOperationalLog|undefined;
@@ -147,10 +152,12 @@ export async function startServer({dbPath,port,origins=[],kasaAdapter=createKasa
   const shutdown=async()=>{
     clearInterval(historySweep);
     const endingMysa=mysa?.stop();
+    const endingDaikin=daikin?.stop();
     const ending=automations?.stop();
     await kasa?.stop();
     await ending;
     await endingMysa;
+    await endingDaikin;
     if(server.listening) await new Promise<void>((done,reject)=>server.close(e=>e?reject(e):done()));
     if(authDb?.isOpen)authDb.close();
     if(db.isOpen)db.close();
@@ -200,6 +207,7 @@ export async function startServer({dbPath,port,origins=[],kasaAdapter=createKasa
     const unavailable=(id: string)=>automations?.invalidate(id);
     const localKasa=kasa=kasaHome(db,kasaAdapter,history,maintenance ? maintenanceActive : undefined,unavailable,logs.record);
     const localMysa=mysa=mysaHome(db,mysaAdapter,{blocked:maintenanceActive,localOrigin:localOrigin.origin,pollMs:mysaPollMs,recordLog:logs.record});
+    const localDaikin=daikin=daikinHome(db,daikinAdapter,maintenanceActive,daikinPollMs);
     const localAutomations=automations=automationHome(db, {
       recordLog:logs.record,
       blocked:maintenanceActive,
@@ -226,10 +234,12 @@ export async function startServer({dbPath,port,origins=[],kasaAdapter=createKasa
       const recheck=()=>auth.session(req);
       const mysaResponse=await localMysa.route(req,path,session,recheck,extendMysaDeadline);
       if(mysaResponse)return mysaResponse;
+      const daikinResponse=await localDaikin.route(req,path,session,recheck);
+      if(daikinResponse)return daikinResponse;
       const managementResponse=await routeDeviceManagement(db,req,path,session,{
         recheck, blocked:maintenanceActive, pruneAutomation:localAutomations.pruneDevice,
         changeVirtualDevice:localAutomations.changeVirtualDevice,
-        prepareRemoval:localKasa.prepareRemoval, history,
+        prepareRemoval:(id,provider)=>provider==='daikin' ? localDaikin.prepareRemoval(id) : localKasa.prepareRemoval(id), history,
       });
       if(managementResponse)return managementResponse;
       const automationResponse=await localAutomations.route(req,path,session,recheck);

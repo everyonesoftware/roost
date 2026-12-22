@@ -324,12 +324,13 @@ function decodeId(segment: string): string {
   }
 }
 
-function enrolledDevice(db: DatabaseSync, id: string, switchesOnly = false, allowMysa = false): Device {
+function enrolledDevice(db: DatabaseSync, id: string, climate: 'none' | 'daikin' | 'all' = 'none'): Device {
   const device = read<Device>(db, 'device', id);
-  if (allowMysa && device?.id === id && device.simulated === false && device.provider === 'mysa' &&
+  if (climate === 'all' && device?.id === id && device.simulated === false && device.provider === 'mysa' &&
       db.prepare('SELECT 1 FROM mysa_bindings WHERE id=?').get(id)) return device;
-  if (device?.id !== id || device.simulated !== false || device.provider !== 'kasa' ||
-    (switchesOnly && device.kind !== 'switch') ||
+  if (climate !== 'none' && device?.id === id && device.simulated === false && device.provider === 'daikin' && device.kind === 'thermostat' &&
+      db.prepare("SELECT 1 FROM records WHERE kind='daikin-binding' AND id=?").get(id)) return device;
+  if (device?.id !== id || device.simulated !== false || device.provider !== 'kasa' || device.kind !== 'switch' ||
     !db.prepare("SELECT 1 FROM records WHERE kind='kasa-binding' AND id=?").get(id)) throw notFound();
   return device;
 }
@@ -348,7 +349,7 @@ const deviceIcons = ['default', 'switch', 'plug', 'bulb', 'tree'];
 export async function routeDeviceManagement(db: DatabaseSync, req: Request, path: string, session: {id: number; role: string}, options: {
   recheck: () => Promise<{id: number; role: string}>;
   blocked: () => boolean;
-  prepareRemoval: (id: string) => () => void;
+  prepareRemoval: (id: string, provider: string) => () => void;
   pruneAutomation: (id: string) => () => void;
   changeVirtualDevice: (id: string, name: string | null) => unknown;
   history: DeviceHistory;
@@ -361,7 +362,7 @@ export async function routeDeviceManagement(db: DatabaseSync, req: Request, path
   if (retiredDeviceId.test(id)) throw notFound();
   if (match[2] === '/refresh' || (!match[2] && req.method !== 'DELETE')) return null;
   if (match[2] === '/history') {
-    enrolledDevice(db, id, true);
+    enrolledDevice(db, id);
     if (req.method !== 'GET' && req.method !== 'HEAD') return new Response(null, {status:405, headers:{Allow:'GET, HEAD'}});
     const values = new URL(req.url).searchParams.getAll('days');
     const days = values[0] ?? '1';
@@ -378,7 +379,7 @@ export async function routeDeviceManagement(db: DatabaseSync, req: Request, path
     if (options.blocked()) throw new Problem(503, 'Roost is in maintenance');
   };
   if (metadata) {
-    const device = enrolledDevice(db, id, true, true);
+    const device = enrolledDevice(db, id, 'all');
     if (req.method === 'GET' || req.method === 'HEAD') return json(device);
     if (req.method !== 'PUT') return new Response(null, {status:405, headers:{Allow:'GET, HEAD, PUT'}});
     if (session.role !== 'owner') throw ownerOnly();
@@ -392,7 +393,7 @@ export async function routeDeviceManagement(db: DatabaseSync, req: Request, path
     }
     if (typeof icon !== 'string' || !deviceIcons.includes(icon)) throw invalid('Choose a supported device icon');
     await recheckOwner();
-    const updated = {...enrolledDevice(db, id, true, true), name, room, icon};
+    const updated = {...enrolledDevice(db, id, 'all'), name, room, icon};
     save(db, 'device', id, updated);
     return json(updated);
   }
@@ -403,19 +404,19 @@ export async function routeDeviceManagement(db: DatabaseSync, req: Request, path
   await recheckOwner();
   if (virtual) return json(options.changeVirtualDevice(id, rename ? name : null));
 
-  const device = enrolledDevice(db, id, false, rename);
+  const device = enrolledDevice(db, id, rename ? 'all' : 'daikin');
   if (rename) {
     const updated = {...device, name};
     save(db, 'device', id, updated);
     return json(updated);
   }
 
-  const cleanupProvider = options.prepareRemoval(id);
+  const cleanupProvider = options.prepareRemoval(id,device.provider);
   const cleanupAutomation = transaction(db, () => {
     const cleanup = options.pruneAutomation(id);
     unpinDevices(db, new Set([id]));
     const remove = db.prepare('DELETE FROM records WHERE kind=? AND id=?');
-    remove.run('kasa-binding', id);
+    remove.run(device.provider === 'daikin' ? 'daikin-binding' : 'kasa-binding', id);
     remove.run('device', id);
     return cleanup;
   });

@@ -346,7 +346,10 @@ const retryHome = '<button type="button" class="soft" data-retry-home>Retry</but
 const isReal = device => device?.simulated === false;
 const isVirtual = device => isReal(device) && device.virtual === true && device.provider === 'roost';
 const isMysa = device => isReal(device) && device.provider === 'mysa';
-const hasDeviceDetail = device => isReal(device) && !device.virtual && (device.provider === 'kasa' || isMysa(device));
+const isDaikin = device => isReal(device) && device.provider === 'daikin';
+const isThermostat = device => isMysa(device) || isDaikin(device);
+const hasDeviceHistory = device => isReal(device) && !device.virtual && device.provider === 'kasa';
+const hasDeviceDetail = device => hasDeviceHistory(device) || isThermostat(device);
 const isManageableDevice = device => isVirtual(device) || hasDeviceDetail(device);
 const deviceIcons = new Map([['default','Default'], ['switch','Switch'], ['plug','Plug'], ['bulb','Light bulb'], ['tree','Christmas tree']]);
 const iconChoice = device => deviceIcons.has(device.icon) ? device.icon : 'default';
@@ -386,13 +389,21 @@ async function loadHome(focus = false) {
 }
 
 const virtualIsPaused = (device, rules = automations) => rules?.some(rule => rule.virtual_device_id === device.id && !rule.enabled) ?? false;
+const temperature = celsius => `${(celsius * 9 / 5 + 32).toFixed(1)} °F (${celsius.toFixed(1)} °C)`;
 function reportedState(device) {
   const seen = new Date(device.last_seen_at);
-  const reported = Number.isNaN(seen.valueOf()) ? '' : `Last reported ${seen.toLocaleString()}`;
+  const reported = !device.last_seen_at || Number.isNaN(seen.valueOf()) ? '' : `Last reported ${seen.toLocaleString()}`;
   if (isMysa(device)) {
     if (!Number.isFinite(device.temperature_c)) return 'No confirmed room reading';
-    const celsius = device.temperature_c, fahrenheit = celsius * 9 / 5 + 32;
-    return `${fahrenheit.toFixed(1)} °F (${celsius.toFixed(1)} °C)${Number.isFinite(device.humidity_percent) ? ` · ${device.humidity_percent}% humidity` : ''}${device.reachable ? '' : ' · stale'}${reported ? ` · ${reported}` : ''}`;
+    return `${temperature(device.temperature_c)}${Number.isFinite(device.humidity_percent) ? ` · ${device.humidity_percent}% humidity` : ''}${device.reachable ? '' : ' · stale'}${reported ? ` · ${reported}` : ''}`;
+  }
+  if (isDaikin(device)) {
+    const reading = value => Number.isFinite(value) ? temperature(value) : 'unavailable';
+    return [
+      `Room: ${reading(device.temperature_c)}`, `Outdoor: ${reading(device.outdoor_temperature_c)}`,
+      `Setpoint: ${reading(device.setpoint_c)}`, `Power setting: ${device.power_on ? 'On' : 'Off'}`,
+      `Mode: ${device.reported_mode ?? 'unavailable'}`, device.reachable ? '' : 'stale', reported,
+    ].filter(Boolean).join(' · ');
   }
   if (isVirtual(device)) {
     if (virtualIsPaused(device)) return 'Paused';
@@ -406,7 +417,7 @@ function reportedState(device) {
 
 let readingStatus = false;
 let controlRevision = 0;
-const mayReadStatus = () => profile && !document.hidden && !mutation && !homeLoading && !automationLoading && !wizard.open && !deviceDialog.open && ['home', 'devices'].includes(page) && devices && (deviceDetail || devices.some(device => device.provider === 'kasa' || isMysa(device) || isVirtual(device)));
+const mayReadStatus = () => profile && !document.hidden && !mutation && !homeLoading && !automationLoading && !wizard.open && !deviceDialog.open && ['home', 'devices'].includes(page) && devices && (deviceDetail || devices.some(isManageableDevice));
 async function readStatus() {
   if (readingStatus || !mayReadStatus()) return;
   const turn = generation, before = devices, revision = controlRevision;
@@ -448,7 +459,7 @@ function deviceControls(device, manage = false) {
   const powerButton = virtual ? [true, false].map(on => {
     const label = on ? 'On' : 'Off';
     return `<button type="button" class="power" data-power="${escape(device.id)}" data-on="${on}" aria-label="Turn ${escape(device.name)} ${label.toLowerCase()}" aria-disabled="${disabled || !!automationPending || virtualIsPaused(device)}">${label}</button>`;
-  }).join('') : typeof device.on === 'boolean' ? `<button type="button" class="power" data-power="${escape(device.id)}" aria-label="Power for ${escape(device.name)} (last reported)" aria-pressed="${device.on}" aria-disabled="${disabled || device.reachable === false}">${icon('power')}${device.on ? 'On' : 'Off'}</button>` : '';
+  }).join('') : !isThermostat(device) && typeof device.on === 'boolean' ? `<button type="button" class="power" data-power="${escape(device.id)}" aria-label="Power for ${escape(device.name)} (last reported)" aria-pressed="${device.on}" aria-disabled="${disabled || device.reachable === false}">${icon('power')}${device.on ? 'On' : 'Off'}</button>` : '';
   const manageButton = manage && page === 'devices' && owner() && isManageableDevice(device) ? `<button type="button" class="ghost icon" data-manage-device="${escape(device.id)}" aria-label="Options for ${escape(device.name)}" title="Device options" aria-haspopup="dialog" aria-disabled="${disabled || automationLoading}">${icon('more')}</button>` : '';
   return `<div class="device-actions">${refreshButton}${powerButton}${manageButton}</div>`;
 }
@@ -529,7 +540,7 @@ function highlighted(value, query) {
 const syncKinds = {plug:'plug', switch:'switch', light:'light'};
 function eligibleAutomationDevices(id) {
   const occupied = new Set(automations.filter(rule => rule.id !== id).flatMap(rule => rule.device_ids));
-  return devices.filter(device => hasDeviceDetail(device) && typeof device.on === 'boolean' &&
+  return devices.filter(device => hasDeviceHistory(device) && typeof device.on === 'boolean' &&
     Object.hasOwn(syncKinds, device.kind) && !occupied.has(device.id));
 }
 
@@ -755,15 +766,16 @@ function deviceDetailMarkup() {
     '<p class="muted" role="status">Loading device…</p>' : blank('Could not load devices', 'Try reading your device list again.', retryHome)}`;
   if (!hasDeviceDetail(device)) return `${back}<div class="pagehead"><h1 tabindex="-1">Device unavailable</h1></div>`;
   const appearance = iconChoice(device);
+  const currentTitle = isDaikin(device) ? 'Heat pump readings' : isMysa(device) ? 'Room readings' : 'Current state';
   return `${back}<div class="pagehead device-detail-heading"><div><h1 tabindex="-1">${escape(device.name)}</h1><p>${escape(device.outlet ? `Outlet ${device.outlet}` : kind(device))} · ${escape(roomFor(device))}</p></div></div>
     <section class="panel device-current" aria-labelledby="device-current-title">
-      <span class="symbol">${icon(deviceGlyph(device))}</span><div class="itemtext"><h2 id="device-current-title">${isMysa(device) ? 'Room readings' : 'Current state'}</h2><small data-reported="${escape(device.id)}">${escape(reportedState(device))}</small></div>${deviceControls(device)}
+      <span class="symbol">${icon(deviceGlyph(device))}</span><div class="itemtext"><h2 id="device-current-title">${currentTitle}</h2><small data-reported="${escape(device.id)}">${escape(reportedState(device))}</small></div>${deviceControls(device)}
     </section>
     <div class="device-detail-grid">
-      ${isMysa(device) ? '' : `<section class="panel" aria-labelledby="device-history-title">
+      ${hasDeviceHistory(device) ? `<section class="panel" aria-labelledby="device-history-title">
         <div class="sidehead"><h2 id="device-history-title">State history</h2><select id="device-history-range" class="device-field history-range" aria-label="History range"><option value="1">Last 24 hours</option><option value="7"${deviceDetail.days === 7 ? ' selected' : ''}>Last 7 days</option></select></div>
         <div data-history-content>${historyMarkup(deviceDetail)}</div>
-      </section>`}
+      </section>` : ''}
       <section class="panel device-facts" aria-labelledby="device-facts-title">
         <div class="sidehead"><h2 id="device-facts-title">Device details</h2>${owner() ? `<button type="button" class="soft" data-edit-device aria-haspopup="dialog" aria-disabled="${!!mutation || homeLoading}">Edit device</button>` : ''}</div>
         <dl class="settingsbody" data-device-facts>
@@ -836,7 +848,7 @@ function paintDeviceHistory(state) {
 
 async function loadDeviceHistory(interactive = true) {
   const state = deviceDetail;
-  if (!state || isMysa(devices?.find(row => row.id === state.id)) || (!interactive && state.pending)) return;
+  if (!state || !hasDeviceHistory(devices?.find(row => row.id === state.id)) || (!interactive && state.pending)) return;
   const request = ++state.request, turn = generation;
   state.pending = true;
   if (interactive) { state.error = ''; paintDeviceHistory(state); }
@@ -1031,6 +1043,7 @@ function renderDeviceDialog(error = '') {
   const removeLabel = climate ? 'Unpair from Roost' : 'Remove from Roost';
   const title = editing ? 'Edit device' : renaming ? 'Rename device' : removing ? `Remove ${target.name}?` : `Options for ${target.name}`;
   const removal = virtual ? '<p>This removes only the virtual switch. The sync group and its physical devices stay as they are.</p>' :
+    isDaikin(target) ? '<p>Roost will stop reading this heat pump and remove it from your dashboard. This won’t change any heat pump settings.</p>' :
     `<p>This removes the device from Roost only. It won’t change its power or remove it from ${escape(provider(target))}.</p><p>Roost removes it from any sync group. If fewer than two devices remain, Roost deletes the group and its virtual device, if it has one. Otherwise the group stays.</p>`;
   const locked = busy || retry ? ' disabled' : '';
   const nameField = `<label>${editing ? 'Name' : 'Device name'}<input id="device-name" name="name" autocomplete="off" value="${escape(name)}"${locked}></label>`;
@@ -1322,7 +1335,7 @@ function upsertDevices(updated) {
 async function control(button, check = false) {
   if (mutation || homeLoading || !devices) return;
   const target = devices.find(device => device.id === (check ? button.dataset.refreshDevice : button.dataset.power));
-  if (!target) return;
+  if (!target || isThermostat(target)) return;
   const virtual = isVirtual(target);
   const on = virtual ? button.dataset.on === 'true' : !target.on;
   if (virtual ? (automationPending || virtualIsPaused(target) || !['true', 'false'].includes(button.dataset.on)) : (!check && target.reachable === false)) return;
@@ -1387,7 +1400,10 @@ async function control(button, check = false) {
 
 const kasa = {id:'kasa', name:'TP-Link Kasa', note:'Scans the local network', pending:'Checking the local network…'};
 const mysa = {id:'mysa', name:'Mysa HomeKit', note:'Finds Mysa thermostats for room readings', pending:'Looking for HomeKit thermostats…'};
-const sources = document.querySelector('meta[name="roost-mysa"]')?.content === 'homekit' ? [kasa, mysa] : [kasa];
+const daikin = {id:'daikin', name:'Daikin', note:'Finds heat pumps for read-only readings', pending:'Looking for Daikin heat pumps…'};
+const sources = [kasa];
+if (document.querySelector('meta[name="roost-mysa"]')?.content === 'homekit') sources.push(mysa);
+if (document.querySelector('meta[name="roost-daikin"]')?.content === 'lan') sources.push(daikin);
 const sourceFor = key => key === 'direct' ? kasa : sources.find(source => source.id === key);
 const integrationPath = source => `integrations/${source.id}/`;
 const scanQueues = new Map();
@@ -1491,7 +1507,7 @@ function candidateRows(key, check) {
     const guidance = selectable ? 'This thermostat is available to pair. Select it and enter its setup code to try again.' :
       'Make sure the thermostat is online and scan again. You can retry only when it is available to pair.';
     return `<div class="result"><label><input type="checkbox" data-check="${key}" data-select="${escape(device.id)}"${check.selected.has(device.id) ? ' checked' : ''}${!selectable || flow.busy ? ' disabled' : ''}><span><strong>${escape(device.name)}</strong><small>${escape([device.outlet ? `Outlet ${device.outlet}` : kind(device), !device.outlet && device.model, device.outlet && typeof device.on === 'boolean' && (device.on ? 'On' : 'Off'), status].filter(Boolean).join(' · '))}</small>${pending ? `<small>${guidance}</small>` : ''}</span></label>
-      ${key === mysa.id && mayEnterMysaCode && device.local_ip ? `<details class="mysa-discovery-details"><summary aria-label="Details for ${escape(device.name)}">Details</summary><small>Local IP: <code>${escape(device.local_ip)}</code></small><small>Match this IP to the Wi-Fi MAC in your router, then check Thermostat Info in the Mysa app.</small></details>` : ''}
+      ${(key === daikin.id || (key === mysa.id && mayEnterMysaCode)) && device.local_ip ? `<details class="mysa-discovery-details"><summary aria-label="Details for ${escape(device.name)}">Details</summary><small>Local IP: <code>${escape(device.local_ip)}</code></small>${key === mysa.id ? '<small>Match this IP to the Wi-Fi MAC in your router, then check Thermostat Info in the Mysa app.</small>' : ''}</details>` : ''}
       ${saving && mayEnterMysaCode ? `<button type="button" class="link" data-save-mysa="${escape(device.id)}" aria-label="Retry local save for ${escape(device.name)}">Retry local save</button>` : ''}
       ${key === mysa.id && selectable ? `<div data-mysa-code-row hidden><label>Device name (optional)<input type="text" data-mysa-name="${escape(device.id)}" aria-label="Device name for ${escape(device.name)} (optional)" maxlength="120" placeholder="${escape(device.name)}" disabled></label><label>HomeKit setup code for ${escape(device.name)}<input type="password" data-mysa-code="${escape(device.id)}" inputmode="numeric" autocomplete="off" spellcheck="false" maxlength="10" disabled></label></div>` : ''}</div>`;
   };
