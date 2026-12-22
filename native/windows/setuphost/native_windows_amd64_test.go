@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 	"unsafe"
 
 	"golang.org/x/sys/windows"
@@ -81,29 +82,33 @@ func TestWindowsPowerShellInvocation(t *testing.T) {
 	t.Setenv("COR_ENABLE_PROFILING", "1")
 	t.Setenv("COR_PROFILER_PATH", filepath.Join(dir, "not-a-profiler.dll"))
 	image := filepath.Join(dir, "Roost's Setup.exe")
-	fixture := `param([switch] $Install, [switch] $Uninstall, [int] $Port, [switch] $UseExplorerDesktop, [switch] $ShowFinish, [string] $SetupExecutable)
+	fixture := `param([switch] $Install, [switch] $Uninstall, [int] $Port, [switch] $UseExplorerDesktop, [switch] $ShowFinish, [switch] $ShowProgress, [string] $SetupExecutable)
 if ($env:ROOST_UNTRUSTED_FIXTURE -or $env:COR_ENABLE_PROFILING -or $env:COR_PROFILER_PATH -or $env:PSModulePath -ne "$PSHOME\Modules" -or
     $env:TEMP -ne $env:TMP -or (Get-Location).Path -ne $env:TEMP -or
     -not [Environment]::Is64BitProcess -or $PSVersionTable.PSEdition -ne 'Desktop') { exit 90 }
 if ($SetupExecutable -cne (Join-Path $PSScriptRoot "Roost's Setup.exe")) { exit 95 }
 if ($Install -and -not $Uninstall -and $Port -eq 9971) {
-    if (-not $UseExplorerDesktop -or -not $ShowFinish) { exit 92 }
+    if (-not $UseExplorerDesktop -or -not $ShowFinish -or -not $ShowProgress) { exit 92 }
+    [Console]::Write('ROOST_SETUP_')
+    [Console]::WriteLine('STAGE:install')
+    [Console]::WriteLine('ROOST_SETUP_STAGE:TEST_PRIVATE_VALUE')
     if (-not [Environment]::GetFolderPath('ProgramFiles') -or -not [Environment]::GetFolderPath('CommonApplicationData')) { exit 91 }
     Add-Type -TypeDefinition 'public class SetupArgumentFixture {}' -ErrorAction Stop
     Write-Host 'Roost is installed and running.'
     exit 0
 }
 if ($Install -and $Port -eq 9973) {
-    if ($UseExplorerDesktop -or $ShowFinish) { exit 93 }
+    if ($UseExplorerDesktop -or $ShowFinish -or $ShowProgress) { exit 93 }
     Write-Host 'Roost is installed and running.'
     exit 0
 }
 if ($Install -and $Port -eq 9974) {
-    if (-not $UseExplorerDesktop -or $ShowFinish) { exit 94 }
+    if (-not $UseExplorerDesktop -or $ShowFinish -or $ShowProgress) { exit 94 }
     Write-Host 'Roost is installed and running.'
     exit 0
 }
 if ($Uninstall -and -not $Install -and $Port -eq 0) {
+    if (-not $ShowProgress) { exit 96 }
     Add-Type -TypeDefinition 'public class UninstallEnvironmentFixture {}' -ErrorAction Stop
     Write-Host 'Roost is not installed. Data was retained.'
     exit 0
@@ -128,10 +133,65 @@ exit 0
 		{options{port: "9975"}, 1, "SCM state 1, Win32 exit 1307, service exit 0"},
 		{options{}, exitWait, "without confirming"},
 	} {
-		code, report := invokePowerShell(ps, system, root, dir, bootstrap, script, item.opts, image)
+		var stages []string
+		code, report := invokePowerShell(ps, system, root, dir, bootstrap, script, item.opts, image, func(stage string) { stages = append(stages, stage) })
 		if code != item.want || !strings.Contains(report, item.message) || strings.Contains(report, "TEST_PRIVATE_VALUE") {
 			t.Errorf("invokePowerShell(%+v) = %d, %q; want %d and %q", item.opts, code, report, item.want, item.message)
 		}
+		if item.opts.port == "9971" {
+			if len(stages) != 1 || !strings.Contains(stages[0], "starting the Roost service") {
+				t.Errorf("unexpected interactive install stages: %q", stages)
+			}
+		} else if len(stages) != 0 {
+			t.Errorf("unexpected progress for fixture %+v: %q", item.opts, stages)
+		}
+	}
+}
+
+func TestInteractiveProgressWindowUpdatesAndCloses(t *testing.T) {
+	find := progressUser32.NewProc("FindWindowExW")
+	visible := progressUser32.NewProc("IsWindowVisible")
+	initial := windows.StringToUTF16Ptr("Checking the progress fixture…")
+	updated := windows.StringToUTF16Ptr("Restoring the progress fixture…")
+	title := windows.StringToUTF16Ptr("Roost Service Setup")
+	parent, _, _ := find.Call(0, 0, 0, uintptr(unsafe.Pointer(title)))
+	p := startSetupProgress(windows.UTF16PtrToString(initial))
+	closed := false
+	defer func() {
+		if !closed {
+			p.close()
+		}
+	}()
+	// Find the new window by its unique child text rather than assuming there is no other installer.
+	var window uintptr
+	findStage := func(label *uint16) uintptr {
+		child, _, _ := find.Call(window, 0, 0, uintptr(unsafe.Pointer(label)))
+		return child
+	}
+	for {
+		window, _, _ = find.Call(0, window, 0, uintptr(unsafe.Pointer(title)))
+		if window == 0 || findStage(initial) != 0 {
+			break
+		}
+	}
+	if window == 0 || window == parent {
+		t.Fatal("the progress fixture did not create its own window")
+	}
+	if shown, _, _ := visible.Call(window); shown == 0 {
+		t.Fatal("progress window is not visible")
+	}
+	p.update(windows.UTF16PtrToString(updated))
+	deadline := time.Now().Add(2 * time.Second)
+	for findStage(updated) == 0 {
+		if time.Now().After(deadline) {
+			t.Fatal("the visible window did not receive the updated stage")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	p.close()
+	closed = true
+	if exists, _, _ := progressUser32.NewProc("IsWindow").Call(window); exists != 0 {
+		t.Fatal("installer progress window survived completion")
 	}
 }
 

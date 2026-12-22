@@ -61,6 +61,11 @@ func run(args []string) int {
 	if err := windows.SetDefaultDllDirectories(windows.LOAD_LIBRARY_SEARCH_SYSTEM32); err != nil {
 		return setupFailure(exitStart, "could not restrict the DLL search path")
 	}
+	var progress *setupProgress
+	if !opts.quiet && !opts.check {
+		progress = startSetupProgress("Checking the Roost installer…")
+		defer func() { progress.close() }()
+	}
 	var pins pathPins
 	defer pins.close()
 	file, image, err := openSetupExecutable(&pins)
@@ -92,15 +97,17 @@ func run(args []string) int {
 		}
 		// Keep the original image and its path pinned while AppInfo launches
 		// the selected executable and until the elevated child terminates.
-		return promptForElevation(image, args)
+		progress.update("Waiting for Windows approval…")
+		return promptForElevation(image, args, func() { progress.close(); progress = nil })
 	}
-	code, message := setupElevated(z, opts, image)
+	code, message := setupElevated(z, opts, image, progress)
 	if code != 0 {
 		setupFailure(code, message)
 	} else {
 		fmt.Println("Roost Setup: " + message)
 	}
 	if !opts.quiet && (code != 0 || message == finishUnavailable) {
+		progress.update("Setup finished. See the result dialog.")
 		icon := uintptr(0x40) // MB_ICONINFORMATION
 		if code != 0 {
 			icon = 0x10
@@ -137,7 +144,7 @@ type shellExecuteInfo struct {
 	iconOrMonitor, process            windows.Handle
 }
 
-func promptForElevation(image string, args []string) int {
+func promptForElevation(image string, args []string, launched func()) int {
 	system, err := windows.GetSystemDirectory()
 	if err != nil {
 		return setupFailure(exitStart, "could not locate the Windows system directory"+winErrorNumber(err))
@@ -171,6 +178,7 @@ func promptForElevation(image string, args []string) int {
 		return setupFailure(exitWait, "Windows returned no handle for elevated Setup")
 	}
 	defer windows.CloseHandle(info.process)
+	launched()
 	if result, err := windows.WaitForSingleObject(info.process, windows.INFINITE); err != nil || result != windows.WAIT_OBJECT_0 {
 		return setupFailure(exitWait, "could not wait for elevated Setup"+winErrorNumber(err))
 	}
@@ -184,7 +192,7 @@ func promptForElevation(image string, args []string) int {
 	return 0
 }
 
-func setupElevated(z *zip.Reader, opts options, image string) (code int, message string) {
+func setupElevated(z *zip.Reader, opts options, image string, progress *setupProgress) (code int, message string) {
 	var systemPins, workPins pathPins
 	defer systemPins.close()
 	windowsRoot, system, powershell, err := trustedPowerShell(&systemPins)
@@ -210,6 +218,7 @@ func setupElevated(z *zip.Reader, opts options, image string) (code int, message
 		return exitWorkspace, "could not create private setup workspace" + winErrorNumber(err)
 	}
 	defer func() {
+		progress.update("Cleaning up temporary installer files…")
 		workPins.close()
 		if err := os.RemoveAll(work); err != nil {
 			if code == 0 {
@@ -236,6 +245,7 @@ func setupElevated(z *zip.Reader, opts options, image string) (code int, message
 	if err != nil {
 		return exitWorkspace, "could not open package directory" + winErrorNumber(err)
 	}
+	progress.update("Extracting Roost files…")
 	err = unpack(z, root)
 	closeErr := root.Close()
 	if err != nil {
@@ -252,7 +262,8 @@ func setupElevated(z *zip.Reader, opts options, image string) (code int, message
 	if err := writeBootstrap(bootstrap); err != nil {
 		return exitWorkspace, "could not create private PowerShell bootstrap" + winErrorNumber(err)
 	}
-	return invokePowerShell(powershell, system, windowsRoot, temp, bootstrap, script, opts, image)
+	progress.update("Starting the service installer…")
+	return invokePowerShell(powershell, system, windowsRoot, temp, bootstrap, script, opts, image, progress.update)
 }
 
 func trustedPowerShell(pins *pathPins) (root, system, powershell string, err error) {
@@ -286,11 +297,11 @@ $ErrorActionPreference = 'Stop'
 [Environment]::SetEnvironmentVariable('PSModulePath', $ModulePath, 'Process')
 $global:LASTEXITCODE = 0
 try {
-  if ($Uninstall) { & $Script -Uninstall -SetupExecutable $SetupExecutable }
+  if ($Uninstall) { & $Script -Uninstall -SetupExecutable $SetupExecutable -ShowProgress:(-not $Quiet) }
   else {
     $options = @{ Install = $true }
     if ($SetupExecutable) { $options.SetupExecutable = $SetupExecutable }
-    if (-not $Quiet) { $options.ShowFinish = $true }
+    if (-not $Quiet) { $options.ShowFinish = $true; $options.ShowProgress = $true }
     if (-not $CurrentDesktopOwner) { $options.UseExplorerDesktop = $true }
     if ($PSBoundParameters.ContainsKey('Port')) { $options.Port = $Port }
     & $Script @options
@@ -311,7 +322,7 @@ func writeBootstrap(path string) error {
 	return errors.Join(writeErr, f.Close())
 }
 
-func invokePowerShell(powershell, system, windowsRoot, temp, bootstrap, script string, opts options, image string) (int, string) {
+func invokePowerShell(powershell, system, windowsRoot, temp, bootstrap, script string, opts options, image string, progress func(string)) (int, string) {
 	modules := filepath.Join(system, "WindowsPowerShell", "v1.0", "Modules")
 	args := []string{"-NoLogo", "-NoProfile", "-NonInteractive", "-STA", "-ExecutionPolicy", "RemoteSigned", "-File", bootstrap, "-Script", script, "-ModulePath", modules}
 	if opts.uninstall {
@@ -357,7 +368,7 @@ func invokePowerShell(powershell, system, windowsRoot, temp, bootstrap, script s
 		cmd.Env = append(cmd.Env, folder.key+"="+path)
 	}
 	cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true, CreationFlags: windows.CREATE_NO_WINDOW}
-	var output limitedOutput
+	output := limitedOutput{progress: progress}
 	cmd.Stdout, cmd.Stderr = &output, &output
 	err := cmd.Run()
 	var failure *exec.ExitError
@@ -442,12 +453,41 @@ func summarizePowerShellFailure(output []byte) string {
 	return "service-install.ps1 failed; no raw PowerShell output was emitted"
 }
 
-type limitedOutput struct{ data []byte }
+type limitedOutput struct {
+	data     []byte
+	progress func(string)
+	parsed   int
+}
 
 func (w *limitedOutput) Write(p []byte) (int, error) {
 	const capBytes = 256 << 10
 	if available := capBytes - len(w.data); available > 0 {
 		w.data = append(w.data, p[:min(available, len(p))]...)
+	}
+	if w.progress != nil {
+		for {
+			line, _, ok := bytes.Cut(w.data[w.parsed:], []byte{'\n'})
+			if !ok {
+				break
+			}
+			w.parsed += len(line) + 1
+			switch string(bytes.TrimSuffix(line, []byte{'\r'})) {
+			case "ROOST_SETUP_STAGE:prepare":
+				w.progress("Checking Windows service settings…")
+			case "ROOST_SETUP_STAGE:install":
+				w.progress("Installing and starting the Roost service…")
+			case "ROOST_SETUP_STAGE:update":
+				w.progress("Preparing the update and protecting household data…")
+			case "ROOST_SETUP_STAGE:apply":
+				w.progress("Updating files and restarting the Roost service…")
+			case "ROOST_SETUP_STAGE:rollback":
+				w.progress("Restoring the previous Roost installation…")
+			case "ROOST_SETUP_STAGE:uninstall":
+				w.progress("Removing the Roost service and keeping household data…")
+			case "ROOST_SETUP_STAGE:finish":
+				w.progress("Roost is running. Finishing setup…")
+			}
+		}
 	}
 	return len(p), nil
 }

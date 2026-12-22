@@ -8,10 +8,15 @@ param(
     [Parameter(ParameterSetName = 'Install')][string[]] $Origins = @(),
     [Parameter(ParameterSetName = 'Install')][switch] $UseExplorerDesktop,
     [Parameter(ParameterSetName = 'Install')][switch] $ShowFinish,
+    [switch] $ShowProgress,
     [string] $SetupExecutable
 )
 
 $ErrorActionPreference = 'Stop'
+
+function Write-RoostSetupStage([string] $Stage) {
+    if ($ShowProgress) { [Console]::WriteLine('ROOST_SETUP_STAGE:' + $Stage) }
+}
 
 function Assert-RoostAdministrator {
     $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
@@ -1067,6 +1072,7 @@ function Update-Roost($Layout, $Registration, [string] $Package, [string] $Sourc
         Add-Type -AssemblyName 'System.Windows.Forms, Version=4.0.0.0, Culture=neutral, PublicKeyToken=b77a5c561934e089'
         if ([Windows.Forms.MessageBox]::Show("Update Roost from $installed to ${candidate}? The service will restart briefly. Your household data and settings will be kept.", 'Update Roost', 'YesNo', 'Question', 'Button2') -ne 'Yes') { return }
     }
+    Write-RoostSetupStage 'update'
     # The predecessor's cached launcher checks the active command under our
     # shared lock. Publish and flush the compatible launcher before leaving
     # any update workspace behind or touching the service. Keep the launcher
@@ -1091,6 +1097,7 @@ function Update-Roost($Layout, $Registration, [string] $Package, [string] $Sourc
         $db = Open-RoostSnapshot $Layout.Database
         try { Publish-RoostFile ([IO.Path]::Combine($work, 'database.before')) $db '' -Durable }
         finally { $db.Dispose() }
+        Write-RoostSetupStage 'apply'
         Move-RoostStoppedProgram $Layout.Code $previous
         Move-RoostDurably $staged.Code $Layout.Code
         Start-RoostAfterUpdate $Layout -RequireHold
@@ -1102,6 +1109,7 @@ function Update-Roost($Layout, $Registration, [string] $Package, [string] $Sourc
         Close-RoostUpgradeWorkspace $work
     } catch {
         if ($committed) { throw 'Roost was updated, but setup could not finish. Run the same installer again to finish.' }
+        Write-RoostSetupStage 'rollback'
         try { $finished = Resume-RoostUpgrade $Layout $tasks $sid $Package $Source }
         catch { throw 'The Roost update failed and recovery is pending. Run the same installer again; do not remove the backup.' }
         if ($finished) { return $Layout }
@@ -1590,13 +1598,14 @@ function Confirm-RoostSetupExecutable($Layout, [string] $SetupExecutable, [bool]
 }
 
 if ($MyInvocation.InvocationName -ne '.') {
+    Write-RoostSetupStage 'prepare'
     Assert-RoostAdministrator
     $layout = Get-RoostLayout
     $operation = Enter-RoostOperation $layout
     $updated = $false
     try {
         Confirm-RoostSetupExecutable $layout $SetupExecutable ([bool]$Uninstall)
-        if ($Uninstall) { Uninstall-Roost $layout; return }
+        if ($Uninstall) { Write-RoostSetupStage 'uninstall'; Uninstall-Roost $layout; return }
         if ($ShowFinish -and -not $UseExplorerDesktop) { throw 'The finish screen requires the Explorer desktop.' }
         $registration = Get-RoostServiceRegistration
         if ($registration) {
@@ -1618,9 +1627,11 @@ if ($MyInvocation.InvocationName -ne '.') {
             if ((Get-RoostAttributes (Get-RoostUpgradeWorkspace $layout)) -ne -1) { throw 'Roost update recovery requires the original service registration.' }
             $desktop = Resolve-RoostDesktopOwner ([bool]$UseExplorerDesktop)
             $layout = Get-RoostLayout $desktop.Sid
+            Write-RoostSetupStage 'install'
             Install-Roost $layout $PSScriptRoot $Port ($PSBoundParameters.ContainsKey('Port')) $Snapshot $Origins ($PSBoundParameters.ContainsKey('Origins')) $SetupExecutable
         }
     } finally { $operation.Dispose() }
+    Write-RoostSetupStage 'finish'
     try { Invoke-RoostTrayTask $layout $desktop $false }
     catch { Write-Host 'Roost tray will start at the next sign-in.' }
     if ($ShowFinish -and $desktop.Session -ne 0) {
