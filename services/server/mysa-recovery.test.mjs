@@ -94,14 +94,14 @@ test('Mysa resumes confirmed pairing and unpairing after a local database failur
   }
 });
 
-test('Mysa keeps lost replies unresolved across restart and checks or forgets without hardware writes', async () => {
+test('Mysa keeps lost replies unresolved across restart and checks or forgets without hardware writes', async t => {
   const root = await mkdtemp(join(tmpdir(),'roost-mysa-unknown-'));
   const dbPath = join(root,'private','roost.sqlite');
   let server, token, pairs = 0, removals = 0, paired = false, visible = true;
   const adapter = {
     async discover() { return visible ? [{...choice,availableToPair:!paired}] : []; },
     async verify() { return {...choice,availableToPair:!paired}; },
-    async pair() { paired = true; if (++pairs === 1) throw new Error('fixture dropped pairing reply'); return keys; },
+    async pair(target,pin) { paired = true; if (++pairs === 1) throw new Error(`fixture dropped pairing reply ${target.address} ${pin}`); return keys; },
     async read() { if (!paired) throw new Error('not authorized'); return {temperatureC:20,humidityPercent:null}; },
     async unpair() { if (++removals === 2) paired = false; throw new Error('fixture dropped removal reply'); },
   };
@@ -121,12 +121,29 @@ test('Mysa keeps lost replies unresolved across restart and checks or forgets wi
   const recovery = (id,action) => request('integrations/mysa/recovery','POST',{id,action});
   try {
     await start(true);
+    assert.equal((await request('settings/logs','GET',undefined,server.url,'')).status,401);
+    assert.equal((await request('accounts','POST',{username:'logs-member',password})).status,201);
+    const member = (await request('auth/sign-in','POST',{username:'logs-member',password},server.url,'')).headers.get('X-Roost-Session');
+    assert.ok(member);
+    assert.equal((await request('settings/logs','GET',undefined,server.url,member)).status,403);
     let scan = await discover();
     const id = scan.devices[0].id;
+    const warn = t.mock.method(console,'warn',()=>{});
     const failed = await enroll(scan,id);
     assert.equal(failed.status,409);
     assert.deepEqual((await failed.json()).unconfirmed,[id]);
+    assert.deepEqual(warn.mock.calls.map(call=>call.arguments),[['[Roost Mysa] stage=pairing outcome=failed']]);
+    warn.mock.restore();
     await restart();
+    const logs = await request('settings/logs');
+    assert.equal(logs.status,200);
+    assert.equal(logs.headers.get('cache-control'),'no-store');
+    const payload = await logs.text();
+    assert.doesNotMatch(payload,/fixture dropped pairing reply|135-79-246|192\.168\.|recovery-owner/);
+    const {entries} = JSON.parse(payload);
+    assert.equal(entries[0].event,'server-start');
+    assert.ok(entries.some(row=>row.event==='mysa-pairing' && row.detail==='stage=pairing outcome=failed'));
+    assert.equal((await request('settings/logs','POST',{})).status,405);
     visible = false;
     scan = await discover();
     assert.deepEqual(scan.devices.map(({id,pairable,pairing_unconfirmed})=>({id,pairable,pairing_unconfirmed})),[{id,pairable:false,pairing_unconfirmed:true}]);

@@ -2,7 +2,8 @@ import { createHash, randomUUID } from 'node:crypto';
 import type { DatabaseSync } from 'node:sqlite';
 import { json, jsonBody, Problem } from './http.js';
 import { forgetMysaDevice } from './home.js';
-import type { MysaAdapter, MysaCandidate, MysaEndpoint, MysaPairing, MysaReading } from './mysa.js';
+import { MysaPairingFailure, type MysaAdapter, type MysaCandidate, type MysaEndpoint, type MysaPairing, type MysaReading } from './mysa.js';
+import type { RecordOperationalLog } from './operational-logs.js';
 
 const prefix = '/api/v1/integrations/mysa/';
 const physical = /^mysa\.[a-f0-9]{32}$/;
@@ -17,10 +18,11 @@ const compactId = (value: string) => value.replace(/[:\s-]/g,'').toUpperCase();
 const containsId = (value: string, candidate: MysaCandidate) => compactId(value).includes(compactId(candidate.endpoint.id));
 function discoveryName(candidate: MysaCandidate) {
   const name = candidate.name.trim();
-  // Keep a stable suffix, but do not echo a factory name containing a full hardware ID.
-  return validName(name) && !containsId(name,candidate) && !/^mysa(?:[- ](?:[a-f0-9:-]{6,}|\d+))?$/i.test(name)
-    ? name : `${genericName} · ${compactId(candidate.endpoint.id).slice(-6)}`;
+  // Keep the advertised name, not a label derived from the HomeKit accessory ID.
+  return validName(name) && !containsId(name,candidate) && !/^mysa$/i.test(name) ? name : genericName;
 }
+const pendingName = (name:string | undefined, candidate?:MysaCandidate) =>
+  name && !/^Mysa thermostat · [0-9A-F]{6}$/.test(name) ? name : candidate ? discoveryName(candidate) : genericName;
 const discoveryModel = (candidate:MysaCandidate) => candidate.model && validName(candidate.model) && !containsId(candidate.model,candidate)
   ? candidate.model : 'HomeKit';
 type Profile = { id: number; role: string };
@@ -34,9 +36,14 @@ type Scan = {id: string; session: string; expires: number; candidates: Map<strin
 const unpack = (body: unknown) => JSON.parse(body instanceof Uint8Array ? Buffer.from(body).toString() : String(body));
 const privateSession = (req:Request) => createHash('sha256').update([req.headers.get('authorization'), req.headers.get('x-roost-session-context'), req.headers.get('cookie')].join('\n')).digest('hex');
 
-export function mysaHome(db: DatabaseSync, adapter: MysaAdapter, { blocked, localOrigin, pollMs = 60_000 }: {
-  blocked: () => boolean; localOrigin: string; pollMs?: number;
+export function mysaHome(db: DatabaseSync, adapter: MysaAdapter, { blocked, localOrigin, pollMs = 60_000, recordLog }: {
+  blocked: () => boolean; localOrigin: string; pollMs?: number; recordLog: RecordOperationalLog;
 }) {
+  const logPairing = (stage:string,outcome:string) => {
+    const detail = `stage=${stage} outcome=${outcome}`;
+    recordLog('mysa-pairing',detail);
+    console.warn(`[Roost Mysa] ${detail}`);
+  };
   // The SQLite file and its sidecars are verified as private by prepareDatabase.
   // Pairing keys are never stored in the public device record or logged.
   db.exec(`CREATE TABLE IF NOT EXISTS mysa_bindings (id TEXT PRIMARY KEY, body BLOB NOT NULL) WITHOUT ROWID;
@@ -130,7 +137,7 @@ export function mysaHome(db: DatabaseSync, adapter: MysaAdapter, { blocked, loca
         const id = String(row.id);
         if (!operations.has(id)) {
           try { finishConfirmed(id); }
-          catch { console.error('Roost could not finalize a confirmed Mysa operation'); }
+          catch { recordLog('mysa-finalize'); console.error('Roost could not finalize a confirmed Mysa operation'); }
         }
       }
       for (const row of all.all()) {
@@ -139,7 +146,7 @@ export function mysaHome(db: DatabaseSync, adapter: MysaAdapter, { blocked, loca
         const phase = savedAttempt.get(id)?.phase;
         if (!operations.has(id) && phase !== 'unpairing' && phase !== 'unpaired') await read(id, unpack(row.body), atEpoch);
       }
-    })().catch(() => { console.error('Roost could not update Mysa observations'); }).finally(() => { poll = undefined; });
+    })().catch(() => { recordLog('mysa-poll'); console.error('Roost could not update Mysa observations'); }).finally(() => { poll = undefined; });
   }
   const timer = setInterval(pollNow,pollMs).unref();
   queueMicrotask(pollNow);
@@ -241,6 +248,7 @@ export function mysaHome(db: DatabaseSync, adapter: MysaAdapter, { blocked, loca
           try { await adapter.unpair(saved.endpoint,saved.pairing,confirm); confirm(); }
           catch {
             if (savedAttempt.get(id)?.phase !== 'unpaired') {
+              recordLog('mysa-unpair');
               throw new Problem(502,'HomeKit did not confirm unpairing. Roost kept the connection and its keys.');
             }
           }
@@ -263,7 +271,7 @@ export function mysaHome(db: DatabaseSync, adapter: MysaAdapter, { blocked, loca
         let found: MysaCandidate[] = [];
         let scanError: string | undefined;
         try { found = await adapter.discover(network_ids as string[] | undefined); }
-        catch { scanError = 'Could not scan for Mysa on the selected local networks'; }
+        catch { recordLog('mysa-scan'); scanError = 'Could not scan for Mysa on the selected local networks'; }
         await verifyOwner();
         const candidates = new Map<string,MysaCandidate>();
         const conflicts = new Set<string>();
@@ -274,10 +282,11 @@ export function mysaHome(db: DatabaseSync, adapter: MysaAdapter, { blocked, loca
         }
         for (const id of conflicts) candidates.delete(id);
         const pending = new Map(pendingPairs.all().map(row=>{
+          const id = String(row.id);
           const save = row.phase === 'paired';
           const receipt = row.body ? unpack(row.body) : null;
           const name = (save ? receipt?.device?.name : receipt?.name) ?? '';
-          return [String(row.id), {name:validName(name) ? name : genericName,
+          return [id, {name:save && validName(name) ? name : pendingName(validName(name) ? name : undefined,candidates.get(id)),
             flags:save ? {pairing_pending_save:true} : {pairing_unconfirmed:true}}];
         }));
         const showLocalIp = isPrivateRequest(req);
@@ -321,14 +330,20 @@ export function mysaHome(db: DatabaseSync, adapter: MysaAdapter, { blocked, loca
     for (const {id} of picks) operations.add(id);
     const added = await Promise.all(picks.map(async ({id,code,label}):Promise<MysaDevice | 'pending_save' | null> => {
       const selected = scan.candidates.get(id)!;
+      let stage = 'discovery-recheck';
       try {
         const current = await adapter.verify(selected);
-        if (!current?.availableToPair || !equalEndpoint(current.endpoint,selected.endpoint) || scans.has(profile.id)) return null;
+        if (!current?.availableToPair || !equalEndpoint(current.endpoint,selected.endpoint) || scans.has(profile.id)) {
+          logPairing('discovery-recheck','not-confirmed');
+          return null;
+        }
+        stage = 'owner-recheck';
         await verifyOwner();
         if (scans.has(profile.id) || discovery.has(profile.id)) return null;
+        stage = 'local-journal';
         const previous = savedAttempt.get(id);
         const priorName = previous?.phase === 'pairing' && previous.body ? unpack(previous.body)?.name : undefined;
-        const device: MysaDevice = {id, name:label ?? (validName(priorName ?? '') ? priorName : discoveryName(selected)),
+        const device: MysaDevice = {id, name:label ?? pendingName(validName(priorName ?? '') ? priorName : undefined,selected),
           provider:'mysa', kind:'thermostat', model:discoveryModel(current),
           simulated:false, room:'Unassigned', reachable:false};
         journal(id,'pairing',{name:device.name});
@@ -336,11 +351,19 @@ export function mysaHome(db: DatabaseSync, adapter: MysaAdapter, { blocked, loca
         try {
           const pairing = await adapter.pair(selected.endpoint,code,confirm);
           if (savedAttempt.get(id)?.phase !== 'paired') confirm(pairing);
-        } catch {
-          if (savedAttempt.get(id)?.phase !== 'paired') return null;
+        } catch (error) {
+          if (savedAttempt.get(id)?.phase !== 'paired') {
+            const failure = error instanceof MysaPairingFailure ? error : new MysaPairingFailure('pairing','failed');
+            logPairing(failure.stage,failure.outcome);
+            return null;
+          }
         }
+        stage = 'local-save';
         return finishConfirmed(id) ?? null;
-      } catch { return savedAttempt.get(id)?.phase === 'paired' ? 'pending_save' : null; }
+      } catch {
+        logPairing(stage,'failed');
+        return savedAttempt.get(id)?.phase === 'paired' ? 'pending_save' : null;
+      }
       finally { operations.delete(id); }
     }));
     const confirmed = added.filter(device=>device !== null && device !== 'pending_save');

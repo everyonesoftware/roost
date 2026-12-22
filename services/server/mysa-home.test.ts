@@ -10,7 +10,7 @@ import type { MysaAdapter } from './mysa.js';
 
 const password = 'disposable fixture account password';
 const endpoint = {address:'192.168.68.69',port:57959,id:'C2:AA:BB:CC:DD:EE',featureFlags:0};
-const candidate = {endpoint,name:'Mysa-C2AABBCCDDEE',model:'Mysa-1234',availableToPair:true};
+const candidate = {endpoint,name:'Mysa-7d366c',model:'Mysa-1234',availableToPair:true};
 const other = {...candidate, endpoint:{...endpoint,id:'C2:AA:BB:CC:DD:EF',address:'192.168.68.70'},name:'Mysa-C2AABBCCDDEF'};
 
 async function eventually(predicate: () => Promise<boolean>) {
@@ -61,8 +61,8 @@ test('Mysa enrollment is owner-only, persists separately from telemetry, and unp
   const old = await scan(false), fresh = await scan();
   assert.equal(fresh.devices.length,2);
   assert.deepEqual(fresh.devices.map(({name,model,local_ip}:Record<string,string>)=>({name,model,local_ip})),[
-    {name:'Mysa thermostat · CCDDEF',model:'Mysa-1234',local_ip:other.endpoint.address},
-    {name:'Mysa thermostat · CCDDEE',model:'Mysa-1234',local_ip:endpoint.address},
+    {name:'Mysa thermostat',model:'Mysa-1234',local_ip:other.endpoint.address},
+    {name:'Mysa-7d366c',model:'Mysa-1234',local_ip:endpoint.address},
   ]);
   assert.deepEqual(old.devices.map(({id,name}:Record<string,string>)=>[id,name]),fresh.devices.toReversed().map(({id,name}:Record<string,string>)=>[id,name]));
   const id = fresh.devices[1].id;

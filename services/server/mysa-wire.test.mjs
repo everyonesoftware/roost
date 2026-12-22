@@ -145,7 +145,7 @@ test('real loopback HAP commits Pair Setup even when the final reply is lost', {
   const [{ endpoint }] = await adapter.discover();
   let confirmations = 0;
   assert.equal(AccessoryInfo.load(id).paired(), false);
-  await assert.rejects(adapter.pair(endpoint, pin, () => { confirmations++; }), Error);
+  await assert.rejects(adapter.pair(endpoint, pin, () => { confirmations++; }), {stage:'pair-setup-finish'});
   assert.equal(typeof controller, 'string');
   assert.equal(AccessoryInfo.load(id).isPaired(controller), true);
   assert.equal(confirmations, 0);

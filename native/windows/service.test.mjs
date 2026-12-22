@@ -267,6 +267,10 @@ test('service starts the production listener, protects owner setup and preserves
   }
   const token = result.headers.get('x-roost-session');
   assert.ok(token);
+  const logsPath = '/api/v1/settings/logs';
+  assert.equal((await first.call(logsPath)).status,401);
+  const initialLogs = (await (await first.call(logsPath,undefined,token)).json()).entries;
+  assert.equal(initialLogs[0].event,'server-start');
   await assert.rejects(readFile(pendingFile), { code: 'ENOENT' });
   await assert.rejects(readFile(grantFile), { code: 'ENOENT' });
   assert.equal((await first.call(setupPath, claim)).status, 409);
@@ -289,6 +293,10 @@ test('service starts the production listener, protects owner setup and preserves
   assert.deepEqual(await (await second.call(setupPath)).json(), { needs_setup: false });
   await assert.rejects(readFile(pendingFile), { code: 'ENOENT' });
   await assert.rejects(readFile(grantFile), { code: 'ENOENT' });
-  assert.equal((await second.call('/api/v1/auth/sign-in', owner)).status, 200);
+  const signedIn = await second.call('/api/v1/auth/sign-in', owner);
+  assert.equal(signedIn.status,200);
+  const afterRestart = await second.call(logsPath,undefined,signedIn.headers.get('x-roost-session'));
+  assert.equal(afterRestart.status,200);
+  assert.deepEqual((await afterRestart.json()).entries.slice(1),initialLogs);
   await second.stop();
 });

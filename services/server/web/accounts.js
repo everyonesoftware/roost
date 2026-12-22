@@ -10,6 +10,7 @@ const urlForm = el('url-form');
 const urlControls = el('url-controls');
 const urlSettings = 'settings/allowed-urls';
 const proxySettingsSupported = true;
+const logsSupported = document.querySelector('meta[name="roost-logs"]')?.content === 'available';
 const mayEnterMysaCode = location.protocol === 'https:' || location.hostname === '127.0.0.1';
 const setupCode = authForm.elements.setup_code;
 let setup = false;
@@ -39,6 +40,7 @@ let mutation = null;
 let flow = null;
 let deviceAction = null;
 let deviceDetail = null;
+let logView = null;
 
 const owner = () => profile?.role === 'owner';
 const selectionLimit = 16;
@@ -109,6 +111,7 @@ function resetView() {
   accountListLoaded = accountLoading = homeLoading = false;
   page = 'home'; tab = 'integrations';
   deviceDetail = null;
+  if (logView) closeLogs();
   if (wizard.open) closeWizard(false);
   if (deviceDialog.open) closeDeviceDialog(false);
   el('shell').hidden = true;
@@ -854,6 +857,64 @@ async function loadDeviceHistory(interactive = true) {
   }
 }
 
+function closeLogs() {
+  logView = null;
+  el('server-logs').hidden = true;
+  el('log-search').value = '';
+  for (const id of ['log-error', 'log-status', 'log-results']) text(id);
+  el('refresh-logs').removeAttribute('aria-disabled');
+}
+
+function paintLogs() {
+  if (!logView) return;
+  const {entries, pending} = logView;
+  const query = el('log-search').value.trim().toLowerCase();
+  const filtered = (entries ?? []).filter(row => row.search.includes(query));
+  const valid = entries !== null;
+  text('log-status', pending ? 'Loading logs…' : !valid ? '' : !entries.length ? 'No logs recorded yet.' :
+    !filtered.length ? 'No matching logs.' : `${filtered.length} ${filtered.length === 1 ? 'entry' : 'entries'} · newest first`);
+  el('log-results').innerHTML = filtered.map(({occurred_at, source, level, message, detail, displayTime}) =>
+    `<li><div class="log-meta muted"><time datetime="${escape(occurred_at)}">${escape(displayTime)}</time><span>${escape(source)} · ${escape(level)}</span></div><strong>${escape(message)}</strong>${detail ? `<code>${escape(detail)}</code>` : ''}</li>`).join('');
+}
+
+async function loadLogs() {
+  const state = logView;
+  if (!state || state.pending) return;
+  state.pending = true;
+  el('refresh-logs').setAttribute('aria-disabled', 'true');
+  text('log-error');
+  paintLogs();
+  try {
+    const {entries} = await api('settings/logs');
+    if (state !== logView) return;
+    if (!Array.isArray(entries) || entries.length > 500 || entries.some(row => !row ||
+        !['occurred_at','source','level','message','event'].every(key => typeof row[key] === 'string') ||
+        (row.detail !== null && typeof row.detail !== 'string') || !Number.isFinite(Date.parse(row.occurred_at)))) throw new Error('Invalid log response');
+    state.entries = entries.map(row => {
+      const displayTime = new Date(row.occurred_at).toLocaleString();
+      return {...row, displayTime, search:[row.occurred_at, displayTime, row.source, row.level, row.message, row.event, row.detail].join(' ').toLowerCase()};
+    });
+  } catch (error) {
+    if (state !== logView) return;
+    if (error.status === 401) return refresh(true);
+    if (error.status === 403) {
+      state.entries = null;
+      text('log-error', 'Only the owner can read Roost logs.');
+      return;
+    }
+    text('log-error', state.entries ? 'Could not refresh logs. Showing the last loaded entries.' : 'Could not load logs. Try Refresh.');
+  } finally {
+    if (state === logView) {
+      state.pending = false;
+      el('refresh-logs').removeAttribute('aria-disabled');
+      paintLogs();
+    }
+  }
+}
+
+el('log-search').addEventListener('input', paintLogs);
+el('refresh-logs').addEventListener('click', loadLogs);
+
 function render(focus = false) {
   if (!profile) return;
   const previous = document.activeElement;
@@ -871,9 +932,15 @@ function render(focus = false) {
   }
   const household = page === 'settings' && tab === 'household';
   const access = page === 'settings' && tab === 'access' && owner() && proxySettingsSupported;
+  const logs = page === 'settings' && tab === 'logs' && owner() && logsSupported;
   const enteringAccess = access && el('allowed-urls').hidden;
   el('household').hidden = !household;
   el('allowed-urls').hidden = !access;
+  if (logs && !logView) {
+    el('server-logs').hidden = false;
+    logView = {entries:null, pending:false};
+    void loadLogs();
+  } else if (!logs && logView) closeLogs();
   el('manage').hidden = !owner();
   el('member-info').hidden = owner();
   const roomsHeading = '<div class="sectionhead"><h2>Rooms</h2></div>';
@@ -893,7 +960,7 @@ function render(focus = false) {
   else view.innerHTML = header(owner() ? 'Owner workspace' : 'Household', 'Settings', 'Manage connections and household access.') +
     `<div class="narrow">
       <section class="panel version-panel" aria-labelledby="current-version"><h2 id="current-version">Current version</h2><span class="muted">${escape(buildVersion)}</span></section>
-      <div class="settings-tabs" role="group" aria-label="Settings sections">${Object.entries({integrations:'Integrations', household:'Household', ...(owner() && proxySettingsSupported && {access:'Access'})}).map(([name, label]) => `<button type="button" class="ghost" data-tab="${name}" aria-pressed="${tab === name}">${label}</button>`).join('')}</div>${tab === 'integrations' ? `<section class="panel"><div class="sidehead"><h2>Integrations</h2>${addButton()}</div><div class="settingsbody">${connections()}</div></section>` : ''}
+      <div class="settings-tabs" role="group" aria-label="Settings sections">${Object.entries({integrations:'Integrations', household:'Household', ...(owner() && proxySettingsSupported && {access:'Access'}), ...(owner() && logsSupported && {logs:'Logs'})}).map(([name, label]) => `<button type="button" class="ghost" data-tab="${name}" aria-pressed="${tab === name}">${label}</button>`).join('')}</div>${tab === 'integrations' ? `<section class="panel"><div class="sidehead"><h2>Integrations</h2>${addButton()}</div><div class="settingsbody">${connections()}</div></section>` : ''}
     </div>`;
   document.title = `${view.querySelector('h1').textContent} · Roost`;
   if (household) loadAccounts();
@@ -1687,7 +1754,7 @@ function readRoute() {
   if (!hash.startsWith('#/')) return {page:'home'};
   const [page, section, item, ...extra] = hash.slice(2).split('/');
   if (section === undefined && pages.includes(page)) return {page};
-  if (page === 'settings' && item === undefined && ['integrations', 'household', 'access'].includes(section)) return {page, tab:section};
+  if (page === 'settings' && item === undefined && ['integrations', 'household', 'access', 'logs'].includes(section)) return {page, tab:section};
   if (page === 'automations' && section === 'new' && item === undefined) return {page, editor:''};
   if (page === 'automations' && section === 'edit' && item && !extra.length) {
     try { return {page, editor:decodeURIComponent(item)}; }
@@ -1725,7 +1792,8 @@ function returnTo(route) {
 
 function applyRoute(route, focus = true, initial = false) {
   if (!profile) return;
-  const nextTab = route.tab === 'access' && (!owner() || !proxySettingsSupported) ? 'integrations' : route.tab ?? 'integrations';
+  const unavailableTab = (route.tab === 'access' && (!owner() || !proxySettingsSupported)) || (route.tab === 'logs' && (!owner() || !logsSupported));
+  const nextTab = unavailableTab ? 'integrations' : route.tab ?? 'integrations';
   const nextEditor = owner() ? route.editor ?? null : null;
   const previousPage = page, previousId = deviceDetail?.id, previousEditor = automationEditor;
   if (!initial && page === route.page && tab === nextTab && previousId === route.id && previousEditor === nextEditor) return;

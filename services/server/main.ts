@@ -18,6 +18,7 @@ import { createMysaAdapter, type MysaAdapter } from './mysa.js';
 import { mysaHome } from './mysa-home.js';
 import { listenerPort } from './port.js';
 import { allowedUrls, allowedUrlsPath, configuredOrigins } from './origins.js';
+import { logsPath, operationalLogs, type RecordOperationalLog } from './operational-logs.js';
 import { Problem, json } from './http.js';
 
 const maxBody = 64 * 1024;
@@ -89,7 +90,7 @@ export async function startServer({dbPath,port,origins=[],kasaAdapter=createKasa
   let byHost=(host: string)=>configured.get(host);
   const files=assets();
   const index=files.get('/')!;
-  index.body=index.body.replace('</head>','<meta name="roost-mysa" content="homekit"></head>');
+  index.body=index.body.replace('</head>','<meta name="roost-mysa" content="homekit"><meta name="roost-logs" content="available"></head>');
   let held=false;
   const maintenanceActive=()=>{
     let blocked=true; // An indeterminate hold must not admit traffic or polling.
@@ -109,6 +110,7 @@ export async function startServer({dbPath,port,origins=[],kasaAdapter=createKasa
   let mysa:ReturnType<typeof mysaHome>|undefined;
   let automations:ReturnType<typeof automationHome>|undefined;
   let historySweep:NodeJS.Timeout|undefined;
+  let recordLog:RecordOperationalLog|undefined;
   let actualPort=0;
   let handle:((req:Request,peer:string,extendMysaDeadline:()=>void)=>Promise<Response>)|undefined;
   const options={maxHeaderSize:16*1024,headersTimeout:3000,requestTimeout:10000,keepAliveTimeout:5000};
@@ -131,7 +133,10 @@ export async function startServer({dbPath,port,origins=[],kasaAdapter=createKasa
         if(requiresGate && maintenanceActive()) throw new Problem(503,'Roost is in maintenance');
         response=handle?await handle(req,peer,()=>out.setTimeout(25_000)):json({error:'Roost is starting'},503);
       } catch(error) {
-        if (!(error instanceof Problem)) console.error('Roost request failed:',error instanceof Error?error.name:'unknown error');
+        if (!(error instanceof Problem)) {
+          recordLog?.('request-failure');
+          console.error('Roost request failed:',error instanceof Error?error.name:'unknown error');
+        }
         response=error instanceof Problem?json({error:error.message},error.status):json({error:'Internal server error'},500);
       }
       try { await send(out,incoming.method,response); }
@@ -168,12 +173,14 @@ export async function startServer({dbPath,port,origins=[],kasaAdapter=createKasa
       throw new Error('Windows service owner setup requires the exact HTTP listener origin');
     }
     db.exec(`PRAGMA busy_timeout=3000; PRAGMA secure_delete=ON; CREATE TABLE IF NOT EXISTS records(kind TEXT NOT NULL,id TEXT NOT NULL,body BLOB NOT NULL,PRIMARY KEY(kind,id)) WITHOUT ROWID;`);
+    const logs=operationalLogs(db);
+    recordLog=logs.record;
     const history=deviceHistory(db);
     retireSmartThings(db);
     history.prune();
     historySweep=setInterval(()=>{
       try { if (!maintenanceActive()) history.prune(); }
-      catch { console.error('Roost could not prune device history'); }
+      catch { logs.record('history-prune'); console.error('Roost could not prune device history'); }
     },60 * 60_000).unref();
     authDb=new DatabaseSync(path);
     authDb.exec('PRAGMA busy_timeout=3000; PRAGMA secure_delete=ON');
@@ -183,7 +190,7 @@ export async function startServer({dbPath,port,origins=[],kasaAdapter=createKasa
         // Retire the marker first so the broker stops issuing new grants.
         for (const file of [desktopSetup.pendingFile,desktopSetup.grantFile]) {
           try { rmSync(file,{force:true}); }
-          catch { console.error('Roost could not clear a desktop owner setup file'); }
+          catch { logs.record('owner-setup-cleanup'); console.error('Roost could not clear a desktop owner setup file'); }
         }
       },
     });
@@ -191,9 +198,10 @@ export async function startServer({dbPath,port,origins=[],kasaAdapter=createKasa
     const access=allowedUrls(db,origins.length ? origins : [localOrigin,new URL(`http://localhost:${actualPort}`)],!auth.needsOwnerSetup());
     byHost=access.byHost;
     const unavailable=(id: string)=>automations?.invalidate(id);
-    const localKasa=kasa=kasaHome(db,kasaAdapter,history,maintenance ? maintenanceActive : undefined,unavailable);
-    const localMysa=mysa=mysaHome(db,mysaAdapter,{blocked:maintenanceActive,localOrigin:localOrigin.origin,pollMs:mysaPollMs});
+    const localKasa=kasa=kasaHome(db,kasaAdapter,history,maintenance ? maintenanceActive : undefined,unavailable,logs.record);
+    const localMysa=mysa=mysaHome(db,mysaAdapter,{blocked:maintenanceActive,localOrigin:localOrigin.origin,pollMs:mysaPollMs,recordLog:logs.record});
     const localAutomations=automations=automationHome(db, {
+      recordLog:logs.record,
       blocked:maintenanceActive,
       operate:(device,on,guard,expected) => localKasa.operate(device.id,on,guard,expected),
     });
@@ -210,6 +218,11 @@ export async function startServer({dbPath,port,origins=[],kasaAdapter=createKasa
         if(session.role!=='owner') throw new Problem(403,'Only the owner can manage allowed URLs');
         return access.route(req);
       }
+      if(path===logsPath) {
+        if(session.role!=='owner') throw new Problem(403,'Only the owner can read Roost logs');
+        if(!read) return Response.json({error:'Method not allowed'},{status:405,headers:{Allow:'GET, HEAD','Cache-Control':'no-store'}});
+        return Response.json({entries:logs.list()},{headers:{'Cache-Control':'no-store'}});
+      }
       const recheck=()=>auth.session(req);
       const mysaResponse=await localMysa.route(req,path,session,recheck,extendMysaDeadline);
       if(mysaResponse)return mysaResponse;
@@ -225,6 +238,7 @@ export async function startServer({dbPath,port,origins=[],kasaAdapter=createKasa
       if(kasaResponse)return kasaResponse;
       return await routeHome(db,req,localAutomations.virtualDevices)??json({error:'Not found'},404);
     };
+    if(!maintenanceActive()) logs.record('server-start');
     return {url, port:actualPort, close:shutdown, setupCode:!desktopSetup && origins.length ? pendingSetupCode(db) : undefined};
   } catch(error) {await shutdown();throw error;}
 }

@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import type { DatabaseSync, SQLOutputValue } from 'node:sqlite';
 import { json, jsonBody, Problem } from './http.js';
+import type { RecordOperationalLog } from './operational-logs.js';
 
 const path = '/api/v1/automations';
 const keys = ['device_ids', 'enabled', 'virtual_device_name'];
@@ -12,6 +13,7 @@ type Automation = {id: string; device_ids: string[]; enabled: boolean; virtual_d
 type PowerDevice = {id: string; lane: string; on: boolean; reachable: boolean};
 type Snapshot = {values: Map<string, boolean>; observedAt: string};
 type Options = {
+  recordLog?: RecordOperationalLog;
   operate: (device: PowerDevice, on: boolean | undefined, guard: Guard, expected?: boolean) => Promise<{on: boolean}>;
   blocked: () => boolean;
 };
@@ -182,7 +184,7 @@ export function automationHome(db: DatabaseSync, options: Options) {
         const rule = read<Automation>(record.get(id)?.body);
         if (rule?.enabled) await pollGroup(rule);
       }
-    })().catch(() => console.error('Roost could not check synchronization groups')).finally(() => { polling = undefined; });
+    })().catch(() => { options.recordLog?.('automation-poll'); console.error('Roost could not check synchronization groups'); }).finally(() => { polling = undefined; });
   }
   const timer = setInterval(poll,pollInterval).unref();
   async function stop() {

@@ -97,6 +97,16 @@
           </fieldset>
         </div>
       </section>
+      <section id="server-logs" class="panel narrow" aria-labelledby="logs-title" hidden>
+        <div class="sidehead"><h2 id="logs-title">Logs</h2><button id="refresh-logs" type="button" class="soft">Refresh</button></div>
+        <div class="settingsbody">
+          <label for="log-search">Search logs</label>
+          <input id="log-search" type="search" maxlength="120" autocomplete="off" spellcheck="false" placeholder="Search by source, message, or stage">
+          <p id="log-error" class="error" role="alert"></p>
+          <p id="log-status" class="muted" role="status"></p>
+          <ul id="log-results" class="log-list" aria-label="Log entries, newest first"></ul>
+        </div>
+      </section>
       <p id="home-status" class="notice" role="status"></p>
       <p id="home-error" class="notice error" role="alert"></p>
     </div>

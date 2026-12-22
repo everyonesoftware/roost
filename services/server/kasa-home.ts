@@ -3,6 +3,7 @@ import type { DatabaseSync } from 'node:sqlite';
 import { clearInterval, setInterval } from 'node:timers';
 import type { DeviceHistory } from './home.js';
 import { json, jsonBody, Problem } from './http.js';
+import type { RecordOperationalLog } from './operational-logs.js';
 import { isKasaAddress, KasaNetworkSelection, KasaTcpCapacity, maxKasaNetworks, type KasaAdapter, type KasaCandidate } from './kasa.js';
 
 const lifetime = 120_000;
@@ -24,7 +25,7 @@ type Binding = { key: string; address: string };
 type Connection = { id: string; name: string; model: string; kind: 'switch'; provider: 'kasa'; room: string; simulated: false; on: boolean; last_seen_at: string; outlet?: number; reachable?: boolean };
 type Session = { id: number; role: string };
 
-export function kasaHome(db: DatabaseSync, adapter: KasaAdapter, history: DeviceHistory, maintenanceActive?: () => boolean, unavailable?: (id: string) => void) {
+export function kasaHome(db: DatabaseSync, adapter: KasaAdapter, history: DeviceHistory, maintenanceActive?: () => boolean, unavailable?: (id: string) => void, recordLog?: RecordOperationalLog) {
   const binding = db.prepare("SELECT body FROM records WHERE kind='kasa-binding' AND id=?");
   const bindings = db.prepare("SELECT id,body FROM records WHERE kind='kasa-binding'");
   const homeDevice = db.prepare("SELECT body FROM records WHERE kind='device' AND id=?");
@@ -126,7 +127,7 @@ export function kasaHome(db: DatabaseSync, adapter: KasaAdapter, history: Device
     if (workers.some(result => result.status === 'rejected')) throw new Error('Kasa poll worker failed');
   }
   const timer = setInterval(() => {
-    polling ??= poll().catch(() => { console.error('Roost could not poll enrolled Kasa devices'); }).finally(() => { polling = undefined; });
+    polling ??= poll().catch(() => { recordLog?.('kasa-poll'); console.error('Roost could not poll enrolled Kasa devices'); }).finally(() => { polling = undefined; });
   }, pollInterval).unref();
   async function stop() {
     stopped = true;

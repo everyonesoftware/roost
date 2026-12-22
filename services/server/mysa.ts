@@ -300,10 +300,19 @@ function validatedPairing(endpoint: MysaEndpoint, pairing: MysaPairing | Pairing
 type Work = { operation: "pair"; pin: string } | { operation: "read" | "unpair"; pairing: PairingData };
 type Job = Work & { roostMysa: true; endpoint: MysaEndpoint };
 type Reply<T> = { value: T } | { error: string };
+type PairingStage = "pairing" | "transport-recheck" | "worker-start" | "setup-code-check" | "pair-setup-start" | "pair-setup-finish" | "pairing-receipt" | "local-journal";
+export class MysaPairingFailure extends Error {
+  constructor(readonly stage: PairingStage, readonly outcome: "failed" | "timeout" | "worker-exit", message = "Mysa HomeKit pairing was not confirmed") {
+    super(message);
+  }
+}
+type WorkerMessage<T> = Reply<T> | { stage: PairingStage };
+type IpClient = import("hap-controller/lib/transport/ip/http-client.js").default;
 // The package is CommonJS with a transpiled default export. Type the narrow IP surface we use.
 interface HttpClient {
   verifyPin(pin: string): void;
-  pairSetup(pin: string, method: number): Promise<void>;
+  startPairing: IpClient["startPairing"];
+  finishPairing: IpClient["finishPairing"];
   getLongTermData(): PairingData | null;
   getAccessories(): Promise<{ accessories: unknown }>;
   getCharacteristics(ids: string[]): Promise<{ characteristics: unknown }>;
@@ -322,8 +331,11 @@ function runWorker<T>(endpoint: MysaEndpoint, work: Work, timeoutMs: number, sig
   return new Promise((resolve, reject) => {
     let settled = false;
     let reply: Reply<T> | undefined;
+    let stage: PairingStage = "worker-start";
+    const failure = (message: string, outcome: MysaPairingFailure["outcome"] = "failed") => work.operation === "pair"
+      ? new MysaPairingFailure(stage,outcome,message) : new Error(message);
     const abort = () => stop(new Error("Mysa HomeKit request cancelled"));
-    const deadline = setTimeout(() => stop(new Error("Mysa HomeKit request timed out")), timeoutMs);
+    const deadline = setTimeout(() => stop(failure("Mysa HomeKit request timed out","timeout")), timeoutMs);
     function finish(): boolean {
       if (settled) return false;
       settled = true;
@@ -336,18 +348,19 @@ function runWorker<T>(endpoint: MysaEndpoint, work: Work, timeoutMs: number, sig
       // The library does not expose cancellation, including during Pair Verify.
       void worker.terminate().then(() => reject(error), () => reject(new Error("Mysa HomeKit worker could not be stopped")));
     }
-    worker.once("message", (result: Reply<T>) => {
+    worker.on("message", (result: WorkerMessage<T>) => {
       if (settled) return;
+      if ("stage" in result) { stage = result.stage; return; }
       // Deliver authenticated completion before waiting for worker shutdown.
       try { if ("value" in result) confirmed?.(result.value); }
-      catch { stop(new Error("Could not save the HomeKit acknowledgement")); return; }
+      catch { stage = "local-journal"; stop(failure("Could not save the HomeKit acknowledgement")); return; }
       reply = result;
     });
-    worker.once("error", () => stop(new Error("Mysa HomeKit worker failed")));
+    worker.once("error", () => stop(failure("Mysa HomeKit worker failed","worker-exit")));
     worker.once("exit", (code) => {
       if (!finish()) return;
-      if (code !== 0 || !reply) reject(new Error("Mysa HomeKit worker exited without a result"));
-      else if ("error" in reply) reject(new Error(reply.error));
+      if (code !== 0 || !reply) reject(failure("Mysa HomeKit worker exited without a result","worker-exit"));
+      else if ("error" in reply) reject(failure(reply.error));
       else resolve(reply.value);
     });
     signal?.addEventListener("abort", abort, { once: true });
@@ -414,7 +427,7 @@ async function removeOwnPairing(client: HttpClient, pairing: PairingData): Promi
   await client.removePairing(own);
 }
 
-async function execute(job: Job): Promise<MysaPairing | MysaReading | void> {
+async function execute(job: Job, progress: (stage: PairingStage) => void): Promise<MysaPairing | MysaReading | void> {
   // Load only the pinned IP client, never its top-level BLE entry point.
   const { default: Client } = require("hap-controller/lib/transport/ip/http-client.js") as {
     default: new (id: string, address: string, port: number, pairing: PairingData | undefined, options: { usePersistentConnections: boolean }) => HttpClient;
@@ -425,8 +438,14 @@ async function execute(job: Job): Promise<MysaPairing | MysaReading | void> {
   try {
     if (job.operation === "pair") {
       const { PairMethods } = require("hap-controller/lib/protocol/pairing-protocol.js") as typeof import("hap-controller/lib/protocol/pairing-protocol.js");
+      progress("setup-code-check");
       client.verifyPin(job.pin);
-      await client.pairSetup(job.pin, featureFlags & 1 ? PairMethods.PairSetupWithAuth : PairMethods.PairSetup);
+      // The pinned client's pairSetup is startPairing followed by finishPairing on the same connection.
+      progress("pair-setup-start");
+      const setup = await client.startPairing(featureFlags & 1 ? PairMethods.PairSetupWithAuth : PairMethods.PairSetup);
+      progress("pair-setup-finish");
+      await client.finishPairing(setup, job.pin);
+      progress("pairing-receipt");
       return { ...validatedPairing(job.endpoint, client.getLongTermData()) };
     }
     // The IP client's encrypted request authenticates the stored accessory identity and key before any operation.
@@ -444,7 +463,7 @@ if (!isMainThread && workerData?.roostMysa === true && parentPort) {
     // Exit this dedicated worker even if such a socket is still open.
     setImmediate(() => process.exit(0));
   }
-  void execute(workerData).then(value => send({ value }), () => {
+  void execute(workerData, stage => port.postMessage({ stage })).then(value => send({ value }), () => {
     // Never forward library errors, wire payloads, or pairing materials to application logs.
     send({ error: workerData.operation === "pair" ? "Mysa HomeKit pairing was not confirmed; check pairing status before retrying"
       : workerData.operation === "unpair" ? "Mysa HomeKit could not safely remove Roost's pairing" : "Mysa HomeKit could not confirm an ambient reading" });
@@ -518,7 +537,7 @@ export function createMysaTransport({ inventory = networkInterfaces, openUdp = (
       const { valid } = localEndpoint(endpoint);
       if (typeof pin !== "string" || !/^\d{3}-\d{2}-\d{3}$/.test(pin)) throw new Error("Expected a HomeKit setup code");
       const original = evidence.get(endpoint);
-      const unconfirmed = () => new Error("The selected Mysa identity and pairing availability could not be confirmed");
+      const unconfirmed = () => new MysaPairingFailure("transport-recheck","failed","The selected Mysa identity and pairing availability could not be confirmed");
       if (original && original.key !== endpointKey(valid)) throw unconfirmed();
       if (original?.verification) {
         // The route verifies the accessory, then rechecks the actor immediately before calling pair.

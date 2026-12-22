@@ -31,7 +31,7 @@ test('the shared Add devices workflow pairs Mysa alongside Kasa and checks an un
   const scratch = await mkdtemp(join(tmpdir(), 'roost-mysa-ui-'));
   const password = 'disposable Mysa browser password';
   const endpoint = {address:'192.168.68.69', id:'C2:AA:BB:CC:DD:EE',port:57959,featureFlags:0};
-  const candidate = {endpoint, name:'Mysa-C2AABBCCDDEE', model:'Mysa-1234', availableToPair:true};
+  const candidate = {endpoint, name:'Mysa-7d366c', model:'Mysa-1234', availableToPair:true};
   const kasa = {key:'lamp', address:'192.168.68.88', kind:'switch', name:'Desk lamp', model:'Fixture plug', on:false};
   let server, pairs = 0, removals = 0, reads = 0, temperature = 19.5, online = true, paired = false;
   try {
@@ -58,7 +58,7 @@ test('the shared Add devices workflow pairs Mysa alongside Kasa and checks an un
       await waitFor('#live-kasa [data-select]');
       await waitFor('#live-mysa [data-select]');
       const discovery = '#live-mysa .result';
-      assert.match(await evaluate(`document.querySelector('${discovery}').innerText`), /Mysa thermostat · CCDDEE/);
+      assert.equal(await evaluate(`document.querySelector('${discovery} strong').textContent`), 'Mysa-7d366c');
       assert.match(await evaluate(`document.querySelector('${discovery}').innerText`), /Mysa-1234/);
       assert.doesNotMatch(await evaluate(`document.querySelector('${discovery}').innerText`), /192\.168\.68\.69/);
       await evaluate(`document.querySelector('${discovery} summary').focus()`);
@@ -241,6 +241,17 @@ test('ambiguous Mysa pairing keeps confirmed additions and requires a fresh deli
       await until('Office Mysa saved locally', () => evaluate(`(${row(pending.name)})?.textContent.includes('Already added')`));
       assert.equal(pendingPairs, 1);
       await click('[data-close]');
+      await click('[data-page=settings]');
+      await click('[data-tab=logs]');
+      await until('Recorded pairing failure appears in Logs', () => evaluate(`document.querySelector('#log-results')?.textContent.includes('stage=pairing outcome=failed')`));
+      await evaluate(`document.querySelector('#log-search').focus()`);
+      await send('Input.insertText', {text:'LOCAL-SAVE'});
+      await until('Search filters the recorded pairing stages', () => evaluate(`document.querySelector('#log-results').textContent.includes('stage=local-save') && !document.querySelector('#log-results').textContent.includes('stage=pairing')`));
+      assert.equal(await evaluate('document.activeElement.id'), 'log-search');
+      await click('#refresh-logs');
+      await waitFor('#refresh-logs:not([aria-disabled=true])');
+      assert.equal(await evaluate('document.querySelector("#log-search").value'), 'LOCAL-SAVE');
+      await click('[data-page=devices]');
       db.exec(`CREATE TRIGGER fixture_remove_failure BEFORE DELETE ON records WHEN OLD.kind='device' AND json_extract(OLD.body, '$.name')='Office Mysa' BEGIN SELECT RAISE(ABORT, 'fixture'); END`);
       await click('[data-manage-device][aria-label="Options for Office Mysa"]');
       await click('[data-remove-device]');
