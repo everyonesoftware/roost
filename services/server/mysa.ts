@@ -3,6 +3,7 @@ import { createSocket } from "node:dgram";
 import type { Socket } from "node:dgram";
 import { createRequire } from "node:module";
 import { isIPv4 } from "node:net";
+import type { Socket as TcpSocket } from "node:net";
 import { networkInterfaces } from "node:os";
 import { isMainThread, parentPort, Worker, workerData } from "node:worker_threads";
 import type { PairingData } from "hap-controller/lib/protocol/pairing-protocol.js";
@@ -15,7 +16,7 @@ export type MysaReading = { temperatureC: number; humidityPercent: number | null
 export interface MysaAdapter {
   discover(networkIds?: readonly string[]): Promise<MysaCandidate[]>;
   verify(candidate: MysaCandidate): Promise<MysaCandidate | undefined>;
-  pair(endpoint: MysaEndpoint, pin: string, confirmed?: (pairing: MysaPairing) => void): Promise<MysaPairing>;
+  pair(endpoint: MysaEndpoint, pin: string, confirmed?: (pairing: MysaPairing) => void, trace?: (event: string) => void): Promise<MysaPairing>;
   read(endpoint: MysaEndpoint, pairing: MysaPairing, signal?: AbortSignal): Promise<MysaReading>;
   unpair(endpoint: MysaEndpoint, pairing: MysaPairing, confirmed?: () => void): Promise<void>;
 }
@@ -306,7 +307,7 @@ export class MysaPairingFailure extends Error {
     super(message);
   }
 }
-type WorkerMessage<T> = Reply<T> | { stage: PairingStage };
+type WorkerMessage<T> = Reply<T> | { stage: PairingStage } | { trace: string };
 type IpClient = import("hap-controller/lib/transport/ip/http-client.js").default;
 // The package is CommonJS with a transpiled default export. Type the narrow IP surface we use.
 interface HttpClient {
@@ -320,7 +321,7 @@ interface HttpClient {
   removePairing(id: Buffer): Promise<void>;
   close(): Promise<void>;
 }
-function runWorker<T>(endpoint: MysaEndpoint, work: Work, timeoutMs: number, signal?: AbortSignal, confirmed?: (value:T) => void): Promise<T> {
+function runWorker<T>(endpoint: MysaEndpoint, work: Work, timeoutMs: number, signal?: AbortSignal, confirmed?: (value:T) => void, trace?: (event:string) => void): Promise<T> {
   if (signal?.aborted) return Promise.reject(new Error("Mysa HomeKit request cancelled"));
   const worker = new Worker(new URL(import.meta.url), {
     workerData: { roostMysa: true, endpoint, ...work } satisfies Job,
@@ -350,7 +351,8 @@ function runWorker<T>(endpoint: MysaEndpoint, work: Work, timeoutMs: number, sig
     }
     worker.on("message", (result: WorkerMessage<T>) => {
       if (settled) return;
-      if ("stage" in result) { stage = result.stage; return; }
+      if ("stage" in result) { stage = result.stage; trace?.(`step=${stage} event=phase`); return; }
+      if ("trace" in result) { trace?.(`step=${stage} ${result.trace}`); return; }
       // Deliver authenticated completion before waiting for worker shutdown.
       try { if ("value" in result) confirmed?.(result.value); }
       catch { stage = "local-journal"; stop(failure("Could not save the HomeKit acknowledgement")); return; }
@@ -427,7 +429,71 @@ async function removeOwnPairing(client: HttpClient, pairing: PairingData): Promi
   await client.removePairing(own);
 }
 
-async function execute(job: Job, progress: (stage: PairingStage) => void): Promise<MysaPairing | MysaReading | void> {
+type Headers = { statusCode:number; headers:string[] };
+type PairingParser = { execute(data:Buffer): unknown; onHeadersComplete: (response:Headers) => unknown; onMessageComplete: () => unknown };
+type PairingConnection = {
+  socket?: TcpSocket;
+  _open(): Promise<void>;
+  _requestClear(data:Buffer, readEvents?:boolean): Promise<unknown>;
+  _buildHttpResponseParser(resolve:unknown): PairingParser;
+};
+
+function observePairingHttp(trace:(event:string) => void) {
+  // These hooks are private to the pinned IP client. This dedicated pairing worker
+  // owns the prototype; read/unpair workers never install the hooks. Don't alter I/O or parsing.
+  const {default:Connection} = require("hap-controller/lib/transport/ip/http-connection.js") as {default:{prototype:PairingConnection}};
+  const proto = Connection.prototype;
+  const open = proto._open, request = proto._requestClear, build = proto._buildHttpResponseParser;
+  if ([open,request,build].some(hook => typeof hook !== "function")) { trace("event=observer-unavailable"); return; }
+  const seen = new WeakSet<TcpSocket>();
+  proto._open = function () {
+    const opened = open.call(this);
+    const socket = this.socket;
+    if (socket && !seen.has(socket)) {
+      seen.add(socket);
+      socket.once("connect", () => trace("event=tcp-connect"));
+      socket.once("end", () => trace("event=tcp-peer-end"));
+      socket.once("close", () => trace("event=tcp-close"));
+      socket.once("error", (error:NodeJS.ErrnoException) => {
+        const code = error.code;
+        trace(`event=tcp-error code=${code && /^(?:ECONNREFUSED|ECONNRESET|ENETUNREACH|EHOSTUNREACH|ETIMEDOUT|EACCES|EADDRNOTAVAIL|EPIPE)$/.test(code) ? code : "other"}`);
+      });
+    }
+    return opened;
+  };
+  proto._requestClear = function (...args) {
+    trace("event=request-start");
+    return request.apply(this,args);
+  };
+  proto._buildHttpResponseParser = function (resolve) {
+    // In this client the clear-text parser is created immediately after socket.write returns.
+    trace("event=request-written");
+    const parser = build.call(this,resolve);
+    const headersComplete = parser.onHeadersComplete, messageComplete = parser.onMessageComplete;
+    const execute = parser.execute;
+    let received = false;
+    parser.execute = function (data) {
+      if (!received) { received = true; trace("event=response-bytes"); }
+      const result = execute.call(this,data);
+      if (result instanceof Error) trace("event=http-parse-error");
+      return result;
+    };
+    parser.onHeadersComplete = function (response) {
+      const names = response.headers.filter((_,index)=>index % 2 === 0).map(name=>name.toLowerCase());
+      const framing = names.includes("transfer-encoding") ? "transfer-encoding" : names.includes("content-length") ? "content-length" : "none";
+      const status = Number.isInteger(response.statusCode) && response.statusCode >= 100 && response.statusCode <= 999 ? response.statusCode : 0;
+      trace(`event=http-headers status=${status} framing=${framing}`);
+      return headersComplete.call(this,response);
+    };
+    parser.onMessageComplete = function () {
+      trace("event=http-complete");
+      return messageComplete.call(this);
+    };
+    return parser;
+  };
+}
+
+async function execute(job: Job, progress: (stage: PairingStage) => void, trace:(event:string) => void): Promise<MysaPairing | MysaReading | void> {
   // Load only the pinned IP client, never its top-level BLE entry point.
   const { default: Client } = require("hap-controller/lib/transport/ip/http-client.js") as {
     default: new (id: string, address: string, port: number, pairing: PairingData | undefined, options: { usePersistentConnections: boolean }) => HttpClient;
@@ -437,11 +503,13 @@ async function execute(job: Job, progress: (stage: PairingStage) => void): Promi
   const client = new Client(id, address, port, pairing, { usePersistentConnections: true });
   try {
     if (job.operation === "pair") {
+      observePairingHttp(trace);
       const { PairMethods } = require("hap-controller/lib/protocol/pairing-protocol.js") as typeof import("hap-controller/lib/protocol/pairing-protocol.js");
       progress("setup-code-check");
       client.verifyPin(job.pin);
       // The pinned client's pairSetup is startPairing followed by finishPairing on the same connection.
       progress("pair-setup-start");
+      trace(featureFlags & 1 ? "event=method-with-auth" : "event=method-standard");
       const setup = await client.startPairing(featureFlags & 1 ? PairMethods.PairSetupWithAuth : PairMethods.PairSetup);
       progress("pair-setup-finish");
       await client.finishPairing(setup, job.pin);
@@ -463,7 +531,7 @@ if (!isMainThread && workerData?.roostMysa === true && parentPort) {
     // Exit this dedicated worker even if such a socket is still open.
     setImmediate(() => process.exit(0));
   }
-  void execute(workerData, stage => port.postMessage({ stage })).then(value => send({ value }), () => {
+  void execute(workerData, stage => port.postMessage({ stage }), trace => port.postMessage({ trace })).then(value => send({ value }), () => {
     // Never forward library errors, wire payloads, or pairing materials to application logs.
     send({ error: workerData.operation === "pair" ? "Mysa HomeKit pairing was not confirmed; check pairing status before retrying"
       : workerData.operation === "unpair" ? "Mysa HomeKit could not safely remove Roost's pairing" : "Mysa HomeKit could not confirm an ambient reading" });
@@ -533,7 +601,7 @@ export function createMysaTransport({ inventory = networkInterfaces, openUdp = (
       evidence.set(candidate.endpoint, { key, status: report.status, verification });
       return expose(report, verification);
     },
-    async pair(endpoint, pin, confirmed) {
+    async pair(endpoint, pin, confirmed, trace) {
       const { valid } = localEndpoint(endpoint);
       if (typeof pin !== "string" || !/^\d{3}-\d{2}-\d{3}$/.test(pin)) throw new Error("Expected a HomeKit setup code");
       const original = evidence.get(endpoint);
@@ -549,7 +617,7 @@ export function createMysaTransport({ inventory = networkInterfaces, openUdp = (
         if (!report?.availableToPair || (original && original.status !== report.status)) throw unconfirmed();
         localEndpoint(valid);
       }
-      return runWorker<MysaPairing>(valid, { operation: "pair", pin }, workerMs, undefined, confirmed);
+      return runWorker<MysaPairing>(valid, { operation: "pair", pin }, workerMs, undefined, confirmed,trace);
     },
     async read(endpoint, pairing, signal) {
       const { valid } = localEndpoint(endpoint);

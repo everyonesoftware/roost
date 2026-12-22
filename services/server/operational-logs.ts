@@ -9,6 +9,7 @@ const catalog = {
   'automation-poll': {level:'error', source:'Automations', message:'Could not check synchronization groups'},
   'mysa-scan': {level:'warning', source:'Mysa', message:'Could not scan for thermostats'},
   'mysa-pairing': {level:'warning', source:'Mysa', message:'Pairing could not finish'},
+  'mysa-pairing-trace': {level:'info', source:'Mysa', message:'Pairing trace'},
   'mysa-poll': {level:'error', source:'Mysa', message:'Could not update thermostat observations'},
   'mysa-finalize': {level:'error', source:'Mysa', message:'Could not finalize a confirmed HomeKit operation'},
   'mysa-unpair': {level:'warning', source:'Mysa', message:'HomeKit did not confirm unpairing'},
@@ -16,6 +17,8 @@ const catalog = {
 
 const limit = 500;
 const pairingDetail = /^stage=(?:pairing|transport-recheck|worker-start|setup-code-check|pair-setup-start|pair-setup-finish|pairing-receipt|local-journal|discovery-recheck|owner-recheck|local-save) outcome=(?:failed|timeout|worker-exit|not-confirmed)$/;
+const tracePrefix = /^attempt=[\da-f]{8} elapsed=\d{1,6}ms step=(?:pairing|transport-recheck|worker-start|setup-code-check|pair-setup-start|pair-setup-finish|pairing-receipt|local-journal|discovery-recheck|owner-recheck|local-save) /;
+const traceEvent = /^event=(?:phase|observer-unavailable|method-standard|method-with-auth|request-start|tcp-connect|tcp-peer-end|tcp-close|request-written|response-bytes|http-parse-error|http-complete|saved|failed|timeout|worker-exit|not-confirmed|tcp-error code=(?:ECONNREFUSED|ECONNRESET|ENETUNREACH|EHOSTUNREACH|ETIMEDOUT|EACCES|EADDRNOTAVAIL|EPIPE|other)|http-headers status=(?:0|[1-9]\d\d) framing=(?:none|content-length|transfer-encoding))$/;
 export type RecordOperationalLog = (event: keyof typeof catalog, detail?: string) => void;
 export const logsPath = '/api/v1/settings/logs';
 
@@ -30,11 +33,16 @@ export function operationalLogs(db: DatabaseSync) {
   const latest = db.prepare('SELECT occurred_at,event,detail FROM operational_logs ORDER BY id DESC LIMIT ?');
   // Never collect console output, raw exceptions, request metadata, or provider payloads.
   function safeDetail(event: string, detail: unknown) {
-    return event === 'mysa-pairing' && typeof detail === 'string' && pairingDetail.test(detail) && !/[\r\n]/.test(detail) ? detail : null;
+    if (typeof detail !== 'string' || /[\r\n]/.test(detail)) return null;
+    if (event === 'mysa-pairing' && pairingDetail.test(detail)) return detail;
+    if (event === 'mysa-pairing-trace' && tracePrefix.test(detail) && traceEvent.test(detail.replace(tracePrefix,''))) return detail;
+    return null;
   }
   const record: RecordOperationalLog = (event, detail) => {
     if (!Object.hasOwn(catalog,event)) return;
-    try { insert.run(new Date().toISOString(),event,safeDetail(event,detail)); }
+    const safe = safeDetail(event,detail);
+    if (event === 'mysa-pairing-trace' && safe === null) return;
+    try { insert.run(new Date().toISOString(),event,safe); }
     catch { /* A log write must not alter the result of the operation being recorded. */ }
   };
   return {record, list: () => latest.all(limit).flatMap(({occurred_at,event,detail}) => {

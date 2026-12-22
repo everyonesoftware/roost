@@ -330,16 +330,26 @@ export function mysaHome(db: DatabaseSync, adapter: MysaAdapter, { blocked, loca
     for (const {id} of picks) operations.add(id);
     const added = await Promise.all(picks.map(async ({id,code,label}):Promise<MysaDevice | 'pending_save' | null> => {
       const selected = scan.candidates.get(id)!;
+      const attemptId = randomUUID().slice(0,8), started = performance.now();
+      let observations = 0;
+      const trace = (event:string) => {
+        recordLog('mysa-pairing-trace',`attempt=${attemptId} elapsed=${Math.round(performance.now()-started)}ms ${event}`);
+      };
+      const failed = (step:string,outcome:string) => {
+        trace(`step=${step} event=${outcome}`);
+        logPairing(step,outcome);
+      };
       let stage = 'discovery-recheck';
       try {
+        trace(`step=${stage} event=phase`);
         const current = await adapter.verify(selected);
         if (!current?.availableToPair || !equalEndpoint(current.endpoint,selected.endpoint) || scans.has(profile.id)) {
-          logPairing('discovery-recheck','not-confirmed');
+          failed(stage,'not-confirmed');
           return null;
         }
         stage = 'owner-recheck';
         await verifyOwner();
-        if (scans.has(profile.id) || discovery.has(profile.id)) return null;
+        if (scans.has(profile.id) || discovery.has(profile.id)) { failed(stage,'not-confirmed'); return null; }
         stage = 'local-journal';
         const previous = savedAttempt.get(id);
         const priorName = previous?.phase === 'pairing' && previous.body ? unpack(previous.body)?.name : undefined;
@@ -347,21 +357,27 @@ export function mysaHome(db: DatabaseSync, adapter: MysaAdapter, { blocked, loca
           provider:'mysa', kind:'thermostat', model:discoveryModel(current),
           simulated:false, room:'Unassigned', reachable:false};
         journal(id,'pairing',{name:device.name});
-        const confirm = (pairing:MysaPairing) => journal(id,'paired',{device,binding:{endpoint:selected.endpoint,pairing}} satisfies Receipt);
+        const confirm = (pairing:MysaPairing) => {
+          journal(id,'paired',{device,binding:{endpoint:selected.endpoint,pairing}} satisfies Receipt);
+          trace('step=local-journal event=saved');
+        };
         try {
-          const pairing = await adapter.pair(selected.endpoint,code,confirm);
+          trace('step=worker-start event=phase');
+          const pairing = await adapter.pair(selected.endpoint,code,confirm,event=>{ if (observations++ < 40) trace(event); });
           if (savedAttempt.get(id)?.phase !== 'paired') confirm(pairing);
         } catch (error) {
           if (savedAttempt.get(id)?.phase !== 'paired') {
             const failure = error instanceof MysaPairingFailure ? error : new MysaPairingFailure('pairing','failed');
-            logPairing(failure.stage,failure.outcome);
+            failed(failure.stage,failure.outcome);
             return null;
           }
         }
         stage = 'local-save';
-        return finishConfirmed(id) ?? null;
+        const saved = finishConfirmed(id);
+        if (saved) trace(`step=${stage} event=saved`);
+        return saved ?? null;
       } catch {
-        logPairing(stage,'failed');
+        failed(stage,'failed');
         return savedAttempt.get(id)?.phase === 'paired' ? 'pending_save' : null;
       }
       finally { operations.delete(id); }

@@ -101,7 +101,13 @@ test('Mysa keeps lost replies unresolved across restart and checks or forgets wi
   const adapter = {
     async discover() { return visible ? [{...choice,availableToPair:!paired}] : []; },
     async verify() { return {...choice,availableToPair:!paired}; },
-    async pair(target,pin) { paired = true; if (++pairs === 1) throw new Error(`fixture dropped pairing reply ${target.address} ${pin}`); return keys; },
+    async pair(target,pin,_confirmed,trace) {
+      trace('step=pair-setup-start event=http-headers status=470 framing=none');
+      trace(`step=pair-setup-start event=http-headers status=470 framing=none ${target.address} ${pin}`);
+      paired = true;
+      if (++pairs === 1) throw new Error(`fixture dropped pairing reply ${target.address} ${pin}`);
+      return keys;
+    },
     async read() { if (!paired) throw new Error('not authorized'); return {temperatureC:20,humidityPercent:null}; },
     async unpair() { if (++removals === 2) paired = false; throw new Error('fixture dropped removal reply'); },
   };
@@ -143,6 +149,11 @@ test('Mysa keeps lost replies unresolved across restart and checks or forgets wi
     const {entries} = JSON.parse(payload);
     assert.equal(entries[0].event,'server-start');
     assert.ok(entries.some(row=>row.event==='mysa-pairing' && row.detail==='stage=pairing outcome=failed'));
+    const traces = entries.filter(row=>row.event==='mysa-pairing-trace').map(row=>row.detail);
+    assert.equal(traces.length,4);
+    const attempt = /^attempt=[a-f0-9]{8}/.exec(traces[0])?.[0];
+    assert.ok(attempt && traces.every(detail=>detail.startsWith(attempt)));
+    assert.match(traces[1],/step=pair-setup-start event=http-headers status=470 framing=none$/);
     assert.equal((await request('settings/logs','POST',{})).status,405);
     visible = false;
     scan = await discover();

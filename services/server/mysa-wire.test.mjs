@@ -6,9 +6,11 @@ import { createServer } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { after, before, test } from 'node:test';
+import { pathToFileURL } from 'node:url';
 import { Accessory, Characteristic, HAPStorage, Service, uuid } from '@homebridge/hap-nodejs';
 import dns from 'dns-packet';
-import { createMysaTransport } from '../../dist/mysa.js';
+const {createMysaTransport} = await import(process.env.ROOST_MYSA_WIRE_MODULE
+  ? pathToFileURL(process.env.ROOST_MYSA_WIRE_MODULE).href : '../../dist/mysa.js');
 
 const require = createRequire(import.meta.url);
 const advertisers = require('@homebridge/hap-nodejs/dist/lib/Advertiser.js');
@@ -17,6 +19,36 @@ const address = '127.0.0.1';
 const id = 'C2:AA:BB:CC:DD:EE';
 const pin = '135-79-246';
 const service = '_hap._tcp.local';
+
+test('pairing trace distinguishes TCP, incomplete HTTP framing, and a worker deadline', {timeout:10_000}, async t => {
+  const sockets = new Set();
+  const server = createServer(socket => {
+    sockets.add(socket);
+    socket.on('close', () => sockets.delete(socket));
+    socket.once('data', () => {
+      socket.write('HTTP/1.1 470');
+      setImmediate(() => socket.write(' fixture-private-reason\r\nX-Private: fixture-secret\r\n\r\n'));
+    });
+  });
+  t.after(() => { for (const socket of sockets) socket.destroy(); server.close(); });
+  server.listen(0,address);
+  await once(server,'listening');
+  const adapter = fixtureTransport(server.address().port,3_000);
+  const [{endpoint}] = await adapter.discover();
+  const trace = [];
+  await assert.rejects(adapter.pair(endpoint,pin,() => assert.fail('not confirmed'),event => trace.push(event)),
+    {stage:'pair-setup-start',outcome:'timeout'});
+  assert.deepEqual(trace.filter(event=>event.startsWith('step=pair-setup-start')), [
+    'step=pair-setup-start event=phase',
+    'step=pair-setup-start event=method-standard',
+    'step=pair-setup-start event=request-start',
+    'step=pair-setup-start event=tcp-connect',
+    'step=pair-setup-start event=request-written',
+    'step=pair-setup-start event=response-bytes',
+    'step=pair-setup-start event=http-headers status=470 framing=none',
+  ]);
+  assert.doesNotMatch(trace.join(' '),/fixture|135-79-246|127\.0\.0\.1/);
+});
 
 function fixtureTransport(hapPort, workerMs = 8_000) {
   class DiscoverySocket extends EventEmitter {
@@ -91,8 +123,12 @@ test('real loopback HAP pairs, authenticates ambient reads, and removes only Roo
   const rechecked = await adapter.verify(discovered);
   assert.deepEqual(rechecked, discovered);
   let pairConfirmations = 0;
-  const pairing = JSON.parse(JSON.stringify(await adapter.pair(endpoint, pin, () => { pairConfirmations++; })));
+  const trace = [];
+  const pairing = JSON.parse(JSON.stringify(await adapter.pair(endpoint, pin, () => { pairConfirmations++; },event=>trace.push(event))));
   assert.equal(pairConfirmations, 1);
+  assert.match(trace.join('\n'), /^step=pair-setup-start event=http-headers status=200 framing=(?:content-length|transfer-encoding)$/m);
+  assert.equal(trace.filter(event=>event.endsWith('event=http-complete')).length,3);
+  assert.ok(trace.includes('step=pairing-receipt event=phase'));
   assert.equal(Object.values(pairing).includes(pin), false);
   await assert.rejects(adapter.pair(rechecked.endpoint, pin), /availability could not be confirmed/);
   assert.deepEqual(await adapter.read(endpoint, pairing), { temperatureC: 19.5, humidityPercent: 42 });

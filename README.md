@@ -39,7 +39,7 @@ Roost shows room temperature and humidity (when reported) and automatically poll
 
 If you see **Pairing not confirmed**, scan for Mysa again. Roost won't automatically retry. You can enter the setup code and retry only if the thermostat reports that it's available to pair. If it's already paired, Roost can't take over an existing pairing.
 
-If pairing fails again, open **Settings → Logs**, click **Refresh**, and search for `Mysa`. Reproduce with one thermostat at a time. The `stage` and `outcome` distinguish discovery recheck, the start or finish of HomeKit pairing, receipt validation, and local saving without exposing the setup code, keys, address, or raw device replies. Don't reset the thermostat or share its setup code to diagnose an unconfirmed pairing.
+If pairing fails again, open **Settings → Logs**, click **Refresh**, and search for `Pairing trace`. Reproduce with one thermostat at a time. Copy the newest attempt's ID from `attempt=…` into the search box to see only that attempt. The trace records elapsed time, discovery and pairing stages, TCP events, HTTP status and framing, and local saving. It does not include the setup code, keys, address, header values, or response body. Don't reset the thermostat or share its setup code to diagnose an unconfirmed pairing.
 
 The Logs page is owner-only and searches the latest 500 recorded Roost events, newest first. Entries are stored in the private SQLite database, survive service restarts, and start with the build that adds logging. This is an application event log, not a copy of console output or Windows service startup errors.
 
