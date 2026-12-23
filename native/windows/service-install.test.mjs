@@ -65,6 +65,63 @@ test('hosted Setup watchdog preserves timeout diagnostics without accepting a ti
   assert.equal(result.status, 0, result.stdout + result.stderr);
 });
 
+test('hosted Setup watchdog waits for advancing staging but rejects a stall and caps continued progress', { skip: !windows }, () => {
+  const result = run(`$ErrorActionPreference = 'Stop';
+    $ast = [Management.Automation.Language.Parser]::ParseFile(${quote(script('service-installer-smoke'))}, [ref]$null, [ref]$null);
+    foreach ($definition in $ast.FindAll({ param($node) $node -is [Management.Automation.Language.FunctionDefinitionAst] -and
+      $node.Name -in @('Get-SetupCopyProgress', 'Wait-SetupProcess') }, $true)) {
+      . ([scriptblock]::Create($definition.Extent.Text));
+    }
+    $Evidence = Join-Path $env:ROOST_TEST_SCRATCH ('roost-upgrade-watch-' + [Guid]::NewGuid());
+    $program = Join-Path $Evidence 'program';
+    $next = Join-Path ($program + '.update') 'next';
+    [void][IO.Directory]::CreateDirectory($next);
+    function Get-SetupTimeoutState { 'fixture staging state' }
+    $copyProgress = (Get-Command Get-SetupCopyProgress).ScriptBlock;
+    function Get-SetupCopyProgress($clock, $deadline) {
+      if ($mode -eq 'late') { Start-Sleep -Milliseconds 1700; return }
+      & $copyProgress $clock $deadline;
+    }
+    try {
+      $fixture = Join-Path $Evidence 'copy.cjs';
+      [IO.File]::WriteAllText($fixture, @'
+const fs = require('node:fs'), path = require('node:path');
+const [, , dir, mode] = process.argv;
+let count = 0;
+const timer = setInterval(() => {
+  if (mode !== 'idle' || count < 1) fs.writeFileSync(path.join(dir, String(count)), 'fixture');
+  if (mode === 'late' && count === 10) clearInterval(timer);
+  if (++count === 10 && mode === 'finish') {
+    fs.writeFileSync(path.join(dir, '.upgrade-hold'), '1');
+    clearInterval(timer);
+    setTimeout(() => {}, 900);
+  }
+}, 160);
+'@);
+      foreach ($mode in 'finish', 'idle', 'never', 'late') {
+        foreach ($path in [IO.Directory]::GetFiles($next)) { [IO.File]::Delete($path) }
+        $start = [Diagnostics.ProcessStartInfo]::new(${quote(process.execPath)});
+        $start.UseShellExecute = $false;
+        $start.RedirectStandardOutput = $true;
+        $start.RedirectStandardError = $true;
+        foreach ($arg in $fixture, $next, $mode) { $start.ArgumentList.Add($arg) }
+        $child = [Diagnostics.Process]::Start($start);
+        try {
+          $timedOut = $false;
+          try { $report = Wait-SetupProcess $child 'upgrade-from-0.1.39' 1300 3700 800 }
+          catch { if ($_.Exception.Message -notmatch 'upgrade-from-0.1.39 timed out') { throw }; $timedOut = $true }
+          if (-not $child.HasExited) { throw 'watchdog left a child running' }
+          $evidenceText = [IO.File]::ReadAllText((Join-Path $Evidence 'setup-upgrade-from-0.1.39.log'));
+          if ($mode -eq 'finish') {
+            if ($timedOut -or $child.ExitCode -ne 0) { throw 'advancing upgrade did not finish' }
+          } elseif (-not $timedOut -or ($mode -in @('idle', 'late') -and $evidenceText -notmatch 'Timed out after 1300 ms') -or
+              ($mode -eq 'never' -and $evidenceText -notmatch 'Timed out after 3700 ms')) { throw "incorrect watchdog budget for $mode" }
+        } finally { if (-not $child.HasExited) { $child.Kill($true) }; $child.Dispose() }
+      }
+    } finally { [IO.Directory]::Delete($Evidence,$true) }`, 'pwsh.exe');
+  assert.equal(result.status, 0, result.stdout + result.stderr);
+});
+
 test('service installer parses in Windows PowerShell and refuses unelevated mutation', { skip: !windows }, (t) => {
   const install = script('service-install');
   assert.ok(existsSync(install), 'the packaged installer must exist');

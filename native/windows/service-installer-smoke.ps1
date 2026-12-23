@@ -119,11 +119,69 @@ function Get-SetupTimeoutState {
     $proof = [IO.File]::Exists((Join-Path $data '.rollback-probe-proof'))
     return "SCM state=$status; staged=$staged; staged hold=$stagedHold; database snapshot=$snapshot; previous=$swapped; committed=$committed; rollback proof=$proof"
 }
-function Wait-SetupProcess([Diagnostics.Process] $Process, [string] $Operation, [int] $TimeoutMs) {
+function Get-SetupCopyProgress([Diagnostics.Stopwatch] $Clock, [long] $Deadline) {
+    $workspace = $program + '.update'
+    $next = Join-Path $workspace 'next'
+    try {
+        foreach ($path in $workspace, $next) {
+            if (-not [IO.Directory]::Exists($path) -or ([IO.File]::GetAttributes($path) -band [IO.FileAttributes]::ReparsePoint)) { return }
+        }
+        if ([IO.File]::Exists((Join-Path $next '.upgrade-hold'))) { return @{ Finished = $true; Files = 0 } }
+        $options = [IO.EnumerationOptions]::new()
+        $options.AttributesToSkip = [IO.FileAttributes]::ReparsePoint
+        $options.IgnoreInaccessible = $false
+        $options.RecurseSubdirectories = $true
+        $count = 0
+        foreach ($file in [IO.Directory]::EnumerateFiles($next, '*', $options)) {
+            if ($Clock.ElapsedMilliseconds -ge $Deadline) { return }
+            $count++
+        }
+        return @{ Finished = $false; Files = $count }
+    } catch [IO.IOException] { return }
+      catch [UnauthorizedAccessException] { return }
+}
+function Wait-SetupProcess([Diagnostics.Process] $Process, [string] $Operation, [int] $TimeoutMs,
+    [int] $HardLimitMs = 165000, [int] $ProgressWindowMs = 25000) {
     $clock = [Diagnostics.Stopwatch]::StartNew()
     $stdout = $Process.StandardOutput.ReadToEndAsync()
     $stderr = $Process.StandardError.ReadToEndAsync()
-    $exited = $Process.WaitForExit($TimeoutMs)
+    $deadline = $TimeoutMs
+    $observedFiles = -1
+    $copyFinished = $false
+    if ($Operation -cin @('upgrade-from-0.1.36', 'upgrade-from-0.1.39')) {
+        # Quiet Setup doesn't emit progress. Sample only near the usual deadline.
+        # Each new output file proves Setup got past the preceding synchronous copy.
+        $exited = $Process.WaitForExit([Math]::Max(0, $TimeoutMs - $ProgressWindowMs))
+        $interval = [int][Math]::Min(5000, $ProgressWindowMs / 4)
+        while (-not $exited -and $clock.ElapsedMilliseconds -lt $deadline) {
+            $progress = if (-not $copyFinished) { Get-SetupCopyProgress $clock $deadline }
+            # Do not reap a late exit as a success if enumeration consumed the budget.
+            if ($clock.ElapsedMilliseconds -ge $deadline) { break }
+            if ($progress) {
+                $elapsed = $clock.ElapsedMilliseconds
+                if ($progress.Finished) {
+                    $copyFinished = $true
+                    # Grant one bounded validation/restart window only if copying
+                    # had already earned time. The process and all smoke checks
+                    # must still succeed; reaching this marker is not success.
+                    if ($deadline -gt $TimeoutMs -and $elapsed -lt $deadline) {
+                        $deadline = [Math]::Min($HardLimitMs, [Math]::Max($deadline, $elapsed + 2 * $ProgressWindowMs))
+                    }
+                } elseif ($progress.Files -gt $observedFiles) {
+                    if ($observedFiles -ge 0 -and $elapsed -lt $deadline) {
+                        $deadline = [Math]::Min($HardLimitMs, [Math]::Max($deadline, $elapsed + $ProgressWindowMs))
+                    }
+                    $observedFiles = $progress.Files
+                }
+            }
+            $remaining = $deadline - $clock.ElapsedMilliseconds
+            if ($remaining -le 0) { break }
+            $wait = if ($copyFinished) { $remaining } else { [Math]::Min($interval, $remaining) }
+            $exited = $Process.WaitForExit([int]$wait)
+        }
+    } else {
+        $exited = $Process.WaitForExit($deadline)
+    }
     $snapshot = ''
     if (-not $exited) {
         try { $snapshot = Get-SetupTimeoutState }
@@ -137,12 +195,12 @@ function Wait-SetupProcess([Diagnostics.Process] $Process, [string] $Operation, 
     $drained = [Threading.Tasks.Task]::WaitAll([Threading.Tasks.Task[]]@($stdout, $stderr), 5000)
     $outText = if ($stdout.IsCompletedSuccessfully) { $stdout.Result } else { '[stdout did not close]' }
     $errText = if ($stderr.IsCompletedSuccessfully) { $stderr.Result } else { '[stderr did not close]' }
-    $outcome = if (-not $exited) { "Timed out after $TimeoutMs ms; $snapshot" }
+    $outcome = if (-not $exited) { "Timed out after $deadline ms; $snapshot" }
         elseif (-not $drained) { 'Setup exited but its output pipes did not close' }
         else { "Exit: $($Process.ExitCode)" }
-    $report = "$outcome`nElapsed: $($clock.ElapsedMilliseconds) ms`nstdout:`n$outText`nstderr:`n$errText"
+    $report = "$outcome`nElapsed: $($clock.ElapsedMilliseconds) ms; deadline: $deadline ms; observed staged files: $observedFiles; observed copy finish: $copyFinished`nstdout:`n$outText`nstderr:`n$errText"
     Set-Content -LiteralPath (Join-Path $Evidence "setup-$Operation.log") -Value $report -Encoding utf8
-    if (-not $exited) { throw "Setup EXE $Operation timed out after $TimeoutMs ms ($snapshot)." }
+    if (-not $exited) { throw "Setup EXE $Operation timed out after $deadline ms ($snapshot)." }
     if (-not $drained) { throw "Setup EXE $Operation left its output pipes open." }
     return $report
 }
