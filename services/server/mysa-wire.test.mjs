@@ -103,16 +103,21 @@ async function publishFixture(t, configure) {
   const listening = once(accessory, 'listening');
   await accessory.publish({ username: id, pincode: pin, bind: address, port: 0 });
   const [port] = await listening;
-  return { accessory, adapter: fixtureTransport(port) };
+  return { accessory, adapter: fixtureTransport(port), port };
 }
 
 test('real loopback HAP pairs, authenticates ambient reads, and removes only Roost without cascading', { timeout: 25_000 }, async (t) => {
   let thermostat;
   let temperature = 19.5;
-  const { accessory, adapter } = await publishFixture(t, fixture => {
+  const { accessory, adapter, port } = await publishFixture(t, fixture => {
     thermostat = fixture.addService(Service.Thermostat, 'Fixture');
     thermostat.getCharacteristic(Characteristic.CurrentTemperature).onGet(() => temperature);
     thermostat.getCharacteristic(Characteristic.CurrentRelativeHumidity).onGet(() => 42);
+    thermostat.getCharacteristic(Characteristic.TargetTemperature).onGet(() => 22);
+    thermostat.getCharacteristic(Characteristic.CurrentHeatingCoolingState).onGet(() => 1);
+    thermostat.getCharacteristic(Characteristic.TargetHeatingCoolingState).onGet(() => 0);
+    thermostat.getCharacteristic(Characteristic.TemperatureDisplayUnits).onGet(() => 1);
+    thermostat.getCharacteristic(Characteristic.HeatingThresholdTemperature).onGet(() => 18);
   });
   const wire = { reads: [], writes: [], removals: [] };
   accessory._server.prependListener('get-characteristics', (_connection, request) => wire.reads.push(request.ids));
@@ -131,18 +136,41 @@ test('real loopback HAP pairs, authenticates ambient reads, and removes only Roo
   assert.ok(trace.includes('step=pairing-receipt event=phase'));
   assert.equal(Object.values(pairing).includes(pin), false);
   await assert.rejects(adapter.pair(rechecked.endpoint, pin), /availability could not be confirmed/);
-  assert.deepEqual(await adapter.read(endpoint, pairing), { temperatureC: 19.5, humidityPercent: 42 });
+  const extra = {setpointC:22,currentMode:'heat',targetMode:'off',displayUnits:'fahrenheit',heatingThresholdC:18,
+    model:'BB-V1-0',firmwareVersion:'0.0.0'};
+  assert.deepEqual(await adapter.read(endpoint, pairing), { temperatureC: 19.5, humidityPercent: 42, ...extra });
   temperature = 21.5;
-  assert.deepEqual(await adapter.read(endpoint, pairing), { temperatureC: 21.5, humidityPercent: 42 });
-  const ambient = [Characteristic.CurrentTemperature, Characteristic.CurrentRelativeHumidity].map(type => ({
-    aid: 1, iid: thermostat.getCharacteristic(type).iid,
-  }));
-  assert.deepEqual(wire.reads, [ambient, ambient]);
+  assert.deepEqual(await adapter.read(endpoint, pairing), { temperatureC: 21.5, humidityPercent: 42, ...extra });
+  const ambient = [Characteristic.CurrentTemperature, Characteristic.CurrentRelativeHumidity, Characteristic.TargetTemperature,
+    Characteristic.CurrentHeatingCoolingState, Characteristic.TargetHeatingCoolingState, Characteristic.TemperatureDisplayUnits,
+    Characteristic.HeatingThresholdTemperature].map(type => thermostat.getCharacteristic(type));
+  const info = accessory.getService(Service.AccessoryInformation);
+  ambient.push(info.getCharacteristic(Characteristic.Model), info.getCharacteristic(Characteristic.FirmwareRevision));
+  const ids = ambient.map(({iid}) => ({aid:1,iid}));
+  const requests = [ids.slice(0,1), ids.slice(1)];
+  assert.deepEqual(wire.reads, [...requests, ...requests]);
   assert.deepEqual(wire.writes, []);
 
   // Replace the saved accessory key, keeping the same destination and advertised identity.
   await assert.rejects(adapter.read(endpoint, { ...pairing, AccessoryLTPK: 'ab'.repeat(32) }), /ambient reading/);
-  assert.deepEqual(wire.reads, [ambient, ambient]);
+  assert.deepEqual(wire.reads, [...requests, ...requests]);
+  info.getCharacteristic(Characteristic.Model).updateValue(`Mysa-${endpoint.id.replaceAll(':', '_')}`);
+  const {model: _model, ...safe} = extra;
+  assert.deepEqual(await adapter.read(endpoint, pairing), {temperatureC:21.5, humidityPercent:42, ...safe});
+  const listeners = accessory._server.listeners('get-characteristics');
+  accessory._server.removeAllListeners('get-characteristics');
+  let requiredReplyAt = 0;
+  accessory._server.on('get-characteristics', (connection, request, callback) => {
+    if (request.ids.length !== 1) return;
+    const respond = () => { for (const listener of listeners) listener(connection, request, callback); };
+    const wait = requiredReplyAt - performance.now();
+    if (wait > 0) setTimeout(respond, wait);
+    else respond();
+  });
+  assert.deepEqual(await adapter.read(endpoint, pairing), {temperatureC:21.5, humidityPercent:null});
+  const budget = 3_000;
+  requiredReplyAt = performance.now() + budget - 450;
+  assert.deepEqual(await fixtureTransport(port, budget).read(endpoint, pairing), {temperatureC:21.5, humidityPercent:null});
 
   const controller = Buffer.from(pairing.iOSDevicePairingID, 'hex').toString('ascii');
   const accessoryPairings = accessory._accessoryInfo;

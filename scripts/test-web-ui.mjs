@@ -43,7 +43,8 @@ test('Daikin uses shared LAN discovery and stays read-only after enrollment', {t
         assert.equal(address, endpoint.address);
         assert.equal(expectedKey, endpoint.key);
         if (!online) throw new Error('Fixture disconnected');
-        return {...endpoint, temperature_c:21.5, outdoor_temperature_c:8, setpoint_c:22, power_on:true, reported_mode:'heat'};
+        return {...endpoint, temperature_c:21.5, outdoor_temperature_c:8, setpoint_c:22, power_on:true, reported_mode:'heat',
+          fan_setting:3, swing_mode:'both', today_runtime_minutes:24, energy_today_kwh:2.4};
       },
     }, kasaAdapter:{
       listNetworks:() => [network],
@@ -101,7 +102,9 @@ test('Daikin uses shared LAN discovery and stays read-only after enrollment', {t
       assert.equal(await reported(), stale);
       await click(row);
       await waitFor('.device-current [data-reported]');
-      assert.equal(await reported('.device-current'), stale);
+      assertReadings(await reported('.device-current'));
+      assert.match(await reported('.device-current'), /Fan setting: Level 3.*Swing: Vertical and horizontal.*Runtime today: 24 min.*stale/);
+      assert.match(await reported('.device-current'), /Energy today: 2\.4 kWh/);
       assert.equal(await evaluate('!!document.querySelector("#view [data-power], #view [data-refresh-device], #device-history-title")'), false);
       assert.doesNotMatch(await evaluate('document.querySelector("#view").innerText'), /192\.168\.1\.40/);
       const stamp = value => value.match(/Last reported .+/)?.[0];
@@ -151,7 +154,7 @@ test('the shared Add devices workflow pairs Mysa alongside Kasa and checks an un
       async discover() { return [{...candidate, availableToPair:!paired}]; },
       async verify(pick) { assert.deepEqual(pick.endpoint, endpoint); return {...candidate, availableToPair:!paired}; },
       async pair(target, pin) { assert.deepEqual(target, endpoint); assert.equal(pin, '135-79-246'); assert.equal(paired, false); pairs++; paired = true; return {fixture:'private pairing'}; },
-      async read(target, credentials) { assert.deepEqual(target, endpoint); assert.equal(credentials.fixture,'private pairing'); reads++; if (!online || !paired) throw new Error('Fixture disconnected'); return {temperatureC:temperature, humidityPercent:42}; },
+      async read(target, credentials) { assert.deepEqual(target, endpoint); assert.equal(credentials.fixture,'private pairing'); reads++; if (!online || !paired) throw new Error('Fixture disconnected'); return {temperatureC:temperature, humidityPercent:42, setpointC:22, currentMode:'heat', targetMode:'off', model:'BB-V1-0'}; },
       async unpair(target, credentials) { assert.deepEqual(target, endpoint); assert.equal(credentials.fixture,'private pairing'); assert.equal(paired, true); if (++removals !== 2) throw new Error('Fixture lost removal confirmation'); paired = false; },
     }, kasaAdapter:{async discover(){return [kasa];}, async read(){return kasa;}}});
     await withBrowser(join(scratch, 'browser'), async ({send, evaluate, until, waitFor, click, key}) => {
@@ -197,7 +200,7 @@ test('the shared Add devices workflow pairs Mysa alongside Kasa and checks an un
       assert.equal(await reported(), staleReading);
       await click(mysaRow);
       await waitFor('.device-current [data-reported]');
-      assert.equal(await reported('.device-current'), staleReading);
+      assert.match(await reported('.device-current'), /19\.5.*Setpoint: .*22\.0 °C.*Current state: Heating.*Target mode: Off.*Reported model: BB-V1-0.*stale/);
       online = true;
       const lastReported = text => text.match(/Last reported .+/)?.[0];
       await until('An unchanged Mysa reading gets a fresh timestamp without reloading', async () => {

@@ -34,7 +34,8 @@ test('Daikin owner scan and selective enrollment expose only read-only, identity
       assert.equal(key,head.key);
       if (offline) throw new Error('fixture offline');
       return {...head,key:replaced ? other.key : head.key,temperature_c:temperature,outdoor_temperature_c:2,
-        setpoint_c:22,power_on:true,reported_mode:'heat'};
+        setpoint_c:22,power_on:true,reported_mode:'heat',fan_setting:temperature===21 ? 4 : undefined,
+        swing_mode:'vertical' as const, today_runtime_minutes:42};
     },
   }};
   server = await startServer(options);
@@ -73,6 +74,9 @@ test('Daikin owner scan and selective enrollment expose only read-only, identity
   assert.equal(enrollment.id,id);
   assert.equal(enrollment.provider,'daikin');
   assert.equal(enrollment.temperature_c,21);
+  assert.equal(enrollment.fan_setting,4);
+  assert.equal(enrollment.swing_mode,'vertical');
+  assert.equal(enrollment.today_runtime_minutes,42);
   assert.doesNotMatch(JSON.stringify(enrollment), /192\.168|021234567890/);
   assert.equal((await scan()).devices[0].added,true);
   const target=`devices/${id}`, metadata=`${target}/metadata`;
@@ -85,9 +89,11 @@ test('Daikin owner scan and selective enrollment expose only read-only, identity
   temperature=25;
   const stale = await eventually(read,row=>row.reachable===false);
   assert.equal(stale.temperature_c,21);
+  assert.equal(stale.fan_setting,4);
   assert.equal(stale.name,'Living room');
   replaced=false;
   const fresh = await eventually(read,row=>row.reachable && row.temperature_c===25);
+  assert.equal(Object.hasOwn(fresh,'fan_setting'),false);
   assert.ok(fresh.last_seen_at > stale.last_seen_at);
   await server.close();
   offline=true;

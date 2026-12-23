@@ -390,19 +390,52 @@ async function loadHome(focus = false) {
 
 const virtualIsPaused = (device, rules = automations) => rules?.some(rule => rule.virtual_device_id === device.id && !rule.enabled) ?? false;
 const temperature = celsius => `${(celsius * 9 / 5 + 32).toFixed(1)} °F (${celsius.toFixed(1)} °C)`;
-function reportedState(device) {
+const climateModes = new Map([['off','Off'], ['heat','Heating'], ['cool','Cooling'], ['auto','Auto']]);
+const swingModes = new Map([['off','Off'], ['vertical','Vertical'], ['horizontal','Horizontal'], ['both','Vertical and horizontal']]);
+const advancedModes = new Map([['off','Off'], ['powerful','Powerful'], ['econo','Econo'], ['streamer','Streamer'],
+  ['powerful-streamer','Powerful + Streamer'], ['econo-streamer','Econo + Streamer']]);
+const numericReading = (label, value, format) => Number.isFinite(value) ? `${label}: ${format(value)}` : '';
+const namedReading = (label, value) => typeof value === 'string' && value ? `${label}: ${value}` : '';
+const flagReading = (label, value, yes = 'On', no = 'Off') => typeof value === 'boolean' ? `${label}: ${value ? yes : no}` : '';
+function thermostatDetails(device) {
+  const percent = value => `${value}%`;
+  const common = [numericReading('Target humidity', device.target_humidity_percent, percent),
+    namedReading('Reported model', device.reported_model), namedReading('Firmware', device.firmware_version)];
+  if (isMysa(device)) return [
+    numericReading('Setpoint', device.setpoint_c, temperature), namedReading('Current state', device.current_mode === 'off' ? 'Idle' : climateModes.get(device.current_mode)),
+    namedReading('Target mode', climateModes.get(device.target_mode)),
+    numericReading('Heating threshold', device.heating_threshold_c, temperature), numericReading('Cooling threshold', device.cooling_threshold_c, temperature),
+    namedReading('Display units', device.display_units === 'celsius' ? 'Celsius' : device.display_units === 'fahrenheit' ? 'Fahrenheit' : ''),
+    flagReading('Fault', device.fault, 'Reported', 'None reported'), namedReading('Hardware revision', device.hardware_revision), ...common,
+  ];
+  const fan = device.fan_setting;
+  return [
+    namedReading('Fan setting', Number.isInteger(fan) ? `Level ${fan}` : fan === 'auto' ? 'Auto' : fan === 'quiet' ? 'Quiet' : ''),
+    namedReading('Swing', swingModes.get(device.swing_mode)), numericReading('Humidity', device.humidity_percent, percent),
+    numericReading('Compressor frequency', device.compressor_frequency_hz, value => `${value} Hz`),
+    numericReading('Runtime today', device.today_runtime_minutes, value => `${value} min`),
+    numericReading('Energy today', device.energy_today_kwh, value => `${value} kWh`),
+    numericReading('Energy yesterday', device.energy_yesterday_kwh, value => `${value} kWh`),
+    numericReading('Energy over 7 days', device.energy_last_7_days_kwh, value => `${value} kWh`),
+    namedReading('Diagnostic code', device.diagnostic_code), flagReading('Filter warning', device.filter_dirty, 'Reported', 'None reported'),
+    namedReading('Advanced mode', advancedModes.get(device.advanced_mode)), flagReading('Holiday mode', device.holiday_mode),
+    flagReading('Adapter LED', device.adapter_led), numericReading('Wi-Fi signal', device.wifi_signal_dbm, value => `${value} dBm`), ...common,
+  ];
+}
+function reportedState(device, detail = false) {
   const seen = new Date(device.last_seen_at);
   const reported = !device.last_seen_at || Number.isNaN(seen.valueOf()) ? '' : `Last reported ${seen.toLocaleString()}`;
   if (isMysa(device)) {
     if (!Number.isFinite(device.temperature_c)) return 'No confirmed room reading';
-    return `${temperature(device.temperature_c)}${Number.isFinite(device.humidity_percent) ? ` · ${device.humidity_percent}% humidity` : ''}${device.reachable ? '' : ' · stale'}${reported ? ` · ${reported}` : ''}`;
+    return [temperature(device.temperature_c), Number.isFinite(device.humidity_percent) ? `${device.humidity_percent}% humidity` : '',
+      ...(detail ? thermostatDetails(device) : []), device.reachable ? '' : 'stale', reported].filter(Boolean).join(' · ');
   }
   if (isDaikin(device)) {
     const reading = value => Number.isFinite(value) ? temperature(value) : 'unavailable';
     return [
       `Room: ${reading(device.temperature_c)}`, `Outdoor: ${reading(device.outdoor_temperature_c)}`,
       `Setpoint: ${reading(device.setpoint_c)}`, `Power setting: ${device.power_on ? 'On' : 'Off'}`,
-      `Mode: ${device.reported_mode ?? 'unavailable'}`, device.reachable ? '' : 'stale', reported,
+      `Mode: ${device.reported_mode ?? 'unavailable'}`, ...(detail ? thermostatDetails(device) : []), device.reachable ? '' : 'stale', reported,
     ].filter(Boolean).join(' · ');
   }
   if (isVirtual(device)) {
@@ -440,7 +473,7 @@ async function readStatus() {
       for (const node of view.querySelectorAll('[data-reported]')) {
         const device = byId.get(node.dataset.reported);
         if (!device) continue;
-        const reported = reportedState(device);
+        const reported = reportedState(device, node.hasAttribute('data-reported-detail'));
         if (node.textContent !== reported) node.textContent = reported;
       }
     }
@@ -769,7 +802,7 @@ function deviceDetailMarkup() {
   const currentTitle = isDaikin(device) ? 'Heat pump readings' : isMysa(device) ? 'Room readings' : 'Current state';
   return `${back}<div class="pagehead device-detail-heading"><div><h1 tabindex="-1">${escape(device.name)}</h1><p>${escape(device.outlet ? `Outlet ${device.outlet}` : kind(device))} · ${escape(roomFor(device))}</p></div></div>
     <section class="panel device-current" aria-labelledby="device-current-title">
-      <span class="symbol">${icon(deviceGlyph(device))}</span><div class="itemtext"><h2 id="device-current-title">${currentTitle}</h2><small data-reported="${escape(device.id)}">${escape(reportedState(device))}</small></div>${deviceControls(device)}
+      <span class="symbol">${icon(deviceGlyph(device))}</span><div class="itemtext"><h2 id="device-current-title">${currentTitle}</h2><small data-reported="${escape(device.id)}" data-reported-detail>${escape(reportedState(device, true))}</small></div>${deviceControls(device)}
     </section>
     <div class="device-detail-grid">
       ${hasDeviceHistory(device) ? `<section class="panel" aria-labelledby="device-history-title">

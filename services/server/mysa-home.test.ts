@@ -32,7 +32,7 @@ test('Mysa enrollment is owner-only, persists separately from telemetry, and unp
     async read(target,keys) {
       assert.deepEqual(target,endpoint); assert.deepEqual(keys,pairing);
       if (offline) { failedReads++; throw new Error('offline'); }
-      return {temperatureC:temperature,humidityPercent:42};
+      return {temperatureC:temperature,humidityPercent:42,setpointC:22,currentMode:'heat',targetMode:'off',model:'BB-V1-0'};
     },
     async unpair(target,keys) { assert.deepEqual(target,endpoint); assert.deepEqual(keys,pairing); removals++; if (offline) throw new Error('offline'); },
   };
@@ -80,6 +80,9 @@ test('Mysa enrollment is owner-only, persists separately from telemetry, and unp
   assert.equal((await devices()).length,1);
   assert.equal((await devices())[0].name,'Office Mysa');
   assert.equal((await devices())[0].model,'Mysa-1234');
+  assert.equal((await devices())[0].reported_model,'BB-V1-0');
+  assert.equal((await devices())[0].setpoint_c,22);
+  assert.equal((await devices())[0].target_mode,'off');
   const next = await scan();
   assert.deepEqual(next.devices.map((device:{id:string})=>device.id),[fresh.devices[0].id],
     'Discovery omits enrolled thermostats even when they still advertise as pairable');
@@ -95,6 +98,7 @@ test('Mysa enrollment is owner-only, persists separately from telemetry, and unp
   assert.equal(stale.reachable,false);
   assert.ok(before.last_seen_at);
   assert.equal(stale.temperature_c,19.5);
+  assert.equal(stale.current_mode,'heat');
   assert.equal(stale.last_seen_at,before.last_seen_at);
   assert.equal(stale.temperature_c,before.temperature_c);
   assert.equal((await request(`devices/${id}`,'DELETE',member)).status,403);

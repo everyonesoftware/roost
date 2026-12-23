@@ -26,8 +26,15 @@ const pendingName = (name:string | undefined, candidate?:MysaCandidate) =>
 const discoveryModel = (candidate:MysaCandidate) => candidate.model && validName(candidate.model) && !containsId(candidate.model,candidate)
   ? candidate.model : 'HomeKit';
 type Profile = { id: number; role: string };
+function observation(reading: MysaReading) {
+  return {temperature_c:reading.temperatureC,humidity_percent:reading.humidityPercent,setpoint_c:reading.setpointC,
+    current_mode:reading.currentMode,target_mode:reading.targetMode,display_units:reading.displayUnits,
+    heating_threshold_c:reading.heatingThresholdC,cooling_threshold_c:reading.coolingThresholdC,
+    target_humidity_percent:reading.targetHumidityPercent,fault:reading.fault,reported_model:reading.model,
+    firmware_version:reading.firmwareVersion,hardware_revision:reading.hardwareRevision,reachable:true,last_seen_at:new Date().toISOString()};
+}
 export type MysaDevice = { id: string; name: string; provider: 'mysa'; kind: 'thermostat'; model: string;
-  simulated: false; room: string; reachable: boolean; temperature_c?: number; humidity_percent?: number | null; last_seen_at?: string };
+  simulated: false; room: string; reachable: boolean } & Partial<Omit<ReturnType<typeof observation>,'reachable'>>;
 type Binding = {endpoint: MysaEndpoint; pairing: MysaPairing};
 type Receipt = {device: MysaDevice; binding: Binding};
 type Phase = 'pairing' | 'paired' | 'unpairing' | 'unpaired';
@@ -126,8 +133,7 @@ export function mysaHome(db: DatabaseSync, adapter: MysaAdapter, { blocked, loca
     }
     if (stopped() || atEpoch !== epoch || operations.has(id) || !binding.get(id)) return;
     const device = getDevice(id);
-    if (device) updateDevice.run(JSON.stringify({...device, reachable:true, temperature_c:reading.temperatureC,
-      humidity_percent:reading.humidityPercent, last_seen_at:new Date().toISOString()}),id);
+    if (device) updateDevice.run(JSON.stringify({...device,...observation(reading)}),id);
   }
   function pollNow() {
     if (stopped() || poll) return;

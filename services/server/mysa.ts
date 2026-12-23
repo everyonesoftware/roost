@@ -12,7 +12,14 @@ import { KasaNetworkSelection, maxKasaNetworks } from "./kasa.js";
 export type MysaEndpoint = { address: string; port: number; id: string; featureFlags: number };
 export type MysaCandidate = { endpoint: MysaEndpoint; name: string; model?: string; availableToPair: boolean };
 export type MysaPairing = Record<string, string>;
-export type MysaReading = { temperatureC: number; humidityPercent: number | null };
+const heatingCooling = ["off", "heat", "cool", "auto"] as const;
+const displayUnits = ["celsius", "fahrenheit"] as const;
+export type MysaReading = {
+  temperatureC: number; humidityPercent: number | null; setpointC?: number;
+  currentMode?: Exclude<typeof heatingCooling[number], "auto">; targetMode?: typeof heatingCooling[number];
+  displayUnits?: typeof displayUnits[number]; heatingThresholdC?: number; coolingThresholdC?: number;
+  targetHumidityPercent?: number; fault?: boolean; model?: string; firmwareVersion?: string; hardwareRevision?: string;
+};
 export interface MysaAdapter {
   discover(networkIds?: readonly string[]): Promise<MysaCandidate[]>;
   verify(candidate: MysaCandidate): Promise<MysaCandidate | undefined>;
@@ -299,7 +306,7 @@ function validatedPairing(endpoint: MysaEndpoint, pairing: MysaPairing | Pairing
 }
 
 type Work = { operation: "pair"; pin: string } | { operation: "read" | "unpair"; pairing: PairingData };
-type Job = Work & { roostMysa: true; endpoint: MysaEndpoint };
+type Job = Work & { roostMysa: true; endpoint: MysaEndpoint; expiresAt: number };
 type Reply<T> = { value: T } | { error: string };
 type PairingStage = "pairing" | "transport-recheck" | "worker-start" | "setup-code-check" | "pair-setup-start" | "pair-setup-finish" | "pairing-receipt" | "local-journal";
 export class MysaPairingFailure extends Error {
@@ -323,8 +330,9 @@ interface HttpClient {
 }
 function runWorker<T>(endpoint: MysaEndpoint, work: Work, timeoutMs: number, signal?: AbortSignal, confirmed?: (value:T) => void, trace?: (event:string) => void): Promise<T> {
   if (signal?.aborted) return Promise.reject(new Error("Mysa HomeKit request cancelled"));
+  const expiresAt = performance.now() + timeoutMs;
   const worker = new Worker(new URL(import.meta.url), {
-    workerData: { roostMysa: true, endpoint, ...work } satisfies Job,
+    workerData: { roostMysa: true, endpoint, expiresAt, ...work } satisfies Job,
     env: { ...process.env, DEBUG: "", NODE_DEBUG: "" }, execArgv: [], stdout: true, stderr: true,
   });
   worker.stdout.resume();
@@ -336,7 +344,7 @@ function runWorker<T>(endpoint: MysaEndpoint, work: Work, timeoutMs: number, sig
     const failure = (message: string, outcome: MysaPairingFailure["outcome"] = "failed") => work.operation === "pair"
       ? new MysaPairingFailure(stage,outcome,message) : new Error(message);
     const abort = () => stop(new Error("Mysa HomeKit request cancelled"));
-    const deadline = setTimeout(() => stop(failure("Mysa HomeKit request timed out","timeout")), timeoutMs);
+    const deadline = setTimeout(() => stop(failure("Mysa HomeKit request timed out","timeout")), expiresAt - performance.now());
     function finish(): boolean {
       if (settled) return false;
       settled = true;
@@ -374,7 +382,7 @@ const items = (value: unknown): Record<string, unknown>[] => Array.isArray(value
 const isType = (entry: Record<string, unknown>, type: string) => typeof entry.type === "string" &&
   [type, `${type.padStart(8, "0")}-0000-1000-8000-0026BB765291`].includes(entry.type.toUpperCase());
 
-async function readAmbient(client: HttpClient): Promise<MysaReading> {
+async function readThermostat(client: HttpClient, endpoint: MysaEndpoint, expiresAt: number): Promise<MysaReading> {
   const database = await client.getAccessories();
   const accessory = only(items(database?.accessories).filter(entry => entry.aid === 1));
   const services = items(accessory?.services);
@@ -382,26 +390,78 @@ async function readAmbient(client: HttpClient): Promise<MysaReading> {
   const vendor = only(items(info?.characteristics).filter(field => isType(field, "20")))?.value;
   if (typeof vendor !== "string" || !/^(?:mysa|empowered homes(?: inc\.?)?)$/i.test(vendor.trim())) throw new Error("Not a Mysa accessory");
   const thermostat = only(services.filter(service => isType(service, "4A")));
-  const fields = items(thermostat?.characteristics);
   const allFields = services.flatMap(service => items(service.characteristics));
-  function readable(type: string): number | undefined {
-    const field = only(fields.filter(entry => isType(entry, type)));
+  function readable(service: typeof thermostat, type: string): number | undefined {
+    const field = only(items(service?.characteristics).filter(entry => isType(entry, type)));
     const iid = field?.iid;
     if (typeof iid === "number" && Number.isSafeInteger(iid) && iid > 0 && Array.isArray(field?.perms) && field.perms.includes("pr") &&
         !services.some(service => service.iid === iid) && only(allFields.filter(entry => entry.iid === iid))) return iid;
   }
-  const temperature = readable("11");
-  const humidity = readable("10");
-  if (!temperature) throw new Error("No readable ambient Mysa temperature");
-  const result = await client.getCharacteristics([`1.${temperature}`, ...(humidity ? [`1.${humidity}`] : [])]);
-  function reading(iid: number): number | null {
-    const row = only(items(result?.characteristics).filter(entry => entry.aid === 1 && entry.iid === iid));
-    return row && (!Object.hasOwn(row, "status") || row.status === 0) && typeof row.value === "number" && Number.isFinite(row.value) ? row.value : null;
+  const ids = {
+    temperature: readable(thermostat, "11"), humidity: readable(thermostat, "10"), setpoint: readable(thermostat, "35"),
+    currentMode: readable(thermostat, "F"), targetMode: readable(thermostat, "33"), units: readable(thermostat, "36"),
+    heatingThreshold: readable(thermostat, "12"), coolingThreshold: readable(thermostat, "D"),
+    targetHumidity: readable(thermostat, "34"), fault: readable(thermostat, "77"),
+    model: readable(info, "21"), firmware: readable(info, "52"), hardware: readable(info, "53"),
+  };
+  if (!ids.temperature) throw new Error("No readable ambient Mysa temperature");
+  const required = await client.getCharacteristics([`1.${ids.temperature}`]);
+  function valueFrom(rows: ReturnType<typeof items>, iid: number | undefined): unknown {
+    if (iid === undefined) return;
+    const row = only(rows.filter(entry => entry.aid === 1 && entry.iid === iid));
+    if (row && (!Object.hasOwn(row, "status") || row.status === 0)) return row.value;
   }
-  const temperatureC = reading(temperature);
-  if (temperatureC === null) throw new Error("Mysa temperature was not confirmed");
-  const humidityPercent = humidity === undefined ? null : reading(humidity);
-  return { temperatureC, humidityPercent: humidityPercent !== null && humidityPercent >= 0 && humidityPercent <= 100 ? humidityPercent : null };
+  const temperatureC = valueFrom(items(required?.characteristics), ids.temperature);
+  if (typeof temperatureC !== "number" || !Number.isFinite(temperatureC)) throw new Error("Mysa temperature was not confirmed");
+  const optionalIds = Object.values(ids).flatMap(iid => iid === undefined || iid === ids.temperature ? [] : [`1.${iid}`]);
+  let rows: ReturnType<typeof items> = [];
+  // Worker threads share Node's performance clock. Reserve time for socket cleanup and result delivery.
+  const optionalMs = Math.min(750, expiresAt - performance.now() - 150);
+  if (optionalIds.length && optionalMs > 0) {
+    let cancelTimer = () => {};
+    try {
+      const result = await Promise.race([client.getCharacteristics(optionalIds),
+        new Promise<undefined>(resolve => {
+          const timer = setTimeout(resolve, optionalMs);
+          cancelTimer = () => clearTimeout(timer);
+        })]);
+      rows = items(result?.characteristics);
+    } catch { /* Optional telemetry must not invalidate the confirmed temperature. */ }
+    finally { cancelTimer(); }
+  }
+  const reading = (iid: number | undefined) => valueFrom(rows, iid);
+  function number(iid: number | undefined, min: number, max: number) {
+    const value = reading(iid);
+    if (typeof value === "number" && value >= min && value <= max) return value;
+  }
+  function choice<T>(iid: number | undefined, options: readonly T[]) {
+    const value = reading(iid);
+    return typeof value === "number" && Number.isInteger(value) && value >= 0 ? options[value] : undefined;
+  }
+  function label(iid: number | undefined, pattern: RegExp) {
+    const value = reading(iid);
+    if (typeof value === "string" && pattern.test(value) && !value.includes(endpoint.address) &&
+        !value.replace(/[^a-z0-9]/gi, "").toUpperCase().includes(endpoint.id.replace(/:/g, "").toUpperCase())) return value;
+  }
+  const version = /^\d{1,4}(?:[._-]\d{1,4}){1,4}$/;
+  const setpointC = number(ids.setpoint, -50, 100);
+  const currentMode = choice(ids.currentMode, ["off", "heat", "cool"] as const);
+  const targetMode = choice(ids.targetMode, heatingCooling);
+  const units = choice(ids.units, displayUnits);
+  const heatingThresholdC = number(ids.heatingThreshold, -50, 100);
+  const coolingThresholdC = number(ids.coolingThreshold, -50, 100);
+  const targetHumidityPercent = number(ids.targetHumidity, 0, 100);
+  const fault = choice(ids.fault, [false, true]);
+  const model = label(ids.model, /^[a-zA-Z][a-zA-Z0-9 ._+-]{0,47}$/);
+  const firmwareVersion = label(ids.firmware, version);
+  const hardwareRevision = label(ids.hardware, version);
+  return { temperatureC, humidityPercent: number(ids.humidity, 0, 100) ?? null,
+    ...(setpointC !== undefined && {setpointC}), ...(currentMode !== undefined && {currentMode}),
+    ...(targetMode !== undefined && {targetMode}), ...(units !== undefined && {displayUnits:units}),
+    ...(heatingThresholdC !== undefined && {heatingThresholdC}), ...(coolingThresholdC !== undefined && {coolingThresholdC}),
+    ...(targetHumidityPercent !== undefined && {targetHumidityPercent}), ...(fault !== undefined && {fault}),
+    ...(model !== undefined && {model}), ...(firmwareVersion !== undefined && {firmwareVersion}), ...(hardwareRevision !== undefined && {hardwareRevision}),
+  };
 }
 
 async function removeOwnPairing(client: HttpClient, pairing: PairingData): Promise<void> {
@@ -518,7 +578,7 @@ async function execute(job: Job, progress: (stage: PairingStage) => void, trace:
     }
     // The IP client's encrypted request authenticates the stored accessory identity and key before any operation.
     if (job.operation === "unpair" && pairing) return await removeOwnPairing(client, pairing);
-    if (job.operation === "read") return await readAmbient(client);
+    if (job.operation === "read") return await readThermostat(client, job.endpoint, job.expiresAt);
     throw new Error("Unsupported Mysa HomeKit request");
   } finally { await client.close(); }
 }

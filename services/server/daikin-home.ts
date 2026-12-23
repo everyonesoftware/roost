@@ -29,8 +29,14 @@ function label({name,key,address}: DaikinEndpoint) {
 }
 
 function observation(live: DaikinReading) {
-  const {temperature_c,outdoor_temperature_c,setpoint_c,power_on,reported_mode} = live;
-  return {temperature_c,outdoor_temperature_c,setpoint_c,power_on,reported_mode,reachable:true,last_seen_at:new Date().toISOString()};
+  const {temperature_c,outdoor_temperature_c,setpoint_c,power_on,reported_mode,fan_setting,swing_mode,humidity_percent,
+    target_humidity_percent,compressor_frequency_hz,diagnostic_code,filter_dirty,holiday_mode,adapter_led,advanced_mode,
+    firmware_version,reported_model,today_runtime_minutes,wifi_signal_dbm,energy_today_kwh,energy_yesterday_kwh,energy_last_7_days_kwh} = live;
+  // Undefined clears previously observed optional fields; JSON omits those keys.
+  return {temperature_c,outdoor_temperature_c,setpoint_c,power_on,reported_mode,fan_setting,swing_mode,humidity_percent,
+    target_humidity_percent,compressor_frequency_hz,diagnostic_code,filter_dirty,holiday_mode,adapter_led,advanced_mode,
+    firmware_version,reported_model,today_runtime_minutes,wifi_signal_dbm,energy_today_kwh,energy_yesterday_kwh,energy_last_7_days_kwh,
+    reachable:true,last_seen_at:new Date().toISOString()};
 }
 
 export function daikinHome(db: DatabaseSync, adapter: DaikinAdapter, blocked: () => boolean, pollMs = 60_000) {

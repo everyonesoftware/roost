@@ -9,7 +9,14 @@ import { createKasaAdapter, isKasaAddress, maxKasaNetworks } from "./kasa.js";
 import type { KasaNetwork } from "./kasa.js";
 
 export type DaikinEndpoint = { address: string; key: string; name: string };
-export type DaikinReading = { temperature_c: number | null; outdoor_temperature_c: number | null; setpoint_c: number | null; power_on: boolean; reported_mode: string | null };
+export type DaikinReading = {
+  temperature_c: number | null; outdoor_temperature_c: number | null; setpoint_c: number | null; power_on: boolean; reported_mode: string | null;
+  fan_setting?: number | "auto" | "quiet"; swing_mode?: "off" | "vertical" | "horizontal" | "both";
+  humidity_percent?: number; target_humidity_percent?: number; compressor_frequency_hz?: number; diagnostic_code?: string;
+  filter_dirty?: boolean; holiday_mode?: boolean; adapter_led?: boolean; advanced_mode?: string; firmware_version?: string;
+  reported_model?: string; today_runtime_minutes?: number; wifi_signal_dbm?: number;
+  energy_today_kwh?: number; energy_yesterday_kwh?: number; energy_last_7_days_kwh?: number;
+};
 export type DaikinAdapter = {
   listNetworks(): KasaNetwork[];
   discover(networkIds?: readonly string[], signal?: AbortSignal): Promise<DaikinEndpoint[]>;
@@ -20,16 +27,22 @@ export class DaikinNetworkSelection extends Error {}
 const basicPath = "/common/basic_info";
 const sensorPath = "/aircon/get_sensor_info";
 const controlPath = "/aircon/get_control_info";
+const modelPath = "/aircon/get_model_info";
+const weeklyPath = "/aircon/get_week_power";
 const maxBody = 8 * 1024;
 const maxDiscoveryPackets = 256;
 const maxDiscoveryCandidates = 64;
 const discoveryProbe = Buffer.from("DAIKIN_UDP/common/basic_info", "ascii");
 const modes = new Map([
-  ["0", "auto"], ["1", "auto"], ["2", "dry"], ["3", "cool"], ["4", "heat"], ["6", "fan"], ["7", "auto"],
+  ["0", "auto"], ["1", "auto"], ["2", "dry"], ["3", "cool"], ["4", "heat"], ["6", "fan"], ["7", "auto"], ["10", "off"],
 ]);
+const advancedModes = new Map([
+  ["", "off"], ["2", "powerful"], ["12", "econo"], ["13", "streamer"], ["2/13", "powerful-streamer"], ["12/13", "econo-streamer"],
+]);
+const swingModes = ["off", "vertical", "horizontal", "both"] as const;
 const utf8 = new TextDecoder("utf-8", { fatal: true });
 type Fields = Map<string, string>;
-type ReadPath = typeof basicPath | typeof sensorPath | typeof controlPath;
+type ReadPath = typeof basicPath | typeof sensorPath | typeof controlPath | typeof modelPath | typeof weeklyPath;
 type Get = (url: URL, options: RequestOptions, callback: (res: IncomingMessage) => void) => ClientRequest;
 
 function parseFields(bytes: Buffer): Fields {
@@ -54,14 +67,15 @@ function safeName(value: string | undefined, address: string, mac: string): stri
   return "Daikin air conditioner";
 }
 
-function identify(fields: Fields, address: string): { endpoint: DaikinEndpoint; firmware: string | undefined } {
+function identify(fields: Fields, address: string) {
   const raw = fields.get("mac");
   if (fields.get("type") !== "aircon" || fields.get("protocol")?.toUpperCase() === "DGC" || fields.get("en_secure") === "1" ||
       !raw || !/^[a-f0-9]{12}$/i.test(raw) || raw === "000000000000" || (parseInt(raw.slice(0, 2), 16) & 1)) throw new Error();
   const mac = raw.toUpperCase();
   // Stable across address/name changes; do not return the hardware address itself.
   const key = createHash("sha256").update(`roost:daikin:${mac}`).digest("hex");
-  return { endpoint: { address, key, name: safeName(fields.get("name"), address, mac) }, firmware: fields.get("ver") };
+  return { endpoint: { address, key, name: safeName(fields.get("name"), address, mac) }, mac, firmware: fields.get("ver"),
+    holiday: flag(fields.get("en_hol")), led: flag(fields.get("led")), radio: fields.get("radio1"), error: fields.get("err") };
 }
 
 function temperature(value: string | undefined): number | null {
@@ -69,6 +83,39 @@ function temperature(value: string | undefined): number | null {
   const number = Number(value);
   if (!/^-?\d+(?:\.\d+)?$/.test(value) || !Number.isFinite(number)) throw new Error();
   return number;
+}
+
+function optionalNumber(value: string | undefined, min: number, max: number) {
+  if (!/^\d{1,3}(?:\.\d{1,3})?$/.test(value ?? "")) return;
+  const number = Number(value);
+  if (number >= min && number <= max) return number;
+}
+
+const flag = (value: string | undefined) => value === "1" ? true : value === "0" ? false : undefined;
+const diagnostic = (value: string | undefined) => value && /^(?:\d{1,4}|[A-Z]\d)$/.test(value) ? value : undefined;
+
+function fanSetting(value: string | undefined) {
+  if (value === "A") return "auto" as const;
+  if (value === "B") return "quiet" as const;
+  if (/^[3-7]$/.test(value ?? "")) return Number(value) - 2;
+}
+
+function swingMode(fields: Fields) {
+  const vertical = fields.get("f_dir_ud"), horizontal = fields.get("f_dir_lr");
+  if ((vertical === "S" || vertical === "0") && (horizontal === "S" || horizontal === "0")) {
+    return swingModes[Number(vertical === "S") + 2 * Number(horizontal === "S")];
+  }
+  const combined = fields.get("f_dir");
+  return /^[0-3]$/.test(combined ?? "") ? swingModes[Number(combined)] : undefined;
+}
+
+function weeklyEnergy(raw: string | undefined) {
+  if (!raw || !/^\d{1,8}(?:\/\d{1,8}){6}$/.test(raw)) return {};
+  // Legacy weekly counters are watt-hours, oldest day first. Unsupported meters may report all zeros.
+  const days = raw.split("/").map(Number);
+  const total = days.reduce((sum, day) => sum + day, 0);
+  if (total === 0) return {};
+  return { energy_today_kwh: days[6] / 1000, energy_yesterday_kwh: days[5] / 1000, energy_last_7_days_kwh: total / 1000 };
 }
 
 function canceled(): Error {
@@ -240,24 +287,61 @@ export function createDaikinAdapter(io: { request?: Get; httpDeadlineMs?: number
     }
 
     const identity = () => query(basicPath, "identity", fields => identify(fields, address));
+    async function optional(path: typeof modelPath | typeof weeklyPath) {
+      if (signal?.aborted) throw canceled();
+      try { return await getFields(request, address, path, Math.min(io.httpDeadlineMs ?? 600, 600), signal); }
+      catch { if (signal?.aborted) throw canceled(); }
+    }
     const before = await identity();
     if (expectedKey !== undefined && expectedKey !== before.endpoint.key) throw new Error("Daikin adapter identity changed");
-    const climate = await query(sensorPath, "sensor", fields => ({
-      temperature_c: temperature(fields.get("htemp")),
-      outdoor_temperature_c: temperature(fields.get("otemp")),
+    const { fields: sensor, ...climate } = await query(sensorPath, "sensor", fields => ({ fields,
+      temperature_c: temperature(fields.get("htemp")), outdoor_temperature_c: temperature(fields.get("otemp")),
     }));
+    const humidity = optionalNumber(sensor.get("hhum"), 0, 100);
+    const frequency = optionalNumber(sensor.get("cmpfreq"), 0, 300);
     const status = await query(controlPath, "control status", fields => {
       const power = fields.get("pow");
       if (power !== "0" && power !== "1") throw new Error();
-      return {
+      const fan = fanSetting(fields.get("f_rate"));
+      const swing = swingMode(fields);
+      const humidity = optionalNumber(fields.get("shum"), 1, 100); // 0 is not a humidity target.
+      const advanced = advancedModes.get(fields.get("adv") ?? "-");
+      return { fields, reading: {
         setpoint_c: temperature(fields.get("stemp")),
         power_on: power === "1",
         reported_mode: modes.get(fields.get("mode") ?? "") ?? null,
-      };
+        ...(fan !== undefined && { fan_setting: fan }),
+        ...(swing !== undefined && { swing_mode: swing }),
+        ...(humidity !== undefined && { target_humidity_percent: humidity }),
+        ...(advanced !== undefined && { advanced_mode: advanced }),
+      } };
     });
+    const model = await optional(modelPath);
+    const rawModel = model?.get("model");
+    const normalizedModel = rawModel?.replace(/-/g, "").toUpperCase() ?? "";
+    const reportedModel = rawModel && /[a-z]/i.test(rawModel) && /^[a-z0-9][a-z0-9-]{1,23}$/i.test(rawModel) &&
+      !/^[a-f0-9]{12}$/i.test(normalizedModel) && !normalizedModel.includes(before.mac) ? rawModel : undefined;
+    const filter = (model?.get("en_filter_sign") ?? status.fields.get("en_filter_sign") ?? sensor.get("en_filter_sign")) === "1"
+      ? flag(status.fields.get("filter_sign_info") ?? sensor.get("filter_sign_info")) : undefined;
+    const weekly = await optional(weeklyPath);
+    const runtime = weekly?.get("today_runtime");
     const after = await identity();
     if (before.endpoint.key !== after.endpoint.key || before.firmware !== after.firmware) throw new Error("Daikin adapter identity changed");
-    return { ...after.endpoint, ...climate, ...status };
+    const error = diagnostic(sensor.get("err")) ?? diagnostic(after.error);
+    const signalDbm = /^-\d{1,3}$/.test(after.radio ?? "") ? Number(after.radio) : undefined;
+    return { ...after.endpoint, ...climate, ...status.reading,
+      ...(humidity !== undefined && { humidity_percent: humidity }),
+      ...(frequency !== undefined && { compressor_frequency_hz: frequency }),
+      ...(filter !== undefined && { filter_dirty: filter }),
+      ...weeklyEnergy(weekly?.get("datas")),
+      ...(error !== undefined && { diagnostic_code: error }),
+      ...(reportedModel !== undefined && { reported_model: reportedModel }),
+      ...(runtime && /^\d{1,4}$/.test(runtime) && Number(runtime) <= 1_500 && { today_runtime_minutes: Number(runtime) }),
+      ...(signalDbm !== undefined && signalDbm >= -127 && signalDbm < 0 && { wifi_signal_dbm: signalDbm }),
+      ...(after.holiday !== undefined && { holiday_mode: after.holiday }),
+      ...(after.led !== undefined && { adapter_led: after.led }),
+      ...(after.firmware && !isIPv4(after.firmware) && /^\d{1,4}(?:[_.]\d{1,4}){1,4}$/.test(after.firmware) && { firmware_version: after.firmware }),
+    };
   }
 
   return {

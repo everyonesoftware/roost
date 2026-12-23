@@ -14,6 +14,9 @@ const address = "192.168.45.40";
 const basic = "/common/basic_info";
 const sensor = "/aircon/get_sensor_info";
 const control = "/aircon/get_control_info";
+const model = "/aircon/get_model_info";
+const week = "/aircon/get_week_power";
+const readPaths = [basic, sensor, control, model, week, basic];
 const identity = "ret=OK,type=aircon,mac=02123456789a,ver=3_6_3,name=Upstairs%20%26%20Attic,pw=fixture-secret";
 const replies = new Map([
   [basic, identity], [sensor, "ret=OK,htemp=21.5,otemp=-3.0,hhum=-"],
@@ -45,8 +48,11 @@ async function httpFixture(t: TestContext, reply = (path: string, _n: number): s
   return { requests, request };
 }
 
-test("returns only the safe endpoint and reading from the four fixed GETs", async t => {
-  const { requests, request } = await httpFixture(t);
+test("returns only the safe endpoint and reading from fixed GETs", async t => {
+  const { requests, request } = await httpFixture(t, path => path === basic ? `${identity},en_hol=0,led=1,radio1=-49,ssid1=private-network`
+    : path === sensor ? "ret=OK,htemp=21.5,otemp=-3.0,hhum=45,err=0,cmpfreq=40,en_filter_sign=1,filter_sign_info=1"
+    : path === control ? "ret=OK,pow=1,mode=4,stemp=23.5,f_rate=5,f_dir=3,adv=2/13,shum=55"
+    : path === model ? "ret=OK,model=0B66" : path === week ? "ret=OK,today_runtime=24,datas=0/0/0/0/500/1000/2400" : undefined);
   const adapter = createDaikinAdapter({ request });
   const reading = await adapter.read(address);
   assert.equal(typeof reading.key, "string");
@@ -54,8 +60,44 @@ test("returns only the safe endpoint and reading from the four fixed GETs", asyn
   assert.deepEqual(reading, {
     address, key: reading.key, name: "Upstairs & Attic", temperature_c: 21.5, outdoor_temperature_c: -3,
     setpoint_c: 23.5, power_on: true, reported_mode: "heat",
+    fan_setting: 3, swing_mode: "both", humidity_percent: 45, target_humidity_percent: 55,
+    compressor_frequency_hz: 40, diagnostic_code: "0", filter_dirty: true,
+    holiday_mode: false, adapter_led: true, advanced_mode: "powerful-streamer", firmware_version: "3_6_3",
+    wifi_signal_dbm: -49, reported_model: "0B66", today_runtime_minutes: 24,
+    energy_today_kwh: 2.4, energy_yesterday_kwh: 1, energy_last_7_days_kwh: 3.9,
   });
-  assert.deepEqual(requests, [basic, sensor, control, basic].map(path => `GET ${path}`));
+  assert.deepEqual(requests, readPaths.map(path => `GET ${path}`));
+});
+
+test("handles split swing, explicit off, and unavailable optional Daikin values", async t => {
+  const fixture = await httpFixture(t, path => path === control
+    ? "ret=OK,pow=0,mode=3,stemp=22,f_dir_ud=S,f_dir_lr=0,f_rate=B,shum=0,adv="
+    : path === sensor ? "ret=OK,htemp=21,otemp=-,hhum=101,cmpfreq=999,err=not-a-code" : replies.get(path));
+  const reading = await createDaikinAdapter({ request: fixture.request }).read(address);
+  assert.equal(reading.power_on, false);
+  assert.equal(Reflect.get(reading, "swing_mode"), "vertical");
+  assert.equal(Reflect.get(reading, "fan_setting"), "quiet");
+  assert.equal(Reflect.get(reading, "advanced_mode"), "off");
+  for (const name of ["humidity_percent", "target_humidity_percent", "compressor_frequency_hz", "diagnostic_code"]) {
+    assert.equal(Object.hasOwn(reading, name), false, name);
+  }
+});
+
+test("does not interpret blank, zero-filled or malformed Daikin energy counters as metering", async t => {
+  for (const datas of ["", "0/0/0/0/0/0/0", "0/0/0/-1/0/42/0", "1000/2000"]) {
+    const fixture = await httpFixture(t, path => path === week ? `ret=OK,today_runtime=0,datas=${datas}` : replies.get(path));
+    const reading = await createDaikinAdapter(fixture).read(address);
+    assert.equal(reading.today_runtime_minutes, 0);
+    assert.equal(Object.keys(reading).some(key => key.startsWith("energy_")), false);
+  }
+});
+
+test("reads the filter warning across model and control info without exposing an identifier in the model", async t => {
+  const fixture = await httpFixture(t, path => path === model ? "ret=OK,model=Unit-02-12-34-56-78-9a,en_filter_sign=1"
+    : path === control ? `${replies.get(control)},filter_sign_info=1` : replies.get(path));
+  const reading = await createDaikinAdapter(fixture).read(address);
+  assert.equal(reading.filter_dirty, true);
+  assert.equal(Object.hasOwn(reading, "reported_model"), false);
 });
 
 function nic(address: string, netmask: string, internal = false): NetworkInterfaceInfo {
@@ -203,9 +245,9 @@ test("rejects unexpected identity up front and changed hardware or firmware afte
   await assert.rejects(createDaikinAdapter(first).read(address, "fixture-expected-key"), /identity changed/);
   assert.deepEqual(first.requests, [`GET ${basic}`]);
   for (const after of [identity.replace("9a", "9b"), identity.replace("3_6_3", "3_6_4")]) {
-    const fixture = await httpFixture(t, (path, n) => n === 4 ? after : replies.get(path)!);
+    const fixture = await httpFixture(t, (path, n) => path === basic && n > 1 ? after : replies.get(path));
     await assert.rejects(createDaikinAdapter(fixture).read(address), /identity changed/);
-    assert.deepEqual(fixture.requests, [basic, sensor, control, basic].map(path => `GET ${path}`));
+    assert.deepEqual(fixture.requests, readPaths.map(path => `GET ${path}`));
   }
 });
 
@@ -218,7 +260,7 @@ test("keeps missing telemetry unknown and does not expose unsafe advertised name
     const reading = await createDaikinAdapter(fixture).read(address);
     assert.deepEqual(reading, {
       address, key: reading.key, name: "Daikin air conditioner", temperature_c: null, outdoor_temperature_c: null,
-      setpoint_c: null, power_on: false, reported_mode: null,
+      setpoint_c: null, power_on: false, reported_mode: null, firmware_version: "3_6_3",
     });
   }
 });
