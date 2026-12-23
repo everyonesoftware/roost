@@ -34,17 +34,26 @@ test('Zigbee coordinator scan in Settings shows the host port and handles rescan
   const scratch = await mkdtemp(join(tmpdir(), 'roost-zigbee-ui-'));
   const model = 'Nortek HUSBZB-1';
   const password = 'disposable Zigbee browser password';
-  let server, scans = 0, release;
+  let server, scans = 0, release, releaseTest;
+  const tested = [];
+  const instanceId = 'USB\\VID_10C4&PID_8A2A&MI_01\\private-ui-fixture';
   try {
     server = await startServer({dbPath:join(scratch, 'private', 'roost.sqlite'), port:0, async zigbeeDiscovery() {
       switch (++scans) {
         case 1:
           await new Promise(resolve => { release = resolve; });
-          return {supported:true, coordinators:[{model,port:'COM7'},{model,port:null}]};
+          return {supported:true, coordinators:[{model,port:'COM7',instanceId},{model,port:null}]};
         case 2: throw new Error('private inventory error');
         case 3: return {supported:true, coordinators:[]};
         default: return {supported:false, coordinators:[]};
       }
+    }, async zigbeeTest(target) {
+      tested.push(target);
+      if (tested.length === 1) {
+        await new Promise(resolve => { releaseTest = resolve; });
+        return 'no_response';
+      }
+      return 'responded';
     }});
     await withBrowser(join(scratch, 'browser'), async ({send, evaluate, until, waitFor, click, key}) => {
       await send('Emulation.setDeviceMetricsOverride', {width:360,height:700,deviceScaleFactor:1,mobile:true});
@@ -65,6 +74,21 @@ test('Zigbee coordinator scan in Settings shows the host port and handles rescan
       assert.equal(scans, 1);
       assert.equal(await evaluate('document.activeElement.id'), 'scan-zigbee');
       assert.equal(await evaluate('document.querySelector("#zigbee-coordinators").getBoundingClientRect().right <= innerWidth'), true);
+      const check = '#zigbee-results [data-test-zigbee]';
+      await waitFor(check);
+      assert.equal(await evaluate(`document.querySelectorAll('${check}').length`), 1);
+      assert.equal(tested.length, 0, 'discovery never tests or restarts the radio');
+      await evaluate(`document.querySelector('${check}').focus()`);
+      await key('Enter', 13);
+      await until('Zigbee test pending', async () => tested.length === 1 && await evaluate('document.querySelector("#scan-zigbee").getAttribute("aria-disabled") === "true"'));
+      await key('Enter', 13);
+      releaseTest();
+      await until('Port opened but radio did not respond', () => evaluate('document.querySelector("#zigbee-error").textContent.includes("did not respond")'));
+      assert.deepEqual(tested, [{port:'COM7',instanceId}]);
+      assert.equal(await evaluate(`document.activeElement.matches('${check}')`), true);
+      await key('Enter', 13);
+      await until('Confirmed radio reply', () => evaluate('document.querySelector("#zigbee-status").textContent.includes("Coordinator responded on COM7")'));
+      assert.deepEqual(tested, [{port:'COM7',instanceId},{port:'COM7',instanceId}]);
       await click('#scan-zigbee');
       await until('Zigbee scan failure', () => evaluate('document.querySelector("#zigbee-error").textContent.includes("Could not scan")'));
       assert.equal(await evaluate('document.querySelector("#zigbee-results").innerText'), '');
@@ -80,6 +104,7 @@ test('Zigbee coordinator scan in Settings shows the host port and handles rescan
     });
   } finally {
     release?.();
+    releaseTest?.();
     await server?.close();
     await rm(scratch, {recursive:true, force:true});
   }

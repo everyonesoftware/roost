@@ -3,7 +3,7 @@ import { mkdirSync, mkdtempSync, rmSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { test } from 'node:test';
 import { startServer } from './main.js';
-import { createZigbeeDiscovery } from './zigbee.js';
+import { createZigbeeDiscovery, runZigbeeWindows, testZigbeeConnection, zigbeeWindowsSupport } from './zigbee.js';
 
 const path = '/api/v1/settings/zigbee/coordinators';
 const credentials = {username:'owner', password:'disposable Zigbee fixture password'};
@@ -14,11 +14,16 @@ test('only an owner can scan the server for Zigbee coordinators', {timeout:15_00
   const dir = mkdtempSync(join(scratch, 'roost-zigbee-'));
   const detected = {supported:true, coordinators:[{model:'Nortek HUSBZB-1' as const, port:'COM7'}]};
   let scans = 0, fail = false, release: (() => void) | undefined, entered: (() => void) | undefined;
+  const checked: unknown[] = [];
+  const instanceId = 'USB\\VID_10C4&PID_8A2A&MI_01\\private-fixture';
   const fixture = {zigbeeDiscovery:async () => {
     scans++;
     if (fail) throw new Error('private USB instance ID should not appear');
     if (entered) await new Promise<void>(resolve => { release = resolve; entered?.(); });
-    return detected;
+    return {supported:true, coordinators:[{...detected.coordinators[0],instanceId}]};
+  }, async zigbeeTest(target: unknown) {
+    checked.push(target);
+    return 'responded' as const;
   }};
   const server = await startServer({dbPath:join(dir, 'private', 'roost.sqlite'), port:0, ...fixture});
   context.after(async () => {
@@ -46,6 +51,13 @@ test('only an owner can scan the server for Zigbee coordinators', {timeout:15_00
   assert.equal(post.headers.get('allow'), 'GET');
   assert.equal((await call(path,'HEAD',owner)).status, 405);
   assert.equal(scans, 0);
+  const testPath = '/api/v1/settings/zigbee/test-connection';
+  assert.equal((await call(testPath,'POST',undefined,{})).status,401);
+  assert.equal((await call(testPath,'POST',member,{})).status,403);
+  assert.equal((await call(testPath,'GET',owner)).status,405);
+  assert.equal((await call(testPath,'POST',owner,{test_id:'COM7'})).status,422);
+  assert.deepEqual(checked, []);
+  let testId = '';
   try {
     const started = new Promise<void>(resolve => { entered = resolve; });
     const first = call(path,'GET',owner);
@@ -56,15 +68,26 @@ test('only an owner can scan the server for Zigbee coordinators', {timeout:15_00
     const response = await first;
     assert.equal(response.status, 200);
     assert.equal(response.headers.get('cache-control'), 'no-store');
-    assert.deepEqual(await response.json(), detected);
+    const scan = await response.json();
+    testId = scan.coordinators[0].test_id;
+    assert.match(testId,/^[0-9a-f-]{36}$/);
+    assert.deepEqual(scan,{supported:true,coordinators:[{...detected.coordinators[0],test_id:testId}]});
   } finally { release?.(); entered = undefined; }
   assert.equal(scans, 1);
+  assert.equal((await call(testPath,'POST',owner,{test_id:testId},'https://other.example')).status,403);
+  const testResponse = await call(testPath,'POST',owner,{test_id:testId});
+  assert.equal(testResponse.status,200);
+  assert.deepEqual(await testResponse.json(),{port:'COM7',outcome:'responded'});
+  assert.deepEqual(checked,[{port:'COM7',instanceId}]);
   fail = true;
   const unavailable = await call(path,'GET',owner);
   assert.equal(unavailable.status, 503);
   assert.deepEqual(await unavailable.json(), {error:'Could not scan for Zigbee coordinators'});
+  assert.equal((await call(testPath,'POST',owner,{test_id:testId})).status,409);
+  assert.equal(checked.length,1);
   fail = false;
-  assert.deepEqual(await (await call(path,'GET',owner)).json(), detected);
+  const fresh = await (await call(path,'GET',owner)).json();
+  assert.notEqual(fresh.coordinators[0].test_id,testId);
 });
 
 test('Zigbee detection uses the assigned port of the exact USB interface, not a display label', async () => {
@@ -79,7 +102,35 @@ test('Zigbee detection uses the assigned port of the exact USB interface, not a 
     hub('MI_011\\private-not-match', 'COM19', 'HubZ (COM19)'),
     {InstanceId:'USB\\VID_1111&PID_2222&MI_01\\private-unrelated', PortName:'COM3', FriendlyName:'Zigbee (COM3)', Status:'OK'},
   ]);
-  assert.deepEqual(await discover(), {supported:true, coordinators:['COM7','COM15',null,null].map(port => ({model:'Nortek HUSBZB-1',port}))});
+  const model = 'Nortek HUSBZB-1';
+  assert.deepEqual(await discover(), {supported:true, coordinators:[
+    {model,port:'COM7',instanceId:'USB\\VID_10C4&PID_8A2A&MI_01\\PRIVATE-OTHER'},
+    {model,port:'COM15',instanceId:'USB\\VID_10C4&PID_8A2A&MI_01\\PRIVATE-ZIGBEE'},
+    {model,port:null},{model,port:null},
+  ]});
+});
+
+test('Windows ASH parser requires the documented software reset acknowledgement', {skip:process.platform !== 'win32'}, async () => {
+  const result = await runZigbeeWindows(zigbeeWindowsSupport + String.raw`
+function Test-Frame([byte[]] $data) {
+  $stream = [System.IO.MemoryStream]::new($data)
+  try { [RoostSerialInventory]::ReadResetAck($stream) }
+  finally { $stream.Dispose() }
+}
+ConvertTo-Json -Compress -InputObject @(
+  (Test-Frame @(0x1A,0xC1,0x02,0x0B,0x0A,0x52,0x7E)),
+  (Test-Frame @(0xC1,0x02,0x0B,0x0A,0x53,0x7E)),
+  (Test-Frame @(0xC1,0x02,0x0B,0x0A,0x52)),
+  (Test-Frame @(0x18,0xC1,0x02,0x0B,0x0A,0x52,0x7E)),
+  (Test-Frame @(0xC1,0x02,0x02,0x9B,0x7B,0x7E)),
+  (Test-Frame @(0x18,0xC1,0x02,0x0B,0x1A,0xC1,0x02,0x0B,0x0A,0x52,0x7E))
+)
+`);
+  assert.deepEqual(JSON.parse(result),[true,false,false,false,false,true]);
+});
+
+test('Windows test transport rejects a missing Zigbee interface before opening its port', {skip:process.platform !== 'win32'}, async () => {
+  assert.equal(await testZigbeeConnection({port:'COM7',instanceId:'USB\\VID_10C4&PID_8A2A&MI_01\\ROOST-NOT-PRESENT'}),'changed');
 });
 
 test('unsupported hosts do not launch the Windows inventory and inventory failure is not an empty scan', async () => {

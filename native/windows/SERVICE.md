@@ -35,7 +35,7 @@ To remove the service, choose **Settings → Apps → Installed apps → Roost S
 
 As the owner, open **Add devices** and select **TP-Link Kasa** in **Integrations** to start discovery. First set up hardware in the Kasa app and keep it on a LAN reachable from the Windows machine. Leave **Local networks to scan** on **Automatic**, select specific networks, or use **Enter an IP address** for a known private address. Only supported legacy plugs and switches are eligible; do not weaken the device's security or assume a brand or model string alone guarantees compatibility. Once imported, the dashboard shows confirmed readback for power and updates reachability from background polling.
 
-Use **Settings → Zigbee → Scan for coordinators** to find the Zigbee COM port of a Nortek HUSBZB-1 plugged into the service host. The check reads Windows device inventory; it does not open the port or configure either radio.
+Use **Settings → Zigbee → Scan for coordinators** to find the Zigbee COM port of a Nortek HUSBZB-1 plugged into the service host. Scanning does not open the port. **Test connection** opens the selected port exclusively, briefly restarts the Zigbee radio to check for a reply, and releases the port. It does not configure a network, pair devices, or touch Z-Wave.
 
 To access Roost from another device, configure your private HTTPS proxy separately to forward to the loopback listener and preserve the original `Host` and `Origin`. On the service host, sign in as the owner and add the exact proxy URL (for example `https://roost.example.com:8443`) under **Settings → Access → Allowed URLs**. It takes effect immediately. Any URLs already in `settings.json` remain fixed and are shown separately. Never expose the service directly or publicly.
 

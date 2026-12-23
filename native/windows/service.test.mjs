@@ -279,10 +279,13 @@ test('service starts the production listener, protects owner setup and preserves
   assert.equal(inventory.supported,true);
   assert.ok(Array.isArray(inventory.coordinators));
   for (const row of inventory.coordinators) {
-    assert.deepEqual(Object.keys(row).sort(), ['model','port']);
+    assert.deepEqual(Object.keys(row).sort(), row.port === null ? ['model','port'] : ['model','port','test_id']);
     assert.equal(row.model,'Nortek HUSBZB-1');
     if (row.port !== null) assert.match(row.port,/^COM[1-9][0-9]{0,4}$/);
   }
+  const staleZigbee = {test_id:'00000000-0000-4000-8000-000000000000'};
+  assert.equal((await first.call('/api/v1/settings/zigbee/test-connection',staleZigbee)).status,401);
+  assert.equal((await first.call('/api/v1/settings/zigbee/test-connection',staleZigbee,token)).status,409);
   await assert.rejects(readFile(pendingFile), { code: 'ENOENT' });
   await assert.rejects(readFile(grantFile), { code: 'ENOENT' });
   assert.equal((await first.call(setupPath, claim)).status, 409);

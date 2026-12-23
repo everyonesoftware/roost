@@ -1031,10 +1031,17 @@ function closeZigbee() {
   el('scan-zigbee').removeAttribute('aria-disabled');
 }
 
+function setZigbeeBusy(busy) {
+  for (const button of el('zigbee-coordinators').querySelectorAll('button')) {
+    if (busy || button.dataset.stale === 'true') button.setAttribute('aria-disabled', 'true');
+    else button.removeAttribute('aria-disabled');
+  }
+}
+
 async function scanZigbee() {
   if (zigbeeScan || !owner() || el('zigbee-coordinators').hidden) return;
   const scan = zigbeeScan = {};
-  el('scan-zigbee').setAttribute('aria-disabled', 'true');
+  setZigbeeBusy(true);
   el('zigbee-results').hidden = true;
   text('zigbee-results');
   text('zigbee-error');
@@ -1044,13 +1051,26 @@ async function scanZigbee() {
     if (scan !== zigbeeScan) return;
     if (typeof supported !== 'boolean' || !Array.isArray(coordinators) || coordinators.length > 32 ||
         (!supported && coordinators.length) || coordinators.some(row => row?.model !== 'Nortek HUSBZB-1' ||
-          (row.port !== null && (typeof row.port !== 'string' || !/^COM[1-9][0-9]{0,4}$/.test(row.port))))) throw new Error('Invalid Zigbee scan');
+          (row.port !== null && (typeof row.port !== 'string' || !/^COM[1-9][0-9]{0,4}$/.test(row.port))) ||
+          (row.test_id !== undefined && (!row.port || typeof row.test_id !== 'string' || !/^[0-9a-f-]{36}$/.test(row.test_id))))) throw new Error('Invalid Zigbee scan');
     text('zigbee-status', !supported ? 'USB coordinator discovery is available on Windows only.' :
       coordinators.length ? `Found ${count(coordinators.length, 'Zigbee interface')}. Port access has not been tested.` :
       'No supported Zigbee coordinator found. Check that the stick is plugged into the Roost server and visible in Windows Device Manager, then scan again.');
-    for (const {model, port} of coordinators) {
+    for (const {model, port, test_id} of coordinators) {
       const row = document.createElement('li');
       row.textContent = port ? `${model} · Zigbee port ${port}` : `${model} · No usable COM port reported. Check the Zigbee driver in Windows Device Manager.`;
+      if (test_id) {
+        const actions = document.createElement('div');
+        const button = document.createElement('button');
+        button.type = 'button';
+        button.className = 'soft';
+        button.dataset.testZigbee = '';
+        button.textContent = 'Test connection';
+        button.setAttribute('aria-label', `Test connection on ${port}`);
+        button.addEventListener('click', () => testZigbee(button, port, test_id));
+        actions.append(button);
+        row.append(actions);
+      }
       el('zigbee-results').append(row);
     }
     el('zigbee-results').hidden = !coordinators.length;
@@ -1062,7 +1082,43 @@ async function scanZigbee() {
   } finally {
     if (scan === zigbeeScan) {
       zigbeeScan = null;
-      el('scan-zigbee').removeAttribute('aria-disabled');
+      setZigbeeBusy(false);
+    }
+  }
+}
+
+async function testZigbee(button, port, test_id) {
+  if (zigbeeScan || !owner() || button.dataset.stale === 'true' || el('zigbee-coordinators').hidden) return;
+  const test = zigbeeScan = {};
+  setZigbeeBusy(true);
+  text('zigbee-error');
+  text('zigbee-status', `Testing the Zigbee radio on ${port}…`);
+  const rescan = () => {
+    button.dataset.stale = 'true';
+    text('zigbee-error', 'That coordinator selection is no longer current. Scan again before testing.');
+  };
+  try {
+    const result = await api('settings/zigbee/test-connection', 'POST', {test_id});
+    if (test !== zigbeeScan) return;
+    text('zigbee-status');
+    if (result.port !== port) throw new Error('Unexpected Zigbee port');
+    switch (result.outcome) {
+      case 'responded': text('zigbee-status', `Coordinator responded on ${port}. Pairing devices isn’t available yet.`); break;
+      case 'port_unavailable': text('zigbee-error', `Roost couldn’t open ${port}. It may be in use by another app or unavailable to the Roost service.`); break;
+      case 'no_response': text('zigbee-error', `Roost opened ${port}, but the Zigbee radio did not respond to the test.`); break;
+      case 'changed': rescan(); break;
+      default: throw new Error('Invalid Zigbee test response');
+    }
+  } catch (error) {
+    if (test !== zigbeeScan) return;
+    text('zigbee-status');
+    if (error.status === 401) return refresh(true);
+    if (error.status === 409) rescan();
+    else text('zigbee-error', error.status === 429 ? 'A scan or test is already running. Try again in a moment.' : 'Roost couldn’t confirm the test result. No test will be retried automatically.');
+  } finally {
+    if (test === zigbeeScan) {
+      zigbeeScan = null;
+      setZigbeeBusy(false);
     }
   }
 }

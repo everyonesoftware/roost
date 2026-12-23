@@ -1,4 +1,5 @@
 import { createServer } from 'node:http';
+import { randomUUID } from 'node:crypto';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { once } from 'node:events';
@@ -21,8 +22,8 @@ import { daikinHome } from './daikin-home.js';
 import { listenerPort } from './port.js';
 import { allowedUrls, allowedUrlsPath, configuredOrigins } from './origins.js';
 import { logsPath, operationalLogs, type RecordOperationalLog } from './operational-logs.js';
-import { createZigbeeDiscovery, zigbeeCoordinatorsPath, type ZigbeeDiscovery } from './zigbee.js';
-import { Problem, json } from './http.js';
+import { createZigbeeDiscovery, testZigbeeConnection, zigbeeCoordinatorsPath, zigbeeTestPath, type ZigbeeDiscovery, type ZigbeeTarget, type ZigbeeTest } from './zigbee.js';
+import { Problem, json, jsonBody } from './http.js';
 
 const maxBody = 64 * 1024;
 const csp = "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; form-action 'none'; frame-ancestors 'none'; base-uri 'none'";
@@ -86,9 +87,9 @@ async function send(out:ServerResponse, method:string|undefined, response:Respon
   out.end(method==='HEAD'?undefined:body);
 }
 
-export async function startServer({dbPath,port,origins=[],kasaAdapter=createKasaAdapter(),mysaAdapter=createMysaAdapter(),mysaPollMs,daikinAdapter=createDaikinAdapter(),daikinPollMs,zigbeeDiscovery=createZigbeeDiscovery(),windowsServiceOwnerSetup=false,maintenance}: {
+export async function startServer({dbPath,port,origins=[],kasaAdapter=createKasaAdapter(),mysaAdapter=createMysaAdapter(),mysaPollMs,daikinAdapter=createDaikinAdapter(),daikinPollMs,zigbeeDiscovery=createZigbeeDiscovery(),zigbeeTest=testZigbeeConnection,windowsServiceOwnerSetup=false,maintenance}: {
   dbPath:string;port:number;origins?:readonly URL[];kasaAdapter?:KasaAdapter;mysaAdapter?:MysaAdapter;mysaPollMs?:number;
-  daikinAdapter?:DaikinAdapter;daikinPollMs?:number;zigbeeDiscovery?:ZigbeeDiscovery;windowsServiceOwnerSetup?:boolean;maintenance?:()=>boolean
+  daikinAdapter?:DaikinAdapter;daikinPollMs?:number;zigbeeDiscovery?:ZigbeeDiscovery;zigbeeTest?:ZigbeeTest;windowsServiceOwnerSetup?:boolean;maintenance?:()=>boolean
 }) {
   const configured=new Map(origins.map(origin=>[origin.host,origin]));
   let byHost=(host: string)=>configured.get(host);
@@ -96,11 +97,14 @@ export async function startServer({dbPath,port,origins=[],kasaAdapter=createKasa
   const index=files.get('/')!;
   index.body=index.body.replace('</head>','<meta name="roost-mysa" content="homekit"><meta name="roost-daikin" content="lan"><meta name="roost-logs" content="available"></head>');
   let held=false;
-  let scanningZigbee=false;
+  let zigbeeBusy=false;
+  let zigbeeScannedAt=-Infinity;
+  const zigbeeTargets=new Map<string,ZigbeeTarget>();
   const maintenanceActive=()=>{
     let blocked=true; // An indeterminate hold must not admit traffic or polling.
     try { blocked=maintenance?.() ?? false; } catch {}
     if (blocked && !held) {
+      zigbeeTargets.clear();
       automations?.invalidate();
       kasa?.suspend();
       mysa?.suspend();
@@ -233,18 +237,40 @@ export async function startServer({dbPath,port,origins=[],kasaAdapter=createKasa
         if(!read) return Response.json({error:'Method not allowed'},{status:405,headers:{Allow:'GET, HEAD','Cache-Control':'no-store'}});
         return Response.json({entries:logs.list()},{headers:{'Cache-Control':'no-store'}});
       }
-      if(path===zigbeeCoordinatorsPath) {
-        if(session.role!=='owner') throw new Problem(403,'Only the owner can scan for Zigbee coordinators');
-        if(req.method!=='GET') return Response.json({error:'Method not allowed'},{status:405,headers:{Allow:'GET'}});
-        if(scanningZigbee) throw new Problem(429,'A Zigbee coordinator scan is already running');
-        scanningZigbee=true;
-        let result: Awaited<ReturnType<ZigbeeDiscovery>>;
-        try { result=await zigbeeDiscovery(); }
-        catch { throw new Problem(503,'Could not scan for Zigbee coordinators'); }
-        finally { scanningZigbee=false; }
-        if(maintenanceActive()) throw new Problem(503,'Roost is in maintenance');
-        if((await auth.session(req)).role!=='owner') throw new Problem(403,'Only the owner can scan for Zigbee coordinators');
-        return json(result);
+      if(path===zigbeeCoordinatorsPath || path===zigbeeTestPath) {
+        const scan=path===zigbeeCoordinatorsPath;
+        const allowed=scan ? 'GET' : 'POST';
+        if(session.role!=='owner') throw new Problem(403,'Only the owner can scan or test Zigbee coordinators');
+        if(req.method!==allowed) return Response.json({error:'Method not allowed'},{status:405,headers:{Allow:allowed}});
+        const guard=async()=>{
+          if((await auth.session(req)).role!=='owner') throw new Problem(403,'Only the owner can scan or test Zigbee coordinators');
+          if(maintenanceActive()) throw new Problem(503,'Roost is in maintenance');
+        };
+        if(zigbeeBusy) throw new Problem(429,'A Zigbee coordinator scan or test is already running');
+        zigbeeBusy=true;
+        try {
+          if(scan) {
+            zigbeeTargets.clear();
+            const {supported,coordinators}=await zigbeeDiscovery().catch(()=>{throw new Problem(503,'Could not scan for Zigbee coordinators');});
+            await guard();
+            zigbeeScannedAt=performance.now();
+            return json({supported,coordinators:coordinators.map(({model,port,instanceId})=>{
+              if(!supported || !port || !instanceId) return {model,port};
+              const test_id=randomUUID();
+              zigbeeTargets.set(test_id,{port,instanceId});
+              return {model,port,test_id};
+            })});
+          }
+          const {test_id}=await jsonBody(req,['test_id']);
+          if(typeof test_id!=='string'|| !/^[0-9a-f-]{36}$/.test(test_id)) throw new Problem(422,'Select a Zigbee coordinator from a scan');
+          await guard();
+          const target=zigbeeTargets.get(test_id);
+          if(!target || performance.now()-zigbeeScannedAt>5*60_000) throw new Problem(409,'Scan for coordinators again before testing');
+          const outcome=await zigbeeTest(target).catch(()=>{throw new Problem(503,'Could not complete the Zigbee coordinator test');});
+          if(outcome==='changed') zigbeeTargets.delete(test_id);
+          await guard();
+          return json({port:target.port,outcome});
+        } finally { zigbeeBusy=false; }
       }
       const recheck=()=>auth.session(req);
       const mysaResponse=await localMysa.route(req,path,session,recheck,extendMysaDeadline);

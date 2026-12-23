@@ -25,6 +25,8 @@ Plug a **Nortek HUSBZB-1** into the Windows computer running Roost. As the owner
 
 This is a read-only Windows inventory check. It does not open the serial port, confirm that the port is free, configure a network, or pair or control devices. Other coordinator models are not detected by this check.
 
+After a scan shows a COM port, select **Test connection** for that coordinator. Roost opens the selected Windows device interface, not the COM alias, briefly restarts the Zigbee radio, checks for a valid serial reply, and closes the port. It does not create or erase a Zigbee network, enable pairing, or touch Z-Wave. Testing an existing network’s coordinator may interrupt it until its controller reconnects. A reply confirms communication with the radio, not firmware compatibility for pairing or control. If another app owns the port, Roost does not take it over. Scan again if the adapter moves or the selection expires.
+
 ## Add TP-Link Kasa devices
 
 1. Set up the device in the Kasa app first. The **Roost server**, not the browser, must be able to reach the device's local network.
@@ -149,7 +151,8 @@ Requests with a JSON body use `Content-Type: application/json`. Successful mutat
 | `GET` | `/healthz` | Database readiness |
 | `GET` | `/api/v1/integrations` | Simulation mode and candidate provider IDs |
 | `GET`, `HEAD` | `/api/v1/settings/logs` | Owner only; up to 500 operational log `entries`, newest first; not cacheable |
-| `GET` | `/api/v1/settings/zigbee/coordinators` | Owner only; Windows USB inventory with `supported` and `coordinators` (`model`, `port`, where `null` means no usable COM port was reported). A concurrent scan returns `429`; an inventory failure returns `503`. |
+| `GET` | `/api/v1/settings/zigbee/coordinators` | Owner only; Windows USB inventory with `supported` and `coordinators` (`model`, `port`, where `null` means no usable COM port was reported). Usable ports include an opaque `test_id` for the current scan. No port is opened. |
+| `POST` | `/api/v1/settings/zigbee/test-connection` | Owner only; send `{ "test_id": "<current scan selection>" }`. Returns `port` and `outcome` (`responded`, `port_unavailable`, `no_response`, or `changed`). A new scan or five minutes invalidates the selection (`409`); concurrent scan/test requests return `429`. |
 | `GET` | `/api/v1/integrations/kasa/networks` | Owner only; lists server networks as `{networks:[{id,name,subnet}]}` |
 | `POST` | `/api/v1/integrations/kasa/discover` | Owner only; send `{}` for automatic discovery, `{"network_ids":["<id>"]}` for selected networks, or `{"address":"192.168.1.40"}` for a direct lookup. Returns `{scan_id, devices, expires_in_seconds}`; candidates include an opaque `id` and an `added` flag |
 | `POST` | `/api/v1/integrations/kasa/import` | Owner only; send `{"scan_id":"<reviewed scan>","devices":[{"id":"<candidate id>","room":"Office"}]}` with up to 16 devices from the latest unexpired discovery |
