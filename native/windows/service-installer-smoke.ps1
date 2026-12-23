@@ -353,8 +353,8 @@ function Assert-ListenerGone($Previous) {
         throw 'A service process or its listener survived SCM shutdown.'
     }
 }
-function Invoke-Api([string] $Path, [int] $Status, [hashtable] $Body, [hashtable] $Headers = @{}) {
-    $options = @{ Uri = $baseUrl + $Path; Headers = $Headers; TimeoutSec = 5; NoProxy = $true;
+function Invoke-Api([string] $Path, [int] $Status, [hashtable] $Body, [hashtable] $Headers = @{}, [int] $TimeoutSec = 5) {
+    $options = @{ Uri = $baseUrl + $Path; Headers = $Headers; TimeoutSec = $TimeoutSec; NoProxy = $true;
         MaximumRedirection = 0; SkipHttpErrorCheck = $true }
     if ($null -ne $Body) {
         $options.Method = 'Post'; $options.ContentType = 'application/json'; $options.Body = $Body | ConvertTo-Json -Compress
@@ -571,9 +571,17 @@ await createOwnerInBrowser(f.browser, f.profile, f.origin, f.grant, f.credential
     if ((Test-Path -LiteralPath $pending) -or (Test-Path -LiteralPath $desktopGrant)) { throw 'Consumed owner grant was not removed.' }
     if ((Invoke-DesktopHandoff) -cne ($baseUrl + '/')) { throw 'Claimed Roost should open at the plain dashboard address.' }
     [void](Invoke-Api '/api/v1/auth/setup' 409 ($credentials + @{ setup_code = $grant }) $localOrigin)
-    $ownerId = Assert-OwnerSession $credentials
+    $ownerToken = New-OwnerSession $credentials
+    $ownerId = Assert-OwnerSession $credentials $ownerToken
     if (-not $ownerId) { throw 'The initialized owner has no stable public ID.' }
     Record 'Installed browser owner setup, unauthorized and spoofed request rejection, one-time grant, and bearer sign-in verified.'
+    $zigbeePath = '/api/v1/settings/zigbee/coordinators'
+    [void](Invoke-Api $zigbeePath 401)
+    $zigbee = (Invoke-Api $zigbeePath 200 $null @{ Authorization = 'Bearer ' + $ownerToken } 9).Content | ConvertFrom-Json
+    if ($zigbee.supported -ne $true -or $zigbee.coordinators -isnot [array] -or $zigbee.coordinators.Count -ne 0) {
+        throw 'Installed service did not report an empty Windows Zigbee inventory on the disposable runner.'
+    }
+    Record 'Owner-only Zigbee inventory ran under the installed Windows service account.'
 
     Stop-Service -Name Roost
     Assert-ListenerGone $first

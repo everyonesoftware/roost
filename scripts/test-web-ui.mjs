@@ -30,6 +30,61 @@ const device = {id: 'test-plug', provider: 'kasa', name: '<Desk & lamp>', kind: 
 const climateFacts = (evaluate, section) => evaluate(`Object.fromEntries([...document.querySelectorAll(${JSON.stringify(`${section} dl > div`)})].map(row => [row.querySelector('dt').textContent, row.querySelector('dd').innerText.replace(/\\s+/g, ' ')]))`);
 const climateStamp = evaluate => evaluate('document.querySelector(".climate-readings time")?.dateTime ?? ""');
 
+test('Zigbee coordinator scan in Settings shows the host port and handles rescans', {timeout:40_000}, async () => {
+  const scratch = await mkdtemp(join(tmpdir(), 'roost-zigbee-ui-'));
+  const model = 'Nortek HUSBZB-1';
+  const password = 'disposable Zigbee browser password';
+  let server, scans = 0, release;
+  try {
+    server = await startServer({dbPath:join(scratch, 'private', 'roost.sqlite'), port:0, async zigbeeDiscovery() {
+      switch (++scans) {
+        case 1:
+          await new Promise(resolve => { release = resolve; });
+          return {supported:true, coordinators:[{model,port:'COM7'},{model,port:null}]};
+        case 2: throw new Error('private inventory error');
+        case 3: return {supported:true, coordinators:[]};
+        default: return {supported:false, coordinators:[]};
+      }
+    }});
+    await withBrowser(join(scratch, 'browser'), async ({send, evaluate, until, waitFor, click, key}) => {
+      await send('Emulation.setDeviceMetricsOverride', {width:360,height:700,deviceScaleFactor:1,mobile:true});
+      await send('Page.navigate', {url:server.url});
+      await waitFor('#auth-form');
+      await evaluate(`(() => {const form = document.querySelector('#auth-form'); form.elements.username.value='zigbee-owner'; form.elements.password.value=${JSON.stringify(password)}; form.requestSubmit();})()`);
+      await click('[data-page=settings]');
+      assert.equal(await evaluate('document.querySelector("#zigbee-coordinators").hidden'), true);
+      await click('[data-tab=zigbee]');
+      await waitFor('#scan-zigbee');
+      assert.equal(scans, 0, 'opening Settings does not scan');
+      await evaluate('document.querySelector("#scan-zigbee").focus()');
+      await key('Enter', 13);
+      await until('Zigbee scan pending', async () => scans === 1 && await evaluate('document.querySelector("#scan-zigbee").getAttribute("aria-disabled") === "true"'));
+      await key('Enter', 13);
+      release();
+      await until('COM port and missing driver guidance', () => evaluate('document.querySelector("#zigbee-results").innerText.includes("COM7") && document.querySelector("#zigbee-results").innerText.includes("Device Manager")'));
+      assert.equal(scans, 1);
+      assert.equal(await evaluate('document.activeElement.id'), 'scan-zigbee');
+      assert.equal(await evaluate('document.querySelector("#zigbee-coordinators").getBoundingClientRect().right <= innerWidth'), true);
+      await click('#scan-zigbee');
+      await until('Zigbee scan failure', () => evaluate('document.querySelector("#zigbee-error").textContent.includes("Could not scan")'));
+      assert.equal(await evaluate('document.querySelector("#zigbee-results").innerText'), '');
+      await click('#scan-zigbee');
+      await until('No coordinator', () => evaluate('document.querySelector("#zigbee-status").textContent.includes("No supported")'));
+      await click('#scan-zigbee');
+      await until('Unsupported host', () => evaluate('document.querySelector("#zigbee-status").textContent.includes("Windows only")'));
+      await click('[data-tab=household]');
+      assert.equal(await evaluate('document.querySelector("#zigbee-coordinators").hidden'), true);
+      await click('[data-tab=zigbee]');
+      assert.equal(await evaluate('document.querySelector("#zigbee-status").textContent'), '');
+      assert.equal(scans, 4);
+    });
+  } finally {
+    release?.();
+    await server?.close();
+    await rm(scratch, {recursive:true, force:true});
+  }
+});
+
 test('Daikin uses shared LAN discovery and stays read-only after enrollment', {timeout:40_000}, async () => {
   const scratch = await mkdtemp(join(tmpdir(), 'roost-daikin-ui-'));
   const password = 'disposable Daikin browser password';

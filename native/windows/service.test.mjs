@@ -32,7 +32,7 @@ test('service browser offers local tray setup but tells remote visitors to finis
   ]) {
     const nodes = new Map();
     const getElementById = id => {
-      if (!nodes.has(id)) nodes.set(id, { addEventListener() {}, reset() {}, replaceChildren() {} });
+      if (!nodes.has(id)) nodes.set(id, { addEventListener() {}, reset() {}, replaceChildren() {}, removeAttribute() {} });
       return nodes.get(id);
     };
     const elements = { password: {}, setup_code: { remove() { delete elements.setup_code; } } };
@@ -271,6 +271,18 @@ test('service starts the production listener, protects owner setup and preserves
   assert.equal((await first.call(logsPath)).status,401);
   const initialLogs = (await (await first.call(logsPath,undefined,token)).json()).entries;
   assert.equal(initialLogs[0].event,'server-start');
+  const coordinatorsPath = '/api/v1/settings/zigbee/coordinators';
+  assert.equal((await first.call(coordinatorsPath)).status,401);
+  const zigbee = await first.call(coordinatorsPath,undefined,token);
+  const inventory = await zigbee.json();
+  assert.equal(zigbee.status,200,JSON.stringify(inventory));
+  assert.equal(inventory.supported,true);
+  assert.ok(Array.isArray(inventory.coordinators));
+  for (const row of inventory.coordinators) {
+    assert.deepEqual(Object.keys(row).sort(), ['model','port']);
+    assert.equal(row.model,'Nortek HUSBZB-1');
+    if (row.port !== null) assert.match(row.port,/^COM[1-9][0-9]{0,4}$/);
+  }
   await assert.rejects(readFile(pendingFile), { code: 'ENOENT' });
   await assert.rejects(readFile(grantFile), { code: 'ENOENT' });
   assert.equal((await first.call(setupPath, claim)).status, 409);

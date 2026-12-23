@@ -41,6 +41,7 @@ let flow = null;
 let deviceAction = null;
 let deviceDetail = null;
 let logView = null;
+let zigbeeScan = null;
 
 const owner = () => profile?.role === 'owner';
 const selectionLimit = 16;
@@ -112,6 +113,7 @@ function resetView() {
   page = 'home'; tab = 'integrations';
   deviceDetail = null;
   if (logView) closeLogs();
+  closeZigbee();
   if (wizard.open) closeWizard(false);
   if (deviceDialog.open) closeDeviceDialog(false);
   el('shell').hidden = true;
@@ -1021,6 +1023,52 @@ async function loadLogs() {
 el('log-search').addEventListener('input', paintLogs);
 el('refresh-logs').addEventListener('click', loadLogs);
 
+function closeZigbee() {
+  zigbeeScan = null;
+  el('zigbee-coordinators').hidden = true;
+  el('zigbee-results').hidden = true;
+  for (const id of ['zigbee-status', 'zigbee-results', 'zigbee-error']) text(id);
+  el('scan-zigbee').removeAttribute('aria-disabled');
+}
+
+async function scanZigbee() {
+  if (zigbeeScan || !owner() || el('zigbee-coordinators').hidden) return;
+  const scan = zigbeeScan = {};
+  el('scan-zigbee').setAttribute('aria-disabled', 'true');
+  el('zigbee-results').hidden = true;
+  text('zigbee-results');
+  text('zigbee-error');
+  text('zigbee-status', 'Scanning the Roost server…');
+  try {
+    const {supported, coordinators} = await api('settings/zigbee/coordinators');
+    if (scan !== zigbeeScan) return;
+    if (typeof supported !== 'boolean' || !Array.isArray(coordinators) || coordinators.length > 32 ||
+        (!supported && coordinators.length) || coordinators.some(row => row?.model !== 'Nortek HUSBZB-1' ||
+          (row.port !== null && (typeof row.port !== 'string' || !/^COM[1-9][0-9]{0,4}$/.test(row.port))))) throw new Error('Invalid Zigbee scan');
+    text('zigbee-status', !supported ? 'USB coordinator discovery is available on Windows only.' :
+      coordinators.length ? `Found ${count(coordinators.length, 'Zigbee interface')}. Port access has not been tested.` :
+      'No supported Zigbee coordinator found. Check that the stick is plugged into the Roost server and visible in Windows Device Manager, then scan again.');
+    for (const {model, port} of coordinators) {
+      const row = document.createElement('li');
+      row.textContent = port ? `${model} · Zigbee port ${port}` : `${model} · No usable COM port reported. Check the Zigbee driver in Windows Device Manager.`;
+      el('zigbee-results').append(row);
+    }
+    el('zigbee-results').hidden = !coordinators.length;
+  } catch (error) {
+    if (scan !== zigbeeScan) return;
+    text('zigbee-status');
+    if (error.status === 401) return refresh(true);
+    text('zigbee-error', error.status === 429 ? 'A scan is already running. Try again in a moment.' : 'Could not scan for Zigbee coordinators. Try again.');
+  } finally {
+    if (scan === zigbeeScan) {
+      zigbeeScan = null;
+      el('scan-zigbee').removeAttribute('aria-disabled');
+    }
+  }
+}
+
+el('scan-zigbee').addEventListener('click', scanZigbee);
+
 function render(focus = false) {
   if (!profile) return;
   const previous = document.activeElement;
@@ -1042,6 +1090,8 @@ function render(focus = false) {
   const enteringAccess = access && el('allowed-urls').hidden;
   el('household').hidden = !household;
   el('allowed-urls').hidden = !access;
+  if (page === 'settings' && tab === 'zigbee' && owner()) el('zigbee-coordinators').hidden = false;
+  else if (!el('zigbee-coordinators').hidden) closeZigbee();
   if (logs && !logView) {
     el('server-logs').hidden = false;
     logView = {entries:null, pending:false};
@@ -1066,7 +1116,7 @@ function render(focus = false) {
   else view.innerHTML = header(owner() ? 'Owner workspace' : 'Household', 'Settings', 'Manage connections and household access.') +
     `<div class="narrow">
       <section class="panel version-panel" aria-labelledby="current-version"><h2 id="current-version">Current version</h2><span class="muted">${escape(buildVersion)}</span></section>
-      <div class="settings-tabs" role="group" aria-label="Settings sections">${Object.entries({integrations:'Integrations', household:'Household', ...(owner() && proxySettingsSupported && {access:'Access'}), ...(owner() && logsSupported && {logs:'Logs'})}).map(([name, label]) => `<button type="button" class="ghost" data-tab="${name}" aria-pressed="${tab === name}">${label}</button>`).join('')}</div>${tab === 'integrations' ? `<section class="panel"><div class="sidehead"><h2>Integrations</h2>${addButton()}</div><div class="settingsbody">${connections()}</div></section>` : ''}
+      <div class="settings-tabs" role="group" aria-label="Settings sections">${Object.entries({integrations:'Integrations', ...(owner() && {zigbee:'Zigbee'}), household:'Household', ...(owner() && proxySettingsSupported && {access:'Access'}), ...(owner() && logsSupported && {logs:'Logs'})}).map(([name, label]) => `<button type="button" class="ghost" data-tab="${name}" aria-pressed="${tab === name}">${label}</button>`).join('')}</div>${tab === 'integrations' ? `<section class="panel"><div class="sidehead"><h2>Integrations</h2>${addButton()}</div><div class="settingsbody">${connections()}</div></section>` : ''}
     </div>`;
   document.title = `${view.querySelector('h1').textContent} · Roost`;
   if (household) loadAccounts();
@@ -1864,7 +1914,7 @@ function readRoute() {
   if (!hash.startsWith('#/')) return {page:'home'};
   const [page, section, item, ...extra] = hash.slice(2).split('/');
   if (section === undefined && pages.includes(page)) return {page};
-  if (page === 'settings' && item === undefined && ['integrations', 'household', 'access', 'logs'].includes(section)) return {page, tab:section};
+  if (page === 'settings' && item === undefined && ['integrations', 'zigbee', 'household', 'access', 'logs'].includes(section)) return {page, tab:section};
   if (page === 'automations' && section === 'new' && item === undefined) return {page, editor:''};
   if (page === 'automations' && section === 'edit' && item && !extra.length) {
     try { return {page, editor:decodeURIComponent(item)}; }
@@ -1902,7 +1952,7 @@ function returnTo(route) {
 
 function applyRoute(route, focus = true, initial = false) {
   if (!profile) return;
-  const unavailableTab = (route.tab === 'access' && (!owner() || !proxySettingsSupported)) || (route.tab === 'logs' && (!owner() || !logsSupported));
+  const unavailableTab = (route.tab === 'access' && (!owner() || !proxySettingsSupported)) || (route.tab === 'logs' && (!owner() || !logsSupported)) || (route.tab === 'zigbee' && !owner());
   const nextTab = unavailableTab ? 'integrations' : route.tab ?? 'integrations';
   const nextEditor = owner() ? route.editor ?? null : null;
   const previousPage = page, previousId = deviceDetail?.id, previousEditor = automationEditor;

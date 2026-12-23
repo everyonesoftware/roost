@@ -21,6 +21,7 @@ import { daikinHome } from './daikin-home.js';
 import { listenerPort } from './port.js';
 import { allowedUrls, allowedUrlsPath, configuredOrigins } from './origins.js';
 import { logsPath, operationalLogs, type RecordOperationalLog } from './operational-logs.js';
+import { createZigbeeDiscovery, zigbeeCoordinatorsPath, type ZigbeeDiscovery } from './zigbee.js';
 import { Problem, json } from './http.js';
 
 const maxBody = 64 * 1024;
@@ -85,9 +86,9 @@ async function send(out:ServerResponse, method:string|undefined, response:Respon
   out.end(method==='HEAD'?undefined:body);
 }
 
-export async function startServer({dbPath,port,origins=[],kasaAdapter=createKasaAdapter(),mysaAdapter=createMysaAdapter(),mysaPollMs,daikinAdapter=createDaikinAdapter(),daikinPollMs,windowsServiceOwnerSetup=false,maintenance}: {
+export async function startServer({dbPath,port,origins=[],kasaAdapter=createKasaAdapter(),mysaAdapter=createMysaAdapter(),mysaPollMs,daikinAdapter=createDaikinAdapter(),daikinPollMs,zigbeeDiscovery=createZigbeeDiscovery(),windowsServiceOwnerSetup=false,maintenance}: {
   dbPath:string;port:number;origins?:readonly URL[];kasaAdapter?:KasaAdapter;mysaAdapter?:MysaAdapter;mysaPollMs?:number;
-  daikinAdapter?:DaikinAdapter;daikinPollMs?:number;windowsServiceOwnerSetup?:boolean;maintenance?:()=>boolean
+  daikinAdapter?:DaikinAdapter;daikinPollMs?:number;zigbeeDiscovery?:ZigbeeDiscovery;windowsServiceOwnerSetup?:boolean;maintenance?:()=>boolean
 }) {
   const configured=new Map(origins.map(origin=>[origin.host,origin]));
   let byHost=(host: string)=>configured.get(host);
@@ -95,6 +96,7 @@ export async function startServer({dbPath,port,origins=[],kasaAdapter=createKasa
   const index=files.get('/')!;
   index.body=index.body.replace('</head>','<meta name="roost-mysa" content="homekit"><meta name="roost-daikin" content="lan"><meta name="roost-logs" content="available"></head>');
   let held=false;
+  let scanningZigbee=false;
   const maintenanceActive=()=>{
     let blocked=true; // An indeterminate hold must not admit traffic or polling.
     try { blocked=maintenance?.() ?? false; } catch {}
@@ -230,6 +232,19 @@ export async function startServer({dbPath,port,origins=[],kasaAdapter=createKasa
         if(session.role!=='owner') throw new Problem(403,'Only the owner can read Roost logs');
         if(!read) return Response.json({error:'Method not allowed'},{status:405,headers:{Allow:'GET, HEAD','Cache-Control':'no-store'}});
         return Response.json({entries:logs.list()},{headers:{'Cache-Control':'no-store'}});
+      }
+      if(path===zigbeeCoordinatorsPath) {
+        if(session.role!=='owner') throw new Problem(403,'Only the owner can scan for Zigbee coordinators');
+        if(req.method!=='GET') return Response.json({error:'Method not allowed'},{status:405,headers:{Allow:'GET'}});
+        if(scanningZigbee) throw new Problem(429,'A Zigbee coordinator scan is already running');
+        scanningZigbee=true;
+        let result: Awaited<ReturnType<ZigbeeDiscovery>>;
+        try { result=await zigbeeDiscovery(); }
+        catch { throw new Problem(503,'Could not scan for Zigbee coordinators'); }
+        finally { scanningZigbee=false; }
+        if(maintenanceActive()) throw new Problem(503,'Roost is in maintenance');
+        if((await auth.session(req)).role!=='owner') throw new Problem(403,'Only the owner can scan for Zigbee coordinators');
+        return json(result);
       }
       const recheck=()=>auth.session(req);
       const mysaResponse=await localMysa.route(req,path,session,recheck,extendMysaDeadline);

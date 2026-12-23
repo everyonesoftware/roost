@@ -19,6 +19,12 @@ curl http://127.0.0.1:8080/healthz
 
 `--port 0` lets the OS choose a free port; Roost prints the URL at startup. Open that URL on the server machine to create the owner account. Only the owner can add devices or create additional accounts. Members and the owner can control the same shared home. By default Roost binds only to `127.0.0.1`. First-run setup trusts the local machine: create the owner before giving other local users access.
 
+## Find a Zigbee coordinator on Windows
+
+Plug a **Nortek HUSBZB-1** into the Windows computer running Roost. As the owner, open **Settings → Zigbee → Scan for coordinators**. Roost shows the Zigbee COM port, not the stick’s Z-Wave port. If Windows sees the interface but does not report a usable COM port, check the Zigbee driver in Windows Device Manager and scan again.
+
+This is a read-only Windows inventory check. It does not open the serial port, confirm that the port is free, configure a network, or pair or control devices. Other coordinator models are not detected by this check.
+
 ## Add TP-Link Kasa devices
 
 1. Set up the device in the Kasa app first. The **Roost server**, not the browser, must be able to reach the device's local network.
@@ -143,6 +149,7 @@ Requests with a JSON body use `Content-Type: application/json`. Successful mutat
 | `GET` | `/healthz` | Database readiness |
 | `GET` | `/api/v1/integrations` | Simulation mode and candidate provider IDs |
 | `GET`, `HEAD` | `/api/v1/settings/logs` | Owner only; up to 500 operational log `entries`, newest first; not cacheable |
+| `GET` | `/api/v1/settings/zigbee/coordinators` | Owner only; Windows USB inventory with `supported` and `coordinators` (`model`, `port`, where `null` means no usable COM port was reported). A concurrent scan returns `429`; an inventory failure returns `503`. |
 | `GET` | `/api/v1/integrations/kasa/networks` | Owner only; lists server networks as `{networks:[{id,name,subnet}]}` |
 | `POST` | `/api/v1/integrations/kasa/discover` | Owner only; send `{}` for automatic discovery, `{"network_ids":["<id>"]}` for selected networks, or `{"address":"192.168.1.40"}` for a direct lookup. Returns `{scan_id, devices, expires_in_seconds}`; candidates include an opaque `id` and an `added` flag |
 | `POST` | `/api/v1/integrations/kasa/import` | Owner only; send `{"scan_id":"<reviewed scan>","devices":[{"id":"<candidate id>","room":"Office"}]}` with up to 16 devices from the latest unexpired discovery |
