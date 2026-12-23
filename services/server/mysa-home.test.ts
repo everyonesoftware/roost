@@ -80,6 +80,11 @@ test('Mysa enrollment is owner-only, persists separately from telemetry, and unp
   assert.equal((await devices()).length,1);
   assert.equal((await devices())[0].name,'Office Mysa');
   assert.equal((await devices())[0].model,'Mysa-1234');
+  const next = await scan();
+  assert.deepEqual(next.devices.map((device:{id:string})=>device.id),[fresh.devices[0].id],
+    'Discovery omits enrolled thermostats even when they still advertise as pairable');
+  assert.equal((await request('integrations/mysa/import','POST',token,{...body,scan_id:next.scan_id})).status,409);
+  assert.equal(pairs,1);
   // Both household polling and readback are independent of the pairing browser.
   offline = true;
   await eventually(async()=> failedReads > 0 && (await devices())[0]?.reachable===false);

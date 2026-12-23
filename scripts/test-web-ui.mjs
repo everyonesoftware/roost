@@ -295,12 +295,12 @@ test('ambiguous Mysa pairing keeps confirmed additions and requires a fresh deli
   const uncertain = candidate(61, 'Bedroom Mysa');
   const pending = candidate(62, 'Office Mysa');
   const dbPath = join(scratch, 'private', 'roost.sqlite');
-  let server, db, calls = 0, pendingPairs = 0, removals = 0, pendingReads = 0, online = true;
+  let server, db, calls = 0, pendingPairs = 0, removals = 0, pendingReads = 0, online = true, bedroomVisible = true;
   try {
     server = await startServer({dbPath, port:0, mysaAdapter:{
       async discover() {
         if (!online) throw new Error('Fixture LAN scan failed');
-        return [good, uncertain, ...(pendingPairs ? [] : [pending])];
+        return [good, ...(bedroomVisible ? [uncertain] : []), ...(pendingPairs ? [] : [pending])];
       },
       async verify(pick) { return pick; },
       async pair(target, pin) {
@@ -330,7 +330,7 @@ test('ambiguous Mysa pairing keeps confirmed additions and requires a fresh deli
       await click('[data-import]');
       await waitFor('[data-rescan=mysa][aria-disabled=false]');
       assert.match(await evaluate('document.querySelector("#wizard-error").textContent'), /Added 1 device/);
-      assert.match(await evaluate(`(${row(good.name)})?.textContent ?? ''`), /Already added/);
+      assert.equal(await evaluate(`!!(${row(good.name)})`), false, 'Saved thermostat drops out of the open dialog');
       assert.match(await evaluate(`(${row(uncertain.name)})?.textContent ?? ''`), /Pairing not confirmed/);
       assert.match(await evaluate(`(${row(pending.name)})?.textContent ?? ''`), /Paired in HomeKit · Roost save pending/);
       assert.equal(await evaluate(`(${row(uncertain.name)}).querySelector('[data-select]').disabled`), true);
@@ -339,9 +339,8 @@ test('ambiguous Mysa pairing keeps confirmed additions and requires a fresh deli
       await key('Enter', 13);
       await waitFor('[data-rescan=mysa][aria-disabled=false]');
       assert.match(await evaluate('document.querySelector("#live-mysa header").textContent'), /Could not scan/);
-      assert.match(await evaluate(`(${row(uncertain.name)})?.textContent ?? ''`), /Pairing not confirmed/);
+      assert.equal(await evaluate(`!!(${row(uncertain.name)})`), false, 'An old attempt is not a scan result when the LAN scan fails');
       assert.equal(await evaluate('document.activeElement.matches("[data-rescan=mysa]")'), true);
-      assert.equal(await evaluate(`(${row(uncertain.name)}).querySelector('[data-select]').disabled`), true);
       assert.equal(await evaluate('!!document.querySelector("#live-mysa [data-mysa-code]")'), false);
       assert.match(await evaluate(`(${row(pending.name)})?.textContent ?? ''`), /Paired in HomeKit · Roost save pending/);
       await evaluate('document.querySelector("[data-save-mysa]").focus()');
@@ -350,6 +349,12 @@ test('ambiguous Mysa pairing keeps confirmed additions and requires a fresh deli
       assert.equal(pendingPairs, 1);
       assert.equal(pendingReads, 0);
       online = true;
+      bedroomVisible = false;
+      await click('[data-rescan=mysa]');
+      await until('Successful scan lists only the pending local save', () => evaluate(`document.querySelector('#live-mysa header').textContent.includes('1 device found')`));
+      assert.equal(await evaluate(`!!(${row(good.name)}) || !!(${row(uncertain.name)})`), false);
+      assert.match(await evaluate(`(${row(pending.name)})?.textContent ?? ''`), /Roost save pending/);
+      bedroomVisible = true;
       await click('[data-rescan=mysa]');
       await until('A fresh pairable scan allows a normal selection', () => evaluate(`!!(${row(uncertain.name)})?.querySelector('[data-select]:enabled')`));
       assert.equal(calls, 1, 'Scanning never replays Pair Setup');
@@ -367,12 +372,18 @@ test('ambiguous Mysa pairing keeps confirmed additions and requires a fresh deli
       await until('Only fresh pairing results allow another attempt', () => evaluate(`!!(${row(uncertain.name)})?.querySelector('[data-select]:enabled')`));
       assert.equal(calls, 2);
       await pairBedroom();
-      await until('Bedroom saved without dismissing the pending Office save', () => evaluate(`(${row(uncertain.name)})?.textContent.includes('Already added') && !!document.querySelector('[data-save-mysa]')`));
+      await until('Bedroom saved without dismissing the pending Office save', () => evaluate(`!(${row(uncertain.name)}) && !!document.querySelector('[data-manage-device][aria-label="Options for Bedroom Mysa"]') && !!document.querySelector('[data-save-mysa]')`));
       assert.equal(calls, 3);
       db.exec('DROP TRIGGER fixture_save_failure');
       await click('[data-save-mysa]');
-      await until('Office Mysa saved locally', () => evaluate(`(${row(pending.name)})?.textContent.includes('Already added')`));
+      await until('Office Mysa saved locally', () => evaluate(`!(${row(pending.name)}) && !!document.querySelector('[data-manage-device][aria-label="Options for Office Mysa"]')`));
       assert.equal(pendingPairs, 1);
+      await click('[data-close]');
+      await click('[data-open][aria-disabled=false]');
+      await click('#integration summary');
+      await click('[data-source=mysa]');
+      await until('Reopened wizard finds no remaining new thermostats', () => evaluate(`document.querySelector('#live-mysa header')?.textContent.includes('No compatible devices found')`));
+      assert.equal(await evaluate(`document.querySelectorAll('#live-mysa .result').length`), 0);
       await click('[data-close]');
       await click('[data-page=settings]');
       await click('[data-tab=logs]');

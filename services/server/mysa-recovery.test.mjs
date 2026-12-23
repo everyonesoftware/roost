@@ -157,10 +157,11 @@ test('Mysa keeps lost replies unresolved across restart and checks or forgets wi
     assert.equal((await request('settings/logs','POST',{})).status,405);
     visible = false;
     scan = await discover();
-    assert.deepEqual(scan.devices.map(({id,pairable,pairing_unconfirmed})=>({id,pairable,pairing_unconfirmed})),[{id,pairable:false,pairing_unconfirmed:true}]);
+    assert.deepEqual(scan.devices,[], 'A persisted unconfirmed attempt alone is not a discovery result');
+    assert.equal((await enroll(scan,id)).status,409);
     visible = true;
     scan = await discover();
-    assert.equal(scan.devices[0].pairable,false);
+    assert.deepEqual(scan.devices.map(({id,pairable,pairing_unconfirmed})=>({id,pairable,pairing_unconfirmed})),[{id,pairable:false,pairing_unconfirmed:true}]);
     assert.equal((await enroll(scan,id)).status,409);
     assert.equal(pairs,1);
     paired = false;

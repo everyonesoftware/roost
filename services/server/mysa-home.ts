@@ -280,20 +280,22 @@ export function mysaHome(db: DatabaseSync, adapter: MysaAdapter, { blocked, loca
           if (previous && (!equalEndpoint(previous.endpoint,candidate.endpoint) || previous.availableToPair !== candidate.availableToPair)) conflicts.add(id);
           candidates.set(id,candidate);
         }
-        for (const id of conflicts) candidates.delete(id);
-        const pending = new Map(pendingPairs.all().map(row=>{
+        for (const id of candidates.keys()) if (conflicts.has(id) || binding.get(id)) candidates.delete(id);
+        const pending = new Map(pendingPairs.all().flatMap(row=>{
           const id = String(row.id);
           const save = row.phase === 'paired';
+          // An uncertain attempt can annotate a fresh result, but only a confirmed receipt can stand on its own.
+          if (binding.get(id) || (!save && !candidates.has(id))) return [];
           const receipt = row.body ? unpack(row.body) : null;
           const name = (save ? receipt?.device?.name : receipt?.name) ?? '';
-          return [id, {name:save && validName(name) ? name : pendingName(validName(name) ? name : undefined,candidates.get(id)),
-            flags:save ? {pairing_pending_save:true} : {pairing_unconfirmed:true}}];
+          return [[id, {name:save && validName(name) ? name : pendingName(validName(name) ? name : undefined,candidates.get(id)),
+            flags:save ? {pairing_pending_save:true} : {pairing_unconfirmed:true}}] as const];
         }));
         const showLocalIp = isPrivateRequest(req);
         const devices = [...candidates].map(([id,candidate]) => ({id,
-          name:getDevice(id)?.name ?? pending.get(id)?.name ?? discoveryName(candidate), model:discoveryModel(candidate), kind:'thermostat',
+          name:pending.get(id)?.name ?? discoveryName(candidate), model:discoveryModel(candidate), kind:'thermostat',
           ...(showLocalIp && {local_ip:candidate.endpoint.address}),
-          added:!!binding.get(id), pairable:candidate.availableToPair && !pending.get(id)?.flags.pairing_pending_save,
+          added:false, pairable:candidate.availableToPair && !pending.get(id)?.flags.pairing_pending_save,
           ...pending.get(id)?.flags}));
         for (const [id,{name,flags}] of pending) {
           if (!candidates.has(id)) devices.push({id,name,model:'HomeKit',kind:'thermostat',added:false,pairable:false,...flags});

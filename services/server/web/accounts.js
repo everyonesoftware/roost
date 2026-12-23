@@ -1526,11 +1526,11 @@ function renderCheck(key, announce = false) {
   section.hidden = !check || !activeChecks().includes(key);
   if (section.hidden) { section.replaceChildren(); return; }
   const source = sourceFor(key);
-  const status = check.error || (!check.devices ? (key === 'direct' ? 'Checking the device address…' : source.pending || 'Checking…') : check.devices.length ? `${count(check.devices.length, 'device')} found` : 'No compatible devices found');
-  const pending = key === mysa.id && check.devices?.some(device => !device.added && device.pairing_unconfirmed === true);
-  const needsScan = check.error || pending || (check.devices && (!check.scanId || !check.devices.length));
+  const devices = key === mysa.id ? check.devices?.filter(device => !device.added) : check.devices;
+  const status = check.error || (!devices ? (key === 'direct' ? 'Checking the device address…' : source.pending || 'Checking…') : devices.length ? `${count(devices.length, 'device')} found` : 'No compatible devices found');
+  const needsScan = check.error || (devices && (key === mysa.id || !check.scanId || !devices.length));
   const contents = (key === mysa.id && !mayEnterMysaCode ? '<p class="muted">Use Roost’s private HTTPS URL or open 127.0.0.1 on the Roost server to pair.</p>' : '') +
-    (check.devices?.length ? candidateRows(key, check) : '') +
+    (devices?.length ? candidateRows(key, {...check, devices}) : '') +
     (needsScan ? (key === 'direct' ? '<p class="muted">Check that the device is powered on and reachable from the Roost server.</p>' : `<button type="button" class="link" data-rescan="${key}">Scan again</button>`) : '');
   const restoreRescan = check.refocusRescan && document.activeElement === section.querySelector('h3');
   renderCheckContent(section, source, status, check.error, contents, announce);
