@@ -571,17 +571,9 @@ await createOwnerInBrowser(f.browser, f.profile, f.origin, f.grant, f.credential
     if ((Test-Path -LiteralPath $pending) -or (Test-Path -LiteralPath $desktopGrant)) { throw 'Consumed owner grant was not removed.' }
     if ((Invoke-DesktopHandoff) -cne ($baseUrl + '/')) { throw 'Claimed Roost should open at the plain dashboard address.' }
     [void](Invoke-Api '/api/v1/auth/setup' 409 ($credentials + @{ setup_code = $grant }) $localOrigin)
-    $ownerToken = New-OwnerSession $credentials
-    $ownerId = Assert-OwnerSession $credentials $ownerToken
+    $ownerId = Assert-OwnerSession $credentials
     if (-not $ownerId) { throw 'The initialized owner has no stable public ID.' }
     Record 'Installed browser owner setup, unauthorized and spoofed request rejection, one-time grant, and bearer sign-in verified.'
-    $zigbeePath = '/api/v1/settings/zigbee/coordinators'
-    [void](Invoke-Api $zigbeePath 401)
-    $zigbee = (Invoke-Api $zigbeePath 200 $null @{ Authorization = 'Bearer ' + $ownerToken } 9).Content | ConvertFrom-Json
-    if ($zigbee.supported -ne $true -or $zigbee.coordinators -isnot [array] -or $zigbee.coordinators.Count -ne 0) {
-        throw 'Installed service did not report an empty Windows Zigbee inventory on the disposable runner.'
-    }
-    Record 'Owner-only Zigbee inventory ran under the installed Windows service account.'
 
     Stop-Service -Name Roost
     Assert-ListenerGone $first
@@ -630,6 +622,14 @@ await createOwnerInBrowser(f.browser, f.profile, f.origin, f.grant, f.credential
     Record 'Failed candidate committed a schema change and a device deletion, then exited with WAL and SHM present. Rollback restored a clean database, the original device, owner and session.'
     $candidateMayBeActive = $true
     $upgraded = Invoke-Upgrade $oldest $second
+    # This endpoint belongs to the candidate, not either historical installer.
+    $zigbeePath = '/api/v1/settings/zigbee/coordinators'
+    [void](Invoke-Api $zigbeePath 401)
+    $zigbee = (Invoke-Api $zigbeePath 200 $null @{ Authorization = 'Bearer ' + $priorToken } 9).Content | ConvertFrom-Json
+    if ($zigbee.supported -ne $true -or $zigbee.coordinators -isnot [array] -or $zigbee.coordinators.Count -ne 0) {
+        throw 'Installed service did not report an empty Windows Zigbee inventory on the disposable runner.'
+    }
+    Record 'Owner-only Zigbee inventory ran under the installed Windows service account.'
     Assert-UninstallCacheRetired $rollbackLauncher
     Invoke-InstalledAppsUninstall
     Assert-Uninstalled $upgraded
