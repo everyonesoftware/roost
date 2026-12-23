@@ -107,6 +107,7 @@ try {
         if ($hosted) { & $node $npm ci --ignore-scripts }
         & $node $npm test
         & $node $npm audit --omit=dev
+        & $node --test --test-name-pattern='hosted Setup watchdog' (Join-Path $PSScriptRoot 'service-install.test.mjs')
     } finally {
         $env:TEMP, $env:TMP, $env:ROOST_TEST_TMP = $oldTemp, $oldTmp, $oldRoostTemp
         Pop-Location

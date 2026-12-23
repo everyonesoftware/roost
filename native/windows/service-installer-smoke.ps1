@@ -98,6 +98,51 @@ function Record([string] $Message) {
     Write-Host $Message
     Add-Content -LiteralPath $log -Value $Message -Encoding utf8
 }
+function Get-SetupTimeoutMs([string] $Operation) {
+    # The fault fixture stages a full upgrade, then restores and starts the
+    # predecessor. The production SCM waits and the 8-minute matrix cap stay
+    # unchanged. A successful hosted rollback has already taken 83 seconds.
+    if ($Operation -ceq 'startup-rollback') { return 150000 }
+    return 90000
+}
+function Get-SetupTimeoutState {
+    $service = Get-Service -Name Roost -ErrorAction SilentlyContinue
+    try { $status = if ($service) { [string]$service.Status } else { 'not found' } }
+    finally { if ($service) { $service.Dispose() } }
+    $workspace = $program + '.update'
+    $staged = [IO.Directory]::Exists((Join-Path $workspace 'next'))
+    $swapped = [IO.Directory]::Exists((Join-Path $workspace 'previous'))
+    $committed = [IO.File]::Exists((Join-Path $workspace 'committed'))
+    $proof = [IO.File]::Exists((Join-Path $data '.rollback-probe-proof'))
+    return "SCM state=$status; staged=$staged; previous=$swapped; committed=$committed; rollback proof=$proof"
+}
+function Wait-SetupProcess([Diagnostics.Process] $Process, [string] $Operation, [int] $TimeoutMs) {
+    $clock = [Diagnostics.Stopwatch]::StartNew()
+    $stdout = $Process.StandardOutput.ReadToEndAsync()
+    $stderr = $Process.StandardError.ReadToEndAsync()
+    $exited = $Process.WaitForExit($TimeoutMs)
+    $snapshot = ''
+    if (-not $exited) {
+        try { $snapshot = Get-SetupTimeoutState }
+        catch { $snapshot = 'SCM and rollback state unavailable' }
+        try { $Process.Kill($true) }
+        catch { if (-not $Process.HasExited) { $snapshot += '; process-tree termination failed' } }
+        [void]$Process.WaitForExit(5000)
+    }
+    # A descendant can inherit a redirected handle after the launcher exits.
+    # Do not let draining a pipe bypass the smoke test's deadline.
+    $drained = [Threading.Tasks.Task]::WaitAll([Threading.Tasks.Task[]]@($stdout, $stderr), 5000)
+    $outText = if ($stdout.IsCompletedSuccessfully) { $stdout.Result } else { '[stdout did not close]' }
+    $errText = if ($stderr.IsCompletedSuccessfully) { $stderr.Result } else { '[stderr did not close]' }
+    $outcome = if (-not $exited) { "Timed out after $TimeoutMs ms; $snapshot" }
+        elseif (-not $drained) { 'Setup exited but its output pipes did not close' }
+        else { "Exit: $($Process.ExitCode)" }
+    $report = "$outcome`nElapsed: $($clock.ElapsedMilliseconds) ms`nstdout:`n$outText`nstderr:`n$errText"
+    Set-Content -LiteralPath (Join-Path $Evidence "setup-$Operation.log") -Value $report -Encoding utf8
+    if (-not $exited) { throw "Setup EXE $Operation timed out after $TimeoutMs ms ($snapshot)." }
+    if (-not $drained) { throw "Setup EXE $Operation left its output pipes open." }
+    return $report
+}
 function Invoke-Installer([string] $Operation, [string[]] $Arguments, [string] $Executable = $Setup, [string] $Hash = $SetupHash, [string] $ExpectedFailure = '') {
     if ((Get-FileHash -LiteralPath $Executable -Algorithm SHA256).Hash -ine $Hash) {
         throw 'Pinned Setup EXE changed before invocation.'
@@ -111,12 +156,8 @@ function Invoke-Installer([string] $Operation, [string[]] $Arguments, [string] $
     Record "Running $([IO.Path]::GetFileName($Executable)) for $Operation (--quiet $($Arguments -join ' '))."
     $process = [Diagnostics.Process]::Start($start)
     try {
-        $stdout = $process.StandardOutput.ReadToEndAsync()
-        $stderr = $process.StandardError.ReadToEndAsync()
-        if (-not $process.WaitForExit(90000)) { $process.Kill($true); throw "Setup EXE $Operation timed out." }
+        $report = Wait-SetupProcess $process $Operation (Get-SetupTimeoutMs $Operation)
         $exitCode = $process.ExitCode
-        $report = "Exit: $exitCode`nstdout:`n$($stdout.GetAwaiter().GetResult())`nstderr:`n$($stderr.GetAwaiter().GetResult())"
-        Set-Content -LiteralPath (Join-Path $Evidence "setup-$Operation.log") -Value $report -Encoding utf8
         if ($ExpectedFailure) {
             if ($exitCode -eq 0 -or -not $report.Contains($ExpectedFailure)) { throw "Setup EXE $Operation did not report the expected failure." }
         } elseif ($exitCode -ne 0) { throw "Setup EXE $Operation failed ($exitCode). See setup-$Operation.log." }

@@ -14,13 +14,48 @@ const scratch = process.env.TMPDIR || process.env.RUNNER_TEMP || tmpdir();
 const pwsh = windows && join(process.env.SystemRoot, 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe');
 const script = (name) => fileURLToPath(new URL(`./${name}.ps1`, import.meta.url));
 const quote = (value) => `'${value.replaceAll("'", "''")}'`;
-function run(command) {
-  const result = spawnSync(pwsh, ['-NoProfile', '-NonInteractive', '-Command', command], {
+function run(command, shell = pwsh) {
+  const result = spawnSync(shell, ['-NoProfile', '-NonInteractive', '-Command', command], {
     encoding: 'utf8', windowsHide: true, timeout: 30_000, env: { ...process.env, ROOST_TEST_SCRATCH: scratch },
   });
   assert.ifError(result.error);
   return result;
 }
+
+test('hosted Setup watchdog preserves timeout diagnostics without accepting a timed-out rollback', { skip: !windows }, () => {
+  const result = run(`$ErrorActionPreference = 'Stop';
+    $ast = [Management.Automation.Language.Parser]::ParseFile(${quote(script('service-installer-smoke'))}, [ref]$null, [ref]$null);
+    foreach ($name in 'Get-SetupTimeoutMs', 'Wait-SetupProcess') {
+      $definition = $ast.Find({ param($node) $node -is [Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq $name }, $true);
+      if (-not $definition) { throw "Missing watchdog contract: $name" }
+      . ([scriptblock]::Create($definition.Extent.Text));
+    }
+    if ((Get-SetupTimeoutMs 'install-0.1.36') -ne 90000 -or (Get-SetupTimeoutMs 'startup-rollback') -lt 135000) {
+      throw 'Rollback must have a compound-operation budget without relaxing fresh installation';
+    }
+    $Evidence = Join-Path $env:ROOST_TEST_SCRATCH ('roost-watchdog-' + [Guid]::NewGuid());
+    [void][IO.Directory]::CreateDirectory($Evidence);
+    function Get-SetupTimeoutState { 'SCM state=Stopped; staged=True; rollback proof=True' }
+    try {
+      $fixture = Join-Path $Evidence 'stalled-setup.cjs';
+      [IO.File]::WriteAllText($fixture, 'console.log("partial setup output"); setTimeout(() => {}, 20000);');
+      $start = [Diagnostics.ProcessStartInfo]::new(${quote(process.execPath)});
+      $start.UseShellExecute = $false;
+      $start.RedirectStandardOutput = $true;
+      $start.RedirectStandardError = $true;
+      $start.ArgumentList.Add($fixture);
+      $child = [Diagnostics.Process]::Start($start);
+      try {
+        try { Wait-SetupProcess $child 'startup-rollback' 2500; throw 'Accepted timed-out rollback' }
+        catch { if ($_.Exception.Message -notmatch 'startup-rollback timed out') { throw } }
+        if (-not $child.HasExited) { throw 'Timed-out child is still running' }
+        $evidenceLog = [IO.File]::ReadAllText((Join-Path $Evidence 'setup-startup-rollback.log'));
+        if ($evidenceLog -notmatch '2500 ms' -or $evidenceLog -notmatch 'rollback proof=True' -or
+            $evidenceLog -notmatch 'partial setup output') { throw 'Incomplete timeout evidence' }
+      } finally { if (-not $child.HasExited) { $child.Kill() }; $child.Dispose() }
+    } finally { [IO.Directory]::Delete($Evidence,$true) }`, 'pwsh.exe');
+  assert.equal(result.status, 0, result.stdout + result.stderr);
+});
 
 test('service installer parses in Windows PowerShell and refuses unelevated mutation', { skip: !windows }, (t) => {
   const install = script('service-install');
