@@ -110,11 +110,14 @@ function Get-SetupTimeoutState {
     try { $status = if ($service) { [string]$service.Status } else { 'not found' } }
     finally { if ($service) { $service.Dispose() } }
     $workspace = $program + '.update'
-    $staged = [IO.Directory]::Exists((Join-Path $workspace 'next'))
+    $next = Join-Path $workspace 'next'
+    $staged = [IO.Directory]::Exists($next)
+    $stagedHold = [IO.File]::Exists((Join-Path $next '.upgrade-hold'))
+    $snapshot = [IO.File]::Exists((Join-Path $workspace 'database.before'))
     $swapped = [IO.Directory]::Exists((Join-Path $workspace 'previous'))
     $committed = [IO.File]::Exists((Join-Path $workspace 'committed'))
     $proof = [IO.File]::Exists((Join-Path $data '.rollback-probe-proof'))
-    return "SCM state=$status; staged=$staged; previous=$swapped; committed=$committed; rollback proof=$proof"
+    return "SCM state=$status; staged=$staged; staged hold=$stagedHold; database snapshot=$snapshot; previous=$swapped; committed=$committed; rollback proof=$proof"
 }
 function Wait-SetupProcess([Diagnostics.Process] $Process, [string] $Operation, [int] $TimeoutMs) {
     $clock = [Diagnostics.Stopwatch]::StartNew()

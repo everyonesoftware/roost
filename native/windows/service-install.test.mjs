@@ -25,7 +25,7 @@ function run(command, shell = pwsh) {
 test('hosted Setup watchdog preserves timeout diagnostics without accepting a timed-out rollback', { skip: !windows }, () => {
   const result = run(`$ErrorActionPreference = 'Stop';
     $ast = [Management.Automation.Language.Parser]::ParseFile(${quote(script('service-installer-smoke'))}, [ref]$null, [ref]$null);
-    foreach ($name in 'Get-SetupTimeoutMs', 'Wait-SetupProcess') {
+    foreach ($name in 'Get-SetupTimeoutMs', 'Get-SetupTimeoutState', 'Wait-SetupProcess') {
       $definition = $ast.Find({ param($node) $node -is [Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq $name }, $true);
       if (-not $definition) { throw "Missing watchdog contract: $name" }
       . ([scriptblock]::Create($definition.Extent.Text));
@@ -35,8 +35,16 @@ test('hosted Setup watchdog preserves timeout diagnostics without accepting a ti
     }
     $Evidence = Join-Path $env:ROOST_TEST_SCRATCH ('roost-watchdog-' + [Guid]::NewGuid());
     [void][IO.Directory]::CreateDirectory($Evidence);
-    function Get-SetupTimeoutState { 'SCM state=Stopped; staged=True; rollback proof=True' }
+    function Get-Service { [Diagnostics.Process]::GetCurrentProcess() | Add-Member -NotePropertyName Status -NotePropertyValue Stopped -PassThru }
     try {
+      $program = Join-Path $Evidence 'application'; $data = $Evidence;
+      $workspace = $program + '.update'; $next = Join-Path $workspace 'next';
+      [void][IO.Directory]::CreateDirectory($next);
+      [IO.File]::WriteAllText((Join-Path $next '.upgrade-hold'), '1');
+      [IO.File]::WriteAllText((Join-Path $data '.rollback-probe-proof'), 'fixture');
+      $initialState = Get-SetupTimeoutState;
+      if ($initialState -notmatch 'SCM state=Stopped; staged=True; staged hold=True; database snapshot=False; previous=False') { throw 'Incorrect staging evidence' }
+      [IO.File]::WriteAllText((Join-Path $workspace 'database.before'), 'fixture');
       $fixture = Join-Path $Evidence 'stalled-setup.cjs';
       [IO.File]::WriteAllText($fixture, 'console.log("partial setup output"); setTimeout(() => {}, 20000);');
       $start = [Diagnostics.ProcessStartInfo]::new(${quote(process.execPath)});
@@ -50,7 +58,7 @@ test('hosted Setup watchdog preserves timeout diagnostics without accepting a ti
         catch { if ($_.Exception.Message -notmatch 'startup-rollback timed out') { throw } }
         if (-not $child.HasExited) { throw 'Timed-out child is still running' }
         $evidenceLog = [IO.File]::ReadAllText((Join-Path $Evidence 'setup-startup-rollback.log'));
-        if ($evidenceLog -notmatch '2500 ms' -or $evidenceLog -notmatch 'rollback proof=True' -or
+        if ($evidenceLog -notmatch '2500 ms' -or $evidenceLog -notmatch 'database snapshot=True; previous=False; committed=False; rollback proof=True' -or
             $evidenceLog -notmatch 'partial setup output') { throw 'Incomplete timeout evidence' }
       } finally { if (-not $child.HasExited) { $child.Kill() }; $child.Dispose() }
     } finally { [IO.Directory]::Delete($Evidence,$true) }`, 'pwsh.exe');
@@ -391,7 +399,13 @@ test('update recovers interrupted commit and rollback without replaying live SQL
       function Assert-RoostPrivateFile($path) { Assert-RoostPath $path $false }
       function Protect-RoostFailedDatabaseFile($path) { Assert-RoostPath $path $false }
       function Assert-RoostDirectoryAcl($path) { Assert-RoostPath $path $true }
-      function Assert-RoostCodeTree($path) { Assert-RoostPath $path $true; Assert-RoostTree $path }
+      function Assert-RoostCodeTree($path) {
+        if ([IO.Path]::GetFileName($path) -ceq 'next') {
+          if (-not [IO.File]::Exists((Join-Path $path '.upgrade-hold'))) { throw 'staged ACL walk ran before the hold marker was present' }
+          $script:stageChecks++
+        }
+        Assert-RoostPath $path $true; Assert-RoostTree $path
+      }
       function New-RoostDirectory($path) { [void][IO.Directory]::CreateDirectory($path) }
       function Set-RoostProgramOwner {}
       function Open-RoostInstalledAppsRoot([bool] $Writable) { [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey($keyPath, $Writable) }
@@ -399,6 +413,7 @@ test('update recovers interrupted commit and rollback without replaying live SQL
       function Get-RoostUpdateTasks { $tasks }
       function Suspend-RoostUpdateTasks($owned) {
         if (-not $script:published) { throw 'tray suspension before launcher publication' }
+        if (-not $script:retry -and $script:stageChecks -ne 1) { throw 'staging must complete exactly one full ACL walk before suspending tasks' }
         foreach ($task in $owned) { $task.Enabled = $false }
       }
       function Stop-RoostForUpdate { $script:stopped = $true }
@@ -465,6 +480,7 @@ test('update recovers interrupted commit and rollback without replaying live SQL
         $source = Join-Path $testRoot 'candidate.exe';
         [IO.File]::WriteAllText($source, 'fixture setup');
         foreach ($scenario in 'success', 'success-tray-draining', 'rollback-clean', 'rollback-quarantine', 'rollback-restore', 'rollback-open', 'commit-held', 'commit-open') {
+          $script:stageChecks = 0;
           $dir = Join-Path $testRoot $scenario;
           $layout = @{ Code=(Join-Path $dir 'code'); State=(Join-Path $dir 'state'); Data=(Join-Path $dir 'state\\data');
             DesktopOwnerSid=$owner; Image=('fixture --desktop-owner-sid ' + $owner) };

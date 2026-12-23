@@ -836,6 +836,11 @@ function Copy-RoostProgramFiles($Layout, [string] $Package, [string] $Sid) {
     foreach ($file in 'RoostService.exe', 'RoostTray.exe', 'service-install.ps1') {
         Copy-RoostFile ([IO.Path]::Combine($Package, $file)) ([IO.Path]::Combine($Layout.Code, $file)) -Durable
     }
+    # Include the hold marker in the one complete validation of the staged tree.
+    # The predecessor stays running during the copy and this validation.
+    $marker = [IO.Path]::Combine($Layout.Code, '.upgrade-hold')
+    Write-RoostUpdateRecord $marker '1'
+    Set-RoostProgramOwner $marker $false
     Assert-RoostCodeTree $Layout.Code $codeAcl
 }
 
@@ -1088,10 +1093,6 @@ function Update-Roost($Layout, $Registration, [string] $Package, [string] $Sourc
     try {
         Assert-RoostDirectoryAcl $work (Get-RoostDirectorySddl Removal $sid)
         Copy-RoostProgramFiles $staged $Package $sid
-        $marker = [IO.Path]::Combine($staged.Code, '.upgrade-hold')
-        Write-RoostUpdateRecord $marker '1'
-        Set-RoostProgramOwner $marker $false
-        Assert-RoostCodeTree $staged.Code (Get-RoostDirectorySddl Code $sid $Layout.DesktopOwnerSid)
         Suspend-RoostUpdateTasks $tasks
         Stop-RoostForUpdate $Layout
         $db = Open-RoostSnapshot $Layout.Database
