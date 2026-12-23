@@ -27,6 +27,9 @@ const paths = new Map([['/', 'html'], ['/accounts.css', 'css'], ['/accounts.js',
 const expectedVersion = process.env.ROOST_BUILD_VERSION || 'Development build';
 const device = {id: 'test-plug', provider: 'kasa', name: '<Desk & lamp>', kind: 'plug', model: 'Test model', simulated: false, on: false, last_seen_at: '2026-12-16T16:00:00.000Z'};
 
+const climateFacts = (evaluate, section) => evaluate(`Object.fromEntries([...document.querySelectorAll(${JSON.stringify(`${section} dl > div`)})].map(row => [row.querySelector('dt').textContent, row.querySelector('dd').innerText.replace(/\\s+/g, ' ')]))`);
+const climateStamp = evaluate => evaluate('document.querySelector(".climate-readings time")?.dateTime ?? ""');
+
 test('Daikin uses shared LAN discovery and stays read-only after enrollment', {timeout:40_000}, async () => {
   const scratch = await mkdtemp(join(tmpdir(), 'roost-daikin-ui-'));
   const password = 'disposable Daikin browser password';
@@ -34,7 +37,7 @@ test('Daikin uses shared LAN discovery and stays read-only after enrollment', {t
   const endpoint = {address:'192.168.1.40', key:'021234567890', name:'Fixture Daikin'};
   const lamp = {address:'192.168.1.41', key:'lamp', name:'Fixture Kasa', kind:'switch', model:'Fixture plug', on:false};
   const kasaScans = [], daikinScans = [], requests = [];
-  let server, online = true;
+  let server, online = true, extendedReadings = true;
   try {
     server = await startServer({dbPath:join(scratch, 'private', 'roost.sqlite'), port:0, daikinPollMs:100, daikinAdapter:{
       listNetworks:() => [network],
@@ -44,7 +47,8 @@ test('Daikin uses shared LAN discovery and stays read-only after enrollment', {t
         assert.equal(expectedKey, endpoint.key);
         if (!online) throw new Error('Fixture disconnected');
         return {...endpoint, temperature_c:21.5, outdoor_temperature_c:8, setpoint_c:22, power_on:true, reported_mode:'heat',
-          fan_setting:3, swing_mode:'both', today_runtime_minutes:24, energy_today_kwh:2.4};
+          fan_setting:extendedReadings ? 3 : 4, swing_mode:'both', today_runtime_minutes:24,
+          ...(extendedReadings && {energy_today_kwh:2.4})};
       },
     }, kasaAdapter:{
       listNetworks:() => [network],
@@ -101,26 +105,34 @@ test('Daikin uses shared LAN discovery and stays read-only after enrollment', {t
       await waitFor(row);
       assert.equal(await reported(), stale);
       await click(row);
-      await waitFor('.device-current [data-reported]');
-      assertReadings(await reported('.device-current'));
-      assert.match(await reported('.device-current'), /Fan setting: Level 3.*Swing: Vertical and horizontal.*Runtime today: 24 min.*stale/);
-      assert.match(await reported('.device-current'), /Energy today: 2\.4 kWh/);
+      assert.deepEqual(await climateFacts(evaluate, '.climate-readings'), {
+        'Room temperature':'70.7 °F 21.5 °C', 'Setpoint':'71.6 °F 22.0 °C', 'Outdoor temperature':'46.4 °F 8.0 °C',
+      });
+      assert.deepEqual(await climateFacts(evaluate, '.climate-operation'), {
+        'Power setting':'On', 'Mode':'Heating', 'Fan setting':'Level 3', 'Swing':'Vertical and horizontal',
+        'Runtime today':'24 min', 'Energy today':'2.4 kWh',
+      });
+      assert.match(await evaluate('document.querySelector(".climate-readings header").innerText'), /stale/i);
+      const staleStamp = await climateStamp(evaluate);
+      assert.ok(staleStamp);
+      assert.ok(stale.endsWith(await evaluate('document.querySelector(".climate-readings time").textContent')), 'The stale detail preserves the list observation time');
       assert.equal(await evaluate('!!document.querySelector("#view [data-power], #view [data-refresh-device], #device-history-title")'), false);
       assert.doesNotMatch(await evaluate('document.querySelector("#view").innerText'), /192\.168\.1\.40/);
-      const stamp = value => value.match(/Last reported .+/)?.[0];
       online = true;
       const fresh = await until('Daikin recovers with a new observation timestamp', async () => {
-        const value = await reported('.device-current');
-        return value && !value.includes('stale') && stamp(value) !== stamp(stale) && value;
+        const value = await climateStamp(evaluate);
+        return value && value !== staleStamp && await evaluate('!document.querySelector(".climate-readings header").innerText.includes("Stale")') && value;
       });
-      assertReadings(fresh);
-      await evaluate('window.daikinReading = document.querySelector(".device-current [data-reported]")');
+      await evaluate('window.daikinTime = document.querySelector(".climate-readings time"); document.querySelector("[data-edit-device]").focus()');
+      extendedReadings = false;
       await until('The same Daikin reading node gets a later observation timestamp', async () => {
-        const value = await reported('.device-current');
-        return stamp(value) && stamp(value) !== stamp(fresh) && evaluate('window.daikinReading === document.querySelector(".device-current [data-reported]")');
+        const value = await climateStamp(evaluate);
+        return value && value !== fresh && (await climateFacts(evaluate, '.climate-operation'))['Fan setting'] === 'Level 4';
       });
+      assert.equal((await climateFacts(evaluate, '.climate-operation'))['Energy today'], undefined);
+      assert.equal(await evaluate('window.daikinTime === document.querySelector(".climate-readings time") && document.activeElement.hasAttribute("data-edit-device")'), true);
 
-      const id = await evaluate('document.querySelector(".device-current [data-reported]").dataset.reported');
+      const id = decodeURIComponent((await evaluate('location.hash')).split('/').at(-1));
       await click('[data-edit-device][aria-disabled=false]');
       await waitFor('#device-room');
       await evaluate('document.querySelector("#device-room").value = "Office"');
@@ -154,7 +166,7 @@ test('the shared Add devices workflow pairs Mysa alongside Kasa and checks an un
       async discover() { return [{...candidate, availableToPair:!paired}]; },
       async verify(pick) { assert.deepEqual(pick.endpoint, endpoint); return {...candidate, availableToPair:!paired}; },
       async pair(target, pin) { assert.deepEqual(target, endpoint); assert.equal(pin, '135-79-246'); assert.equal(paired, false); pairs++; paired = true; return {fixture:'private pairing'}; },
-      async read(target, credentials) { assert.deepEqual(target, endpoint); assert.equal(credentials.fixture,'private pairing'); reads++; if (!online || !paired) throw new Error('Fixture disconnected'); return {temperatureC:temperature, humidityPercent:42, setpointC:22, currentMode:'heat', targetMode:'off', model:'BB-V1-0'}; },
+      async read(target, credentials) { assert.deepEqual(target, endpoint); assert.equal(credentials.fixture,'private pairing'); reads++; if (!online || !paired) throw new Error('Fixture disconnected'); return {temperatureC:temperature, humidityPercent:42, setpointC:22, currentMode:'heat', targetMode:'off', model:'BB-V1-0', displayUnits:'fahrenheit', firmwareVersion:'3.17.5'}; },
       async unpair(target, credentials) { assert.deepEqual(target, endpoint); assert.equal(credentials.fixture,'private pairing'); assert.equal(paired, true); if (++removals !== 2) throw new Error('Fixture lost removal confirmation'); paired = false; },
     }, kasaAdapter:{async discover(){return [kasa];}, async read(){return kasa;}}});
     await withBrowser(join(scratch, 'browser'), async ({send, evaluate, until, waitFor, click, key}) => {
@@ -199,13 +211,35 @@ test('the shared Add devices workflow pairs Mysa alongside Kasa and checks an un
       await waitFor(mysaRow);
       assert.equal(await reported(), staleReading);
       await click(mysaRow);
-      await waitFor('.device-current [data-reported]');
-      assert.match(await reported('.device-current'), /19\.5.*Setpoint: .*22\.0 °C.*Current state: Heating.*Target mode: Off.*Reported model: BB-V1-0.*stale/);
+      assert.deepEqual(await climateFacts(evaluate, '.climate-readings'), {
+        'Room temperature':'67.1 °F 19.5 °C', 'Setpoint':'71.6 °F 22.0 °C', 'Humidity':'42%',
+      });
+      assert.deepEqual(await climateFacts(evaluate, '.climate-operation'), {'Current state':'Heating', 'Target mode':'Off'});
+      assert.deepEqual(await climateFacts(evaluate, '.climate-technical'), {'Display units':'Fahrenheit', 'Reported model':'BB-V1-0', 'Firmware':'3.17.5'});
+      assert.match(await evaluate('document.querySelector(".climate-readings header").innerText'), /stale/i);
+      const staleStamp = await climateStamp(evaluate);
+      assert.ok(staleStamp);
+      await send('Emulation.setDeviceMetricsOverride', {width:1440, height:900, deviceScaleFactor:1, mobile:false});
+      assert.equal(await evaluate(`(() => {
+        const [room, setpoint, humidity] = [...document.querySelectorAll('.climate-readings dl > div')];
+        const readings = document.querySelector('.climate-readings').getBoundingClientRect();
+        const details = document.querySelector('.device-facts').getBoundingClientRect();
+        const [a, b, c] = [room, setpoint, humidity].map(el => el.getBoundingClientRect());
+        const size = el => parseFloat(getComputedStyle(el.querySelector('dd span')).fontSize);
+        return a.left < b.left && a.top === b.top && b.left === c.left && c.top > b.top && size(room) > size(setpoint)
+          && details.top === readings.top && details.left >= readings.right;
+      })()`), true, 'Temperature leads, with secondary metrics stacked beside it and device facts alongside');
+      await send('Emulation.setDeviceMetricsOverride', {width:320, height:650, deviceScaleFactor:1, mobile:false});
+      assert.equal(await evaluate(`(() => {
+        const readings = document.querySelector('.climate-readings').getBoundingClientRect();
+        const details = document.querySelector('.device-facts').getBoundingClientRect();
+        return details.top > readings.bottom && document.documentElement.scrollWidth <= document.documentElement.clientWidth;
+      })()`), true, 'Device details stack below the readings without horizontal overflow');
+      await send('Emulation.setDeviceMetricsOverride', {width:1280, height:850, deviceScaleFactor:1, mobile:false});
       online = true;
-      const lastReported = text => text.match(/Last reported .+/)?.[0];
       await until('An unchanged Mysa reading gets a fresh timestamp without reloading', async () => {
-        const text = await reported('.device-current');
-        return text.includes('19.5') && !text.includes('stale') && lastReported(text) && lastReported(text) !== lastReported(staleReading);
+        const value = await climateStamp(evaluate);
+        return value && value !== staleStamp && await evaluate('!document.querySelector(".climate-readings header").innerText.includes("Stale")');
       });
       await click('[data-page=devices]');
       await waitFor('[data-manage-device][aria-label="Options for Front Room Mysa"]');

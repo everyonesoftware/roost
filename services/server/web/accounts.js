@@ -389,53 +389,70 @@ async function loadHome(focus = false) {
 }
 
 const virtualIsPaused = (device, rules = automations) => rules?.some(rule => rule.virtual_device_id === device.id && !rule.enabled) ?? false;
-const temperature = celsius => `${(celsius * 9 / 5 + 32).toFixed(1)} °F (${celsius.toFixed(1)} °C)`;
+const fahrenheit = celsius => (celsius * 9 / 5 + 32).toFixed(1);
+const temperature = celsius => `${fahrenheit(celsius)} °F (${celsius.toFixed(1)} °C)`;
 const climateModes = new Map([['off','Off'], ['heat','Heating'], ['cool','Cooling'], ['auto','Auto']]);
 const swingModes = new Map([['off','Off'], ['vertical','Vertical'], ['horizontal','Horizontal'], ['both','Vertical and horizontal']]);
 const advancedModes = new Map([['off','Off'], ['powerful','Powerful'], ['econo','Econo'], ['streamer','Streamer'],
   ['powerful-streamer','Powerful + Streamer'], ['econo-streamer','Econo + Streamer']]);
-const numericReading = (label, value, format) => Number.isFinite(value) ? `${label}: ${format(value)}` : '';
-const namedReading = (label, value) => typeof value === 'string' && value ? `${label}: ${value}` : '';
-const flagReading = (label, value, yes = 'On', no = 'Off') => typeof value === 'boolean' ? `${label}: ${value ? yes : no}` : '';
-function thermostatDetails(device) {
+const numericReading = (label, value, format) => Number.isFinite(value) ? [label, format(value)] : null;
+const namedReading = (label, value) => typeof value === 'string' && value ? [label, value] : null;
+const flagReading = (label, value, yes = 'On', no = 'Off') => typeof value === 'boolean' ? [label, value ? yes : no] : null;
+const readingLabel = ([label, value]) => `<div><dt>${escape(label)}</dt><dd>${escape(value)}</dd></div>`;
+function climateDetailSections(device) {
+  const daikin = isDaikin(device);
   const percent = value => `${value}%`;
-  const common = [numericReading('Target humidity', device.target_humidity_percent, percent),
-    namedReading('Reported model', device.reported_model), namedReading('Firmware', device.firmware_version)];
-  if (isMysa(device)) return [
-    numericReading('Setpoint', device.setpoint_c, temperature), namedReading('Current state', device.current_mode === 'off' ? 'Idle' : climateModes.get(device.current_mode)),
-    namedReading('Target mode', climateModes.get(device.target_mode)),
-    numericReading('Heating threshold', device.heating_threshold_c, temperature), numericReading('Cooling threshold', device.cooling_threshold_c, temperature),
-    namedReading('Display units', device.display_units === 'celsius' ? 'Celsius' : device.display_units === 'fahrenheit' ? 'Fahrenheit' : ''),
-    flagReading('Fault', device.fault, 'Reported', 'None reported'), namedReading('Hardware revision', device.hardware_revision), ...common,
-  ];
-  const fan = device.fan_setting;
-  return [
-    namedReading('Fan setting', Number.isInteger(fan) ? `Level ${fan}` : fan === 'auto' ? 'Auto' : fan === 'quiet' ? 'Quiet' : ''),
-    namedReading('Swing', swingModes.get(device.swing_mode)), numericReading('Humidity', device.humidity_percent, percent),
+  const degrees = (label, value, missing = '') => Number.isFinite(value) ?
+    `<div><dt>${label}</dt><dd><span class="climate-number">${fahrenheit(value)}</span> <span class="climate-unit">°F</span><small>${value.toFixed(1)} °C</small></dd></div>` :
+    missing ? readingLabel([label, missing]) : '';
+  const readings = degrees('Room temperature', device.temperature_c, daikin ? 'Unavailable' : 'No confirmed room reading') +
+    degrees('Setpoint', device.setpoint_c, daikin ? 'Unavailable' : '') +
+    (daikin ? degrees('Outdoor temperature', device.outdoor_temperature_c, 'Unavailable') : '') +
+    (Number.isFinite(device.humidity_percent) ? `<div><dt>Humidity</dt><dd><span class="climate-number">${device.humidity_percent}</span><span class="climate-unit">%</span></dd></div>` : '');
+  const operation = daikin ? [
+    flagReading('Power setting', device.power_on), ['Mode', climateModes.get(device.reported_mode) ?? device.reported_mode ?? 'Unavailable'],
+    namedReading('Fan setting', Number.isInteger(device.fan_setting) ? `Level ${device.fan_setting}` : device.fan_setting === 'auto' ? 'Auto' : device.fan_setting === 'quiet' ? 'Quiet' : ''),
+    namedReading('Swing', swingModes.get(device.swing_mode)),
     numericReading('Compressor frequency', device.compressor_frequency_hz, value => `${value} Hz`),
     numericReading('Runtime today', device.today_runtime_minutes, value => `${value} min`),
     numericReading('Energy today', device.energy_today_kwh, value => `${value} kWh`),
     numericReading('Energy yesterday', device.energy_yesterday_kwh, value => `${value} kWh`),
     numericReading('Energy over 7 days', device.energy_last_7_days_kwh, value => `${value} kWh`),
-    namedReading('Diagnostic code', device.diagnostic_code), flagReading('Filter warning', device.filter_dirty, 'Reported', 'None reported'),
     namedReading('Advanced mode', advancedModes.get(device.advanced_mode)), flagReading('Holiday mode', device.holiday_mode),
-    flagReading('Adapter LED', device.adapter_led), numericReading('Wi-Fi signal', device.wifi_signal_dbm, value => `${value} dBm`), ...common,
+  ] : [
+    namedReading('Current state', device.current_mode === 'off' ? 'Idle' : climateModes.get(device.current_mode)),
+    namedReading('Target mode', climateModes.get(device.target_mode)),
+    numericReading('Heating threshold', device.heating_threshold_c, temperature), numericReading('Cooling threshold', device.cooling_threshold_c, temperature),
   ];
+  operation.push(numericReading('Target humidity', device.target_humidity_percent, percent));
+  const technical = daikin ? [
+    namedReading('Diagnostic code', device.diagnostic_code), flagReading('Filter warning', device.filter_dirty, 'Reported', 'None reported'),
+    flagReading('Adapter LED', device.adapter_led), numericReading('Wi-Fi signal', device.wifi_signal_dbm, value => `${value} dBm`),
+  ] : [
+    namedReading('Display units', device.display_units === 'celsius' ? 'Celsius' : device.display_units === 'fahrenheit' ? 'Fahrenheit' : ''),
+    flagReading('Fault', device.fault, 'Reported', 'None reported'), namedReading('Hardware revision', device.hardware_revision),
+  ];
+  technical.push(namedReading('Reported model', device.reported_model), namedReading('Firmware', device.firmware_version));
+  return {readings, operation:operation.filter(Boolean).map(readingLabel).join(''), technical:technical.filter(Boolean).map(readingLabel).join('')};
 }
-function reportedState(device, detail = false) {
+function reportedAt(device) {
   const seen = new Date(device.last_seen_at);
-  const reported = !device.last_seen_at || Number.isNaN(seen.valueOf()) ? '' : `Last reported ${seen.toLocaleString()}`;
+  return device.last_seen_at && !Number.isNaN(seen.valueOf()) ? seen : null;
+}
+function reportedState(device) {
+  const seen = reportedAt(device);
+  const reported = seen ? `Last reported ${seen.toLocaleString()}` : '';
   if (isMysa(device)) {
     if (!Number.isFinite(device.temperature_c)) return 'No confirmed room reading';
     return [temperature(device.temperature_c), Number.isFinite(device.humidity_percent) ? `${device.humidity_percent}% humidity` : '',
-      ...(detail ? thermostatDetails(device) : []), device.reachable ? '' : 'stale', reported].filter(Boolean).join(' · ');
+      device.reachable ? '' : 'stale', reported].filter(Boolean).join(' · ');
   }
   if (isDaikin(device)) {
     const reading = value => Number.isFinite(value) ? temperature(value) : 'unavailable';
     return [
       `Room: ${reading(device.temperature_c)}`, `Outdoor: ${reading(device.outdoor_temperature_c)}`,
       `Setpoint: ${reading(device.setpoint_c)}`, `Power setting: ${device.power_on ? 'On' : 'Off'}`,
-      `Mode: ${device.reported_mode ?? 'unavailable'}`, ...(detail ? thermostatDetails(device) : []), device.reachable ? '' : 'stale', reported,
+      `Mode: ${device.reported_mode ?? 'unavailable'}`, device.reachable ? '' : 'stale', reported,
     ].filter(Boolean).join(' · ');
   }
   if (isVirtual(device)) {
@@ -446,6 +463,25 @@ function reportedState(device, detail = false) {
   }
   const state = reported || 'Last reported state';
   return device.reachable === false ? `Not confirmed · ${state}` : state;
+}
+
+function updateClimateDetail(device, previous) {
+  const report = view.querySelector('.climate-report');
+  if (!report) return;
+  if (device.last_seen_at !== previous.last_seen_at) {
+    const seen = reportedAt(device), time = report.querySelector('time');
+    report.hidden = !seen;
+    time.dateTime = seen?.toISOString() ?? '';
+    time.textContent = seen?.toLocaleString() ?? '';
+  }
+  const next = climateDetailSections(device), before = climateDetailSections(previous);
+  for (const slot of view.querySelectorAll('[data-climate-section]')) {
+    const key = slot.dataset.climateSection;
+    if (next[key] !== before[key]) {
+      slot.innerHTML = next[key];
+      if (key !== 'readings') slot.parentElement.hidden = !next[key];
+    }
+  }
 }
 
 let readingStatus = false;
@@ -473,9 +509,11 @@ async function readStatus() {
       for (const node of view.querySelectorAll('[data-reported]')) {
         const device = byId.get(node.dataset.reported);
         if (!device) continue;
-        const reported = reportedState(device, node.hasAttribute('data-reported-detail'));
+        const reported = reportedState(device);
         if (node.textContent !== reported) node.textContent = reported;
       }
+      const selected = deviceDetail && byId.get(deviceDetail.id);
+      if (isThermostat(selected)) updateClimateDetail(selected, before.find(device => device.id === selected.id));
     }
     if (deviceDetail && devices.some(device => device.id === deviceDetail.id)) loadDeviceHistory(false);
   } catch (error) {
@@ -799,25 +837,46 @@ function deviceDetailMarkup() {
     '<p class="muted" role="status">Loading device…</p>' : blank('Could not load devices', 'Try reading your device list again.', retryHome)}`;
   if (!hasDeviceDetail(device)) return `${back}<div class="pagehead"><h1 tabindex="-1">Device unavailable</h1></div>`;
   const appearance = iconChoice(device);
-  const currentTitle = isDaikin(device) ? 'Heat pump readings' : isMysa(device) ? 'Room readings' : 'Current state';
-  return `${back}<div class="pagehead device-detail-heading"><div><h1 tabindex="-1">${escape(device.name)}</h1><p>${escape(device.outlet ? `Outlet ${device.outlet}` : kind(device))} · ${escape(roomFor(device))}</p></div></div>
-    <section class="panel device-current" aria-labelledby="device-current-title">
-      <span class="symbol">${icon(deviceGlyph(device))}</span><div class="itemtext"><h2 id="device-current-title">${currentTitle}</h2><small data-reported="${escape(device.id)}" data-reported-detail>${escape(reportedState(device, true))}</small></div>${deviceControls(device)}
+  const climate = isThermostat(device) ? climateDetailSections(device) : null;
+  const edit = owner() ? `<button type="button" class="soft" data-edit-device aria-haspopup="dialog" aria-disabled="${!!mutation || homeLoading}">Edit device</button>` : '';
+  const heading = `${back}<div class="pagehead device-detail-heading${climate ? ' climate-heading' : ''}"><div><h1 tabindex="-1">${escape(device.name)}</h1><p>${escape(device.outlet ? `Outlet ${device.outlet}` : kind(device))} · ${escape(roomFor(device))}</p></div>${climate ? edit : ''}</div>`;
+  const details = `<section class="panel device-facts" aria-labelledby="device-facts-title">
+    <div class="sidehead"><h2 id="device-facts-title">Device details</h2>${climate ? '' : edit}</div>
+    <dl class="settingsbody" data-device-facts>
+      <div><dt>Integration</dt><dd>${escape(provider(device))}${device.model ? `<small>${escape(device.model)}</small>` : ''}</dd></div>
+      <div><dt>Name</dt><dd>${escape(device.name)}</dd></div>
+      <div><dt>Room</dt><dd>${escape(roomFor(device))}</dd></div>
+      <div><dt>Icon</dt><dd>${icon(deviceGlyph(device))} ${deviceIcons.get(appearance)}</dd></div>
+    </dl>
+    ${climate ? `<div class="climate-technical"${climate.technical ? '' : ' hidden'}><h3>Technical properties</h3><dl class="settingsbody" data-climate-section="technical">${climate.technical}</dl></div>` : ''}
+  </section>`;
+  if (climate) {
+    const daikin = isDaikin(device), seen = reportedAt(device);
+    return `${heading}<div class="climate-detail">
+      <div class="climate-overview">
+        <section class="panel climate-readings" aria-labelledby="device-current-title">
+          <header class="sidehead"><h2 id="device-current-title">${daikin ? 'Heat pump readings' : 'Room readings'}</h2>
+            <p class="climate-report"${seen ? '' : ' hidden'}>${device.reachable ? '' : '<strong>Stale</strong> · '}Last reported <time datetime="${seen?.toISOString() ?? ''}">${escape(seen?.toLocaleString() ?? '')}</time></p>
+          </header>
+          <dl class="climate-metrics" data-climate-section="readings">${climate.readings}</dl>
+        </section>
+        <section class="panel climate-operation" aria-labelledby="device-operation-title"${climate.operation ? '' : ' hidden'}>
+          <div class="sidehead"><h2 id="device-operation-title">${daikin ? 'Heat pump settings and activity' : 'Thermostat state'}</h2></div>
+          <dl class="climate-state" data-climate-section="operation">${climate.operation}</dl>
+        </section>
+      </div>
+      ${details}
+    </div>`;
+  }
+  return `${heading}<section class="panel device-current" aria-labelledby="device-current-title">
+      <span class="symbol">${icon(deviceGlyph(device))}</span><div class="itemtext"><h2 id="device-current-title">Current state</h2><small data-reported="${escape(device.id)}">${escape(reportedState(device))}</small></div>${deviceControls(device)}
     </section>
     <div class="device-detail-grid">
-      ${hasDeviceHistory(device) ? `<section class="panel" aria-labelledby="device-history-title">
+      <section class="panel" aria-labelledby="device-history-title">
         <div class="sidehead"><h2 id="device-history-title">State history</h2><select id="device-history-range" class="device-field history-range" aria-label="History range"><option value="1">Last 24 hours</option><option value="7"${deviceDetail.days === 7 ? ' selected' : ''}>Last 7 days</option></select></div>
         <div data-history-content>${historyMarkup(deviceDetail)}</div>
-      </section>` : ''}
-      <section class="panel device-facts" aria-labelledby="device-facts-title">
-        <div class="sidehead"><h2 id="device-facts-title">Device details</h2>${owner() ? `<button type="button" class="soft" data-edit-device aria-haspopup="dialog" aria-disabled="${!!mutation || homeLoading}">Edit device</button>` : ''}</div>
-        <dl class="settingsbody" data-device-facts>
-          <div><dt>Integration</dt><dd>${escape(provider(device))}${device.model ? `<small>${escape(device.model)}</small>` : ''}</dd></div>
-          <div><dt>Name</dt><dd>${escape(device.name)}</dd></div>
-          <div><dt>Room</dt><dd>${escape(roomFor(device))}</dd></div>
-          <div><dt>Icon</dt><dd>${icon(deviceGlyph(device))} ${deviceIcons.get(appearance)}</dd></div>
-        </dl>
       </section>
+      ${details}
     </div>`;
 }
 
