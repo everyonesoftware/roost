@@ -43,6 +43,8 @@ If pairing fails again, open **Settings → Logs**, click **Refresh**, and searc
 
 The Logs page is owner-only and searches the latest 500 recorded Roost events, newest first. Entries are stored in the private SQLite database, survive service restarts, and start with the build that adds logging. This is an application event log, not a copy of console output or Windows service startup errors.
 
+For enrolled Daikin, Mysa, and Kasa devices, background polling logs the first unconfirmed read and the first confirmed read after it. Search by integration or by the Roost device ID from the device page's URL. Entries include a reason when known, but no LAN addresses, credentials, or raw replies. Routine successful polls, repeated failures in the same outage, and skipped reads do not fill the log. Restarting Roost neither starts a new outage nor clears one that is still open.
+
 To remove the connection, open **Devices → device options → Unpair from Roost**. Roost asks the thermostat to remove only Roost's HomeKit pairing. If there's no confirmation, Roost keeps the connection and marks the readings stale. **Check connection** tries a read without changing the thermostat. You can retry unpairing if that check confirms Roost still has access. Otherwise you can keep the record or choose **Forget from Roost**. Forgetting deletes the local device and its saved credentials; it does not revoke HomeKit access on the thermostat. Neither action resets the thermostat or changes its heating settings.
 
 ## Add Daikin heat pumps

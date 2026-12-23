@@ -320,6 +320,8 @@ test('enrolled Kasa polling pauses during maintenance and follows external chang
   assert.equal(reads,1);
   const path=devices+'/'+imported.id;
   const history=async()=>(await call(path+'/history',200,'GET',undefined,owner)).data.events.map(({on}:{on:boolean|null})=>on);
+  const readLogs=async()=>(await call('/api/v1/settings/logs',200,'GET',undefined,owner)).data.entries
+   .filter(({event}:{event:string})=>event.startsWith('kasa-read-'));
   const until=async (predicate:(row:typeof imported)=>boolean)=>{
    const end=Date.now()+6750;
    do {
@@ -351,13 +353,18 @@ test('enrolled Kasa polling pauses during maintenance and follows external chang
   const unchanged=await until(()=>reads>count);
   assert.equal(unchanged.reachable,true);assert.equal(unchanged.last_seen_at,confirmed.last_seen_at);
   assert.deepEqual(await history(),[false,null,true]);
+  assert.deepEqual(await readLogs(),[],'Maintenance and local capacity cannot manufacture failed reads');
   busy=false;
   offline=true;plug.on=false;
   const stale=await until(row=>row.reachable===false);
   assert.equal(stale.on,true);assert.equal(stale.last_seen_at,confirmed.last_seen_at);
+  assert.deepEqual((await readLogs()).map(({event,detail}:{event:string;detail:string})=>[event,detail]),[
+   ['kasa-read-failed',`Device ${imported.id} · Read could not be confirmed`],
+  ]);
   offline=false;
   assert.equal((await until(row=>row.on===false)).reachable,true);
   assert.deepEqual(await history(),[false,null,true,null,false]);
+  assert.deepEqual((await readLogs()).map(({event}:{event:string})=>event),['kasa-read-recovered','kasa-read-failed']);
  }finally{await server?.close();rmSync(f.dir,{recursive:true,force:true});}
 });
 

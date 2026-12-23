@@ -1,8 +1,9 @@
 import { createHash, randomUUID } from 'node:crypto';
 import type { DatabaseSync } from 'node:sqlite';
-import { DaikinNetworkSelection, type DaikinAdapter, type DaikinEndpoint, type DaikinReading } from './daikin.js';
+import { DaikinNetworkSelection, DaikinReadFailure, type DaikinAdapter, type DaikinEndpoint, type DaikinReading } from './daikin.js';
 import { json, jsonBody, Problem } from './http.js';
 import { isKasaAddress, maxKasaNetworks } from './kasa.js';
+import { deviceReadLog, type RecordOperationalLog } from './operational-logs.js';
 
 const prefix = '/api/v1/integrations/daikin/';
 const physicalId = /^daikin\.[a-f0-9]{32}$/;
@@ -39,7 +40,8 @@ function observation(live: DaikinReading) {
     reachable:true,last_seen_at:new Date().toISOString()};
 }
 
-export function daikinHome(db: DatabaseSync, adapter: DaikinAdapter, blocked: () => boolean, pollMs = 60_000) {
+export function daikinHome(db: DatabaseSync, adapter: DaikinAdapter, blocked: () => boolean, pollMs = 60_000, recordLog?: RecordOperationalLog) {
+  const readLog = deviceReadLog('daikin',recordLog);
   const bindings = db.prepare("SELECT id,body FROM records WHERE kind='daikin-binding' ORDER BY id");
   const binding = db.prepare("SELECT body FROM records WHERE kind='daikin-binding' AND id=?");
   const row = db.prepare("SELECT body FROM records WHERE kind='device' AND id=?");
@@ -86,13 +88,19 @@ export function daikinHome(db: DatabaseSync, adapter: DaikinAdapter, blocked: ()
         };
         if (!currentBinding()) continue;
         let next: ReturnType<typeof observation> | undefined;
+        let reason: Parameters<typeof readLog.failed>[1] = 'identity';
         try {
           const live = await adapter.read(target.address,target.key,signal);
           if (live.key === target.key && live.address === target.address) next = observation(live);
-        } catch { /* No confirmed observation; keep the old values. */ }
+        } catch (error) {
+          reason = error instanceof DaikinReadFailure ? error.stage === 'mismatch' ? 'identity' : `daikin-${error.stage}` : 'unconfirmed';
+        }
         if (stopped || signal.aborted || blocked() || !currentBinding()) continue;
         const current = device(id);
-        if (current && (next || current.reachable)) update.run(encode({...current,...(next ?? {reachable:false})}),id);
+        if (!current) continue;
+        if (next || current.reachable) update.run(encode({...current,...(next ?? {reachable:false})}),id);
+        if (next) readLog.confirmed(id);
+        else readLog.failed(id,reason);
       }
     }
     await Promise.allSettled(Array.from({length:4},worker)).then(results=>{
@@ -100,7 +108,7 @@ export function daikinHome(db: DatabaseSync, adapter: DaikinAdapter, blocked: ()
     });
   }
   const timer = setInterval(() => {
-    cycle ??= poll().catch(()=>{ console.error('Roost could not update Daikin observations'); }).finally(()=>{cycle=undefined;});
+    cycle ??= poll().catch(()=>{ recordLog?.('daikin-poll'); console.error('Roost could not update Daikin observations'); }).finally(()=>{cycle=undefined;});
   },pollMs).unref();
   async function stop() {
     stopped = true;

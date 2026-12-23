@@ -23,6 +23,12 @@ export type DaikinAdapter = {
   read(address: string, expectedKey?: string, signal?: AbortSignal): Promise<DaikinEndpoint & DaikinReading>;
 };
 export class DaikinNetworkSelection extends Error {}
+export class DaikinReadFailure extends Error {
+  constructor(readonly stage: 'identity' | 'sensor' | 'control' | 'mismatch') {
+    super(stage === 'mismatch' ? 'Daikin adapter identity changed' :
+      `Could not verify Daikin ${stage === 'control' ? 'control status' : stage} response`);
+  }
+}
 
 const basicPath = "/common/basic_info";
 const sensorPath = "/aircon/get_sensor_info";
@@ -277,12 +283,12 @@ export function createDaikinAdapter(io: { request?: Get; httpDeadlineMs?: number
     if (signal?.aborted) throw canceled();
     if (!isKasaAddress(address)) throw new Error("Daikin requires a private IPv4 unicast address");
 
-    async function query<T>(path: ReadPath, label: string, parse: (fields: Fields) => T): Promise<T> {
+    async function query<T>(path: ReadPath, stage: 'identity' | 'sensor' | 'control', parse: (fields: Fields) => T): Promise<T> {
       if (signal?.aborted) throw canceled();
       try { return parse(await getFields(request, address, path, io.httpDeadlineMs ?? 1500, signal)); }
       catch {
         if (signal?.aborted) throw canceled();
-        throw new Error(`Could not verify Daikin ${label} response`);
+        throw new DaikinReadFailure(stage);
       }
     }
 
@@ -293,13 +299,13 @@ export function createDaikinAdapter(io: { request?: Get; httpDeadlineMs?: number
       catch { if (signal?.aborted) throw canceled(); }
     }
     const before = await identity();
-    if (expectedKey !== undefined && expectedKey !== before.endpoint.key) throw new Error("Daikin adapter identity changed");
+    if (expectedKey !== undefined && expectedKey !== before.endpoint.key) throw new DaikinReadFailure('mismatch');
     const { fields: sensor, ...climate } = await query(sensorPath, "sensor", fields => ({ fields,
       temperature_c: temperature(fields.get("htemp")), outdoor_temperature_c: temperature(fields.get("otemp")),
     }));
     const humidity = optionalNumber(sensor.get("hhum"), 0, 100);
     const frequency = optionalNumber(sensor.get("cmpfreq"), 0, 300);
-    const status = await query(controlPath, "control status", fields => {
+    const status = await query(controlPath, "control", fields => {
       const power = fields.get("pow");
       if (power !== "0" && power !== "1") throw new Error();
       const fan = fanSetting(fields.get("f_rate"));
@@ -326,7 +332,7 @@ export function createDaikinAdapter(io: { request?: Get; httpDeadlineMs?: number
     const weekly = await optional(weeklyPath);
     const runtime = weekly?.get("today_runtime");
     const after = await identity();
-    if (before.endpoint.key !== after.endpoint.key || before.firmware !== after.firmware) throw new Error("Daikin adapter identity changed");
+    if (before.endpoint.key !== after.endpoint.key || before.firmware !== after.firmware) throw new DaikinReadFailure('mismatch');
     const error = diagnostic(sensor.get("err")) ?? diagnostic(after.error);
     const signalDbm = /^-\d{1,3}$/.test(after.radio ?? "") ? Number(after.radio) : undefined;
     return { ...after.endpoint, ...climate, ...status.reading,

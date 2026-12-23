@@ -3,7 +3,7 @@ import type { DatabaseSync } from 'node:sqlite';
 import { clearInterval, setInterval } from 'node:timers';
 import type { DeviceHistory } from './home.js';
 import { json, jsonBody, Problem } from './http.js';
-import type { RecordOperationalLog } from './operational-logs.js';
+import { deviceReadLog, type RecordOperationalLog } from './operational-logs.js';
 import { isKasaAddress, KasaNetworkSelection, KasaTcpCapacity, maxKasaNetworks, type KasaAdapter, type KasaCandidate } from './kasa.js';
 
 const lifetime = 120_000;
@@ -26,6 +26,7 @@ type Connection = { id: string; name: string; model: string; kind: 'switch'; pro
 type Session = { id: number; role: string };
 
 export function kasaHome(db: DatabaseSync, adapter: KasaAdapter, history: DeviceHistory, maintenanceActive?: () => boolean, unavailable?: (id: string) => void, recordLog?: RecordOperationalLog) {
+  const readLog = deviceReadLog('kasa',recordLog);
   const binding = db.prepare("SELECT body FROM records WHERE kind='kasa-binding' AND id=?");
   const bindings = db.prepare("SELECT id,body FROM records WHERE kind='kasa-binding'");
   const homeDevice = db.prepare("SELECT body FROM records WHERE kind='device' AND id=?");
@@ -101,11 +102,10 @@ export function kasaHome(db: DatabaseSync, adapter: KasaAdapter, history: Device
         if (!targets.length || pending.has(address)) continue;
         const ticket = {superseded: false};
         activeReads.set(address, ticket);
-        let live: KasaCandidate[];
+        let live: KasaCandidate[] | undefined;
         try { live = await (adapter.readAll?.(address) ?? adapter.read(address).then(device => [device])); }
         catch (error) {
           if (error instanceof KasaTcpCapacity) continue;
-          live = [];
         }
         finally { activeReads.delete(address); }
         if (stopped || ticket.superseded || maintenanceActive?.()) continue;
@@ -114,11 +114,16 @@ export function kasaHome(db: DatabaseSync, adapter: KasaAdapter, history: Device
           const row = homeDevice.get(target.id);
           if (!row) continue;
           const device = parse<Connection>(row.body);
-          const verified = live.find(item => item.key === target.key && item.address === address);
-          if (verified) history.update({...device, on: verified.on, reachable: true, last_seen_at: new Date(at).toISOString()}, verified.on, at);
-          else if (device.reachable !== false) {
-            history.update({...device, reachable: false}, null, at);
-            unavailable?.(target.id);
+          const verified = live?.find(item => item.key === target.key && item.address === address);
+          if (verified) {
+            history.update({...device, on: verified.on, reachable: true, last_seen_at: new Date(at).toISOString()}, verified.on, at);
+            readLog.confirmed(target.id);
+          } else {
+            if (device.reachable !== false) {
+              history.update({...device, reachable: false}, null, at);
+              unavailable?.(target.id);
+            }
+            readLog.failed(target.id,live?.length ? 'identity' : 'unconfirmed');
           }
         }
       }

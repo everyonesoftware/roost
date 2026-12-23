@@ -207,7 +207,7 @@ export async function startServer({dbPath,port,origins=[],kasaAdapter=createKasa
     const unavailable=(id: string)=>automations?.invalidate(id);
     const localKasa=kasa=kasaHome(db,kasaAdapter,history,maintenance ? maintenanceActive : undefined,unavailable,logs.record);
     const localMysa=mysa=mysaHome(db,mysaAdapter,{blocked:maintenanceActive,localOrigin:localOrigin.origin,pollMs:mysaPollMs,recordLog:logs.record});
-    const localDaikin=daikin=daikinHome(db,daikinAdapter,maintenanceActive,daikinPollMs);
+    const localDaikin=daikin=daikinHome(db,daikinAdapter,maintenanceActive,daikinPollMs,logs.record);
     const localAutomations=automations=automationHome(db, {
       recordLog:logs.record,
       blocked:maintenanceActive,

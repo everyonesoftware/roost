@@ -147,6 +147,14 @@ test('Daikin uses shared LAN discovery and stays read-only after enrollment', {t
       assert.deepEqual(requests.filter(([, path]) => path === devicePath || path.startsWith(`${devicePath}/`)), [
         ['PUT', `${devicePath}/metadata`], ['GET', `${devicePath}/metadata`], ['DELETE', devicePath],
       ], 'Only metadata writes and readback and local removal; no history, refresh, or command request');
+      await click('[data-page=settings]');
+      await click('[data-tab=logs]');
+      await until('The owner can see both Daikin read transitions', () => evaluate('document.querySelector("#log-results").innerText.includes("Device read failed")'));
+      await evaluate(`document.querySelector('#log-search').focus()`);
+      await send('Input.insertText', {text:id});
+      assert.deepEqual(await evaluate('Array.from(document.querySelectorAll("#log-results li strong"), node => node.textContent)'),
+        ['Device read recovered','Device read failed']);
+      assert.doesNotMatch(await evaluate('document.querySelector("#log-results").innerText'), /192\.168\.1\.40/);
     });
   } finally {
     await server?.close();

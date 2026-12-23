@@ -3,7 +3,7 @@ import type { DatabaseSync } from 'node:sqlite';
 import { json, jsonBody, Problem } from './http.js';
 import { forgetMysaDevice } from './home.js';
 import { MysaPairingFailure, type MysaAdapter, type MysaCandidate, type MysaEndpoint, type MysaPairing, type MysaReading } from './mysa.js';
-import type { RecordOperationalLog } from './operational-logs.js';
+import { deviceReadLog, type RecordOperationalLog } from './operational-logs.js';
 
 const prefix = '/api/v1/integrations/mysa/';
 const physical = /^mysa\.[a-f0-9]{32}$/;
@@ -46,6 +46,7 @@ const privateSession = (req:Request) => createHash('sha256').update([req.headers
 export function mysaHome(db: DatabaseSync, adapter: MysaAdapter, { blocked, localOrigin, pollMs = 60_000, recordLog }: {
   blocked: () => boolean; localOrigin: string; pollMs?: number; recordLog: RecordOperationalLog;
 }) {
+  const readLog = deviceReadLog('mysa',recordLog);
   const logPairing = (stage:string,outcome:string) => {
     const detail = `stage=${stage} outcome=${outcome}`;
     recordLog('mysa-pairing',detail);
@@ -119,21 +120,26 @@ export function mysaHome(db: DatabaseSync, adapter: MysaAdapter, { blocked, loca
   const markUnconfirmed = (id:string) => {
     const device = getDevice(id);
     if (device?.reachable) updateDevice.run(JSON.stringify({...device,reachable:false}), id);
+    return device;
   };
   for (const row of all.all()) markUnconfirmed(String(row.id));
   async function read(id: string, saved: Binding, atEpoch: number) {
-    let reading: MysaReading;
+    let reading: MysaReading | undefined;
     try {
       reading = await adapter.read(saved.endpoint, saved.pairing, controller.signal);
-      if (!Number.isFinite(reading.temperatureC) || (reading.humidityPercent !== null &&
-          (!Number.isFinite(reading.humidityPercent) || reading.humidityPercent < 0 || reading.humidityPercent > 100))) throw new Error('Invalid sensor reading');
-    } catch {
-      if (!stopped() && atEpoch === epoch && !operations.has(id)) markUnconfirmed(id);
+    } catch { /* No confirmed observation. */ }
+    if (stopped() || atEpoch !== epoch || operations.has(id) || !binding.get(id)) return;
+    if (!reading || !Number.isFinite(reading.temperatureC) ||
+        (reading.humidityPercent !== null &&
+          (!Number.isFinite(reading.humidityPercent) || reading.humidityPercent < 0 || reading.humidityPercent > 100))) {
+      if (markUnconfirmed(id)) readLog.failed(id,reading ? 'mysa-sensor' : 'unconfirmed');
       return;
     }
-    if (stopped() || atEpoch !== epoch || operations.has(id) || !binding.get(id)) return;
     const device = getDevice(id);
-    if (device) updateDevice.run(JSON.stringify({...device,...observation(reading)}),id);
+    if (device) {
+      updateDevice.run(JSON.stringify({...device,...observation(reading)}),id);
+      readLog.confirmed(id);
+    }
   }
   function pollNow() {
     if (stopped() || poll) return;

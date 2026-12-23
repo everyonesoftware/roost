@@ -101,6 +101,15 @@ test('Mysa enrollment is owner-only, persists separately from telemetry, and unp
   assert.equal(stale.current_mode,'heat');
   assert.equal(stale.last_seen_at,before.last_seen_at);
   assert.equal(stale.temperature_c,before.temperature_c);
+  const readLogs = async () => (await (await request('settings/logs','GET',token)).json()).entries
+    .filter(({event}: {event:string})=>event.startsWith('mysa-read-'));
+  assert.deepEqual((await readLogs()).map(({event,detail}: {event:string;detail:string})=>[event,detail]),[
+    ['mysa-read-failed',`Device ${id} · Read could not be confirmed`],
+  ]);
+  offline = false;
+  await eventually(async()=> (await devices())[0]?.reachable === true);
+  assert.deepEqual((await readLogs()).map(({event}: {event:string})=>event),['mysa-read-recovered','mysa-read-failed']);
+  offline = true;
   assert.equal((await request(`devices/${id}`,'DELETE',member)).status,403);
   assert.equal((await request(`devices/${id}`,'DELETE',token)).status,502);
   assert.equal((await devices()).length,1);
