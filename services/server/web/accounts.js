@@ -389,8 +389,9 @@ async function loadHome(focus = false) {
 }
 
 const virtualIsPaused = (device, rules = automations) => rules?.some(rule => rule.virtual_device_id === device.id && !rule.enabled) ?? false;
-const fahrenheit = celsius => (celsius * 9 / 5 + 32).toFixed(1);
-const temperature = celsius => `${fahrenheit(celsius)} °F (${celsius.toFixed(1)} °C)`;
+const fahrenheit = celsius => Math.round(celsius * 9 / 5 + 32);
+const celsiusLabel = celsius => `${Math.round(celsius)} °C`;
+const temperature = celsius => `${fahrenheit(celsius)} °F (${celsiusLabel(celsius)})`;
 const climateModes = new Map([['off','Off'], ['heat','Heating'], ['cool','Cooling'], ['auto','Auto']]);
 const swingModes = new Map([['off','Off'], ['vertical','Vertical'], ['horizontal','Horizontal'], ['both','Vertical and horizontal']]);
 const advancedModes = new Map([['off','Off'], ['powerful','Powerful'], ['econo','Econo'], ['streamer','Streamer'],
@@ -403,7 +404,7 @@ function climateDetailSections(device) {
   const daikin = isDaikin(device);
   const percent = value => `${value}%`;
   const degrees = (label, value, missing = '') => Number.isFinite(value) ?
-    `<div><dt>${label}</dt><dd><span class="climate-number">${fahrenheit(value)}</span> <span class="climate-unit">°F</span><small>${value.toFixed(1)} °C</small></dd></div>` :
+    `<div><dt>${label}</dt><dd><span class="climate-number">${fahrenheit(value)}</span> <span class="climate-unit">°F</span><small>${celsiusLabel(value)}</small></dd></div>` :
     missing ? readingLabel([label, missing]) : '';
   const readings = degrees('Room temperature', device.temperature_c, daikin ? 'Unavailable' : 'No confirmed room reading') +
     degrees('Setpoint', device.setpoint_c, daikin ? 'Unavailable' : '') +

@@ -46,7 +46,7 @@ test('Daikin uses shared LAN discovery and stays read-only after enrollment', {t
         assert.equal(address, endpoint.address);
         assert.equal(expectedKey, endpoint.key);
         if (!online) throw new Error('Fixture disconnected');
-        return {...endpoint, temperature_c:21.5, outdoor_temperature_c:8, setpoint_c:22, power_on:true, reported_mode:'heat',
+        return {...endpoint, temperature_c:21.5, outdoor_temperature_c:-2.4, setpoint_c:22, power_on:true, reported_mode:'heat',
           fan_setting:extendedReadings ? 3 : 4, swing_mode:'both', today_runtime_minutes:24,
           ...(extendedReadings && {energy_today_kwh:2.4})};
       },
@@ -92,7 +92,7 @@ test('Daikin uses shared LAN discovery and stays read-only after enrollment', {t
 
       const row = '[data-device-detail][aria-label="Fixture Daikin"]';
       const reported = (selector = row) => evaluate(`document.querySelector(${JSON.stringify(`${selector} [data-reported]`)})?.textContent ?? ''`);
-      const assertReadings = value => assert.match(value, /Room: .*21\.5 °C.*Outdoor: .*8\.0 °C.*Setpoint: .*22\.0 °C.*Power setting: On.*Mode: heat.*Last reported \S/i);
+      const assertReadings = value => assert.match(value, /Room: 71 °F \(22 °C\).*Outdoor: 28 °F \(-2 °C\).*Setpoint: 72 °F \(22 °C\).*Power setting: On.*Mode: heat.*Last reported \S/i);
       await waitFor(row);
       await waitFor('[data-power][aria-label*="Fixture Kasa"]');
       assertReadings(await reported());
@@ -106,7 +106,7 @@ test('Daikin uses shared LAN discovery and stays read-only after enrollment', {t
       assert.equal(await reported(), stale);
       await click(row);
       assert.deepEqual(await climateFacts(evaluate, '.climate-readings'), {
-        'Room temperature':'70.7 °F 21.5 °C', 'Setpoint':'71.6 °F 22.0 °C', 'Outdoor temperature':'46.4 °F 8.0 °C',
+        'Room temperature':'71 °F 22 °C', 'Setpoint':'72 °F 22 °C', 'Outdoor temperature':'28 °F -2 °C',
       });
       assert.deepEqual(await climateFacts(evaluate, '.climate-operation'), {
         'Power setting':'On', 'Mode':'Heating', 'Fan setting':'Level 3', 'Swing':'Vertical and horizontal',
@@ -166,7 +166,7 @@ test('the shared Add devices workflow pairs Mysa alongside Kasa and checks an un
       async discover() { return [{...candidate, availableToPair:!paired}]; },
       async verify(pick) { assert.deepEqual(pick.endpoint, endpoint); return {...candidate, availableToPair:!paired}; },
       async pair(target, pin) { assert.deepEqual(target, endpoint); assert.equal(pin, '135-79-246'); assert.equal(paired, false); pairs++; paired = true; return {fixture:'private pairing'}; },
-      async read(target, credentials) { assert.deepEqual(target, endpoint); assert.equal(credentials.fixture,'private pairing'); reads++; if (!online || !paired) throw new Error('Fixture disconnected'); return {temperatureC:temperature, humidityPercent:42, setpointC:22, currentMode:'heat', targetMode:'off', model:'BB-V1-0', displayUnits:'fahrenheit', firmwareVersion:'3.17.5'}; },
+      async read(target, credentials) { assert.deepEqual(target, endpoint); assert.equal(credentials.fixture,'private pairing'); reads++; if (!online || !paired) throw new Error('Fixture disconnected'); return {temperatureC:temperature, humidityPercent:42, setpointC:22, heatingThresholdC:18.4, coolingThresholdC:24.6, currentMode:'heat', targetMode:'off', model:'BB-V1-0', displayUnits:'fahrenheit', firmwareVersion:'3.17.5'}; },
       async unpair(target, credentials) { assert.deepEqual(target, endpoint); assert.equal(credentials.fixture,'private pairing'); assert.equal(paired, true); if (++removals !== 2) throw new Error('Fixture lost removal confirmation'); paired = false; },
     }, kasaAdapter:{async discover(){return [kasa];}, async read(){return kasa;}}});
     await withBrowser(join(scratch, 'browser'), async ({send, evaluate, until, waitFor, click, key}) => {
@@ -199,22 +199,25 @@ test('the shared Add devices workflow pairs Mysa alongside Kasa and checks an un
       await evaluate(`document.querySelector('#live-mysa input[type=password]').value='135-79-246'`);
       await click('[data-import]');
       await waitFor('[data-manage-device][aria-label="Options for Front Room Mysa"]');
-      await until('Mysa reading appears beside the Kasa device', () => evaluate(`document.querySelector('#view').textContent.includes('19.5') && document.querySelector('#view').textContent.includes('Desk lamp')`));
+      await until('Mysa appears beside the Kasa device', () => evaluate(`document.querySelector('#view').textContent.includes('Desk lamp')`));
       const mysaRow = '[data-device-detail][aria-label="Front Room Mysa"]';
       const reported = (selector = mysaRow) => evaluate(`document.querySelector(${JSON.stringify(`${selector} [data-reported]`)})?.textContent ?? ''`);
-      assert.match(await reported(), /19\.5.*42% humidity.*Last reported \S/);
+      await until('Mysa reports a confirmed reading', async () => (await reported()).includes('42% humidity'));
+      assert.match(await reported(), /67 °F \(20 °C\).*42% humidity.*Last reported \S/);
       online = false;
       await until('Disconnected Mysa reading is marked stale', async () => (await reported()).includes('stale'));
       const staleReading = await reported();
-      assert.match(staleReading, /19\.5.*Last reported \S/);
+      assert.match(staleReading, /67 °F \(20 °C\).*Last reported \S/);
       await click('[data-page=home]');
       await waitFor(mysaRow);
       assert.equal(await reported(), staleReading);
       await click(mysaRow);
       assert.deepEqual(await climateFacts(evaluate, '.climate-readings'), {
-        'Room temperature':'67.1 °F 19.5 °C', 'Setpoint':'71.6 °F 22.0 °C', 'Humidity':'42%',
+        'Room temperature':'67 °F 20 °C', 'Setpoint':'72 °F 22 °C', 'Humidity':'42%',
       });
-      assert.deepEqual(await climateFacts(evaluate, '.climate-operation'), {'Current state':'Heating', 'Target mode':'Off'});
+      assert.deepEqual(await climateFacts(evaluate, '.climate-operation'), {
+        'Current state':'Heating', 'Target mode':'Off', 'Heating threshold':'65 °F (18 °C)', 'Cooling threshold':'76 °F (25 °C)',
+      });
       assert.deepEqual(await climateFacts(evaluate, '.climate-technical'), {'Display units':'Fahrenheit', 'Reported model':'BB-V1-0', 'Firmware':'3.17.5'});
       assert.match(await evaluate('document.querySelector(".climate-readings header").innerText'), /stale/i);
       const staleStamp = await climateStamp(evaluate);
@@ -244,7 +247,7 @@ test('the shared Add devices workflow pairs Mysa alongside Kasa and checks an un
       await click('[data-page=devices]');
       await waitFor('[data-manage-device][aria-label="Options for Front Room Mysa"]');
       temperature = 21;
-      await until('Temperature updates without browser write', () => evaluate(`document.querySelector('#view').textContent.includes('21.0')`));
+      await until('Rounded temperature updates without browser write', async () => (await reported()).includes('70 °F (21 °C)'));
       assert.equal(pairs, 1);
       await click('[data-manage-device][aria-label="Options for Front Room Mysa"]');
       await click('[data-remove-device]');
