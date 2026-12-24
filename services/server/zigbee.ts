@@ -9,8 +9,34 @@ const maxCoordinators = 32;
 const zigbeeInstance = /^USB\\VID_10C4&PID_8A2A&MI_01\\[^\\]+$/i;
 const comPort = /^COM[1-9][0-9]{0,4}$/;
 export type ZigbeeTarget = {port: string; instanceId: string};
-export type ZigbeeTestOutcome = 'responded' | 'port_unavailable' | 'no_response' | 'changed';
-export type ZigbeeTest = (target: ZigbeeTarget) => Promise<ZigbeeTestOutcome>;
+const probeOutcomes = {
+  check_port:'changed', resolve_interface:'port_unavailable', open_port:'port_unavailable', recheck_port:'changed',
+  get_settings:'port_unavailable', set_settings:'port_unavailable', set_timeouts:'port_unavailable', clear_input:'port_unavailable',
+  write_reset:'no_response', read_reply:'no_response', no_bytes:'no_response', unexpected_reply:'no_response',
+  reset_ack:'responded', worker_timeout:undefined, worker_failed:undefined,
+} as const;
+type ProbeStage = keyof typeof probeOutcomes;
+export type ZigbeeProbe = {
+  stage: ProbeStage;
+  elapsed_ms: number;
+  win32_error?: number;
+  bytes_written?: number;
+  bytes_read?: number;
+  first_byte_ms?: number;
+  rejected_frames?: number;
+  read_limit?: 'deadline' | 'attempts';
+  ash_frame?: 'RSTACK' | 'ERROR';
+  ash_version?: number;
+  ash_code?: number;
+};
+export type ZigbeeTest = (target: ZigbeeTarget) => Promise<ZigbeeProbe>;
+
+export function zigbeeTestReport(port: string, result: ZigbeeProbe) {
+  const {stage, elapsed_ms, win32_error, bytes_written, bytes_read, first_byte_ms,
+    rejected_frames, read_limit, ash_frame, ash_version, ash_code} = result;
+  return {port,outcome:probeOutcomes[stage],details:{stage,elapsed_ms,win32_error,bytes_written,bytes_read,
+    first_byte_ms,rejected_frames,read_limit,ash_frame,ash_version,ash_code}};
+}
 export type ZigbeeDiscovery = () => Promise<{
   supported: boolean;
   coordinators: {model: typeof model; port: string | null; instanceId?: string}[];
@@ -53,19 +79,19 @@ public static class RoostSerialInventory {
   private struct Timeouts {
     public uint readInterval, readMultiplier, readConstant, writeMultiplier, writeConstant;
   }
-  [DllImport("kernel32.dll", CharSet = CharSet.Unicode, ExactSpelling = true)]
+  [DllImport("kernel32.dll", CharSet = CharSet.Unicode, ExactSpelling = true, SetLastError = true)]
   private static extern SafeFileHandle CreateFileW(string path, uint access, uint share, IntPtr security, uint creation, uint flags, IntPtr template);
-  [DllImport("kernel32.dll", ExactSpelling = true)]
+  [DllImport("kernel32.dll", ExactSpelling = true, SetLastError = true)]
   private static extern bool GetCommState(SafeFileHandle handle, ref Dcb dcb);
-  [DllImport("kernel32.dll", ExactSpelling = true)]
+  [DllImport("kernel32.dll", ExactSpelling = true, SetLastError = true)]
   private static extern bool SetCommState(SafeFileHandle handle, ref Dcb dcb);
-  [DllImport("kernel32.dll", ExactSpelling = true)]
+  [DllImport("kernel32.dll", ExactSpelling = true, SetLastError = true)]
   private static extern bool SetCommTimeouts(SafeFileHandle handle, ref Timeouts timeouts);
-  [DllImport("kernel32.dll", ExactSpelling = true)]
+  [DllImport("kernel32.dll", ExactSpelling = true, SetLastError = true)]
   private static extern bool PurgeComm(SafeFileHandle handle, uint flags);
-  [DllImport("kernel32.dll", ExactSpelling = true)]
+  [DllImport("kernel32.dll", ExactSpelling = true, SetLastError = true)]
   private static extern bool WriteFile(SafeFileHandle handle, byte[] data, uint count, out uint written, IntPtr overlapped);
-  [DllImport("kernel32.dll", ExactSpelling = true)]
+  [DllImport("kernel32.dll", ExactSpelling = true, SetLastError = true)]
   private static extern bool ReadFile(SafeFileHandle handle, out byte data, uint count, out uint read, IntPtr overlapped);
 
   public static string ReadPortName(string instance) {
@@ -104,19 +130,40 @@ public static class RoostSerialInventory {
     return null;
   }
 
-  public static string Probe(string instance, string port) {
-    if (!String.Equals(ReadPortName(instance), port, StringComparison.OrdinalIgnoreCase)) return "changed";
+  public sealed class Report {
+    public string stage, read_limit, ash_frame;
+    public long elapsed_ms;
+    public int? win32_error, bytes_read, first_byte_ms, rejected_frames, ash_version, ash_code;
+    public uint? bytes_written;
+
+    public void WindowsFailure() { win32_error = Marshal.GetLastWin32Error(); }
+  }
+
+  public static Report Probe(string instance, string port) {
+    var elapsed = Stopwatch.StartNew();
+    var report = new Report { stage = "check_port" };
+    try { Probe(instance, port, report); }
+    finally { report.elapsed_ms = elapsed.ElapsedMilliseconds; }
+    return report;
+  }
+
+  private static void Probe(string instance, string port, Report report) {
+    if (!String.Equals(ReadPortName(instance), port, StringComparison.OrdinalIgnoreCase)) return;
     // COM numbers can collide. Open this devnode's active Windows interface,
     // not its COM alias. Request no sharing and never reopen.
+    report.stage = "resolve_interface";
     string path = ResolveComInterface(instance);
-    if (path == null) return "port_unavailable";
+    if (path == null) return;
     const uint genericReadWrite = 0xC0000000, openExisting = 3;
+    report.stage = "open_port";
     using (var handle = CreateFileW(path, genericReadWrite, 0, IntPtr.Zero, openExisting, 0, IntPtr.Zero)) {
-      if (handle.IsInvalid) return "port_unavailable";
+      if (handle.IsInvalid) { report.WindowsFailure(); return; }
+      report.stage = "recheck_port";
       if (!String.Equals(ReadPortName(instance), port, StringComparison.OrdinalIgnoreCase) ||
-          !String.Equals(ResolveComInterface(instance), path, StringComparison.OrdinalIgnoreCase)) return "changed";
+          !String.Equals(ResolveComInterface(instance), path, StringComparison.OrdinalIgnoreCase)) return;
       var dcb = new Dcb { length = (uint)Marshal.SizeOf(typeof(Dcb)) };
-      if (!GetCommState(handle, ref dcb)) return "port_unavailable";
+      report.stage = "get_settings";
+      if (!GetCommState(handle, ref dcb)) { report.WindowsFailure(); return; }
       // Factory HUSBZB-1: 57600 8N1, binary, XON/XOFF, no RTS/CTS or DTR/DSR.
       dcb.baud = 57600;
       dcb.dataBits = 8;
@@ -125,34 +172,83 @@ public static class RoostSerialInventory {
       dcb.xon = 0x11;
       dcb.xoff = 0x13;
       var timeouts = new Timeouts { readInterval = uint.MaxValue, readMultiplier = uint.MaxValue, readConstant = 150, writeConstant = 350 };
-      if (!SetCommState(handle, ref dcb) || !SetCommTimeouts(handle, ref timeouts) || !PurgeComm(handle, 8)) return "port_unavailable";
+      report.stage = "set_settings";
+      if (!SetCommState(handle, ref dcb)) { report.WindowsFailure(); return; }
+      report.stage = "set_timeouts";
+      if (!SetCommTimeouts(handle, ref timeouts)) { report.WindowsFailure(); return; }
+      report.stage = "clear_input";
+      if (!PurgeComm(handle, 8)) { report.WindowsFailure(); return; }
       // ASH CANCEL + RST, and nothing else: no EZSP/network commands.
       byte[] reset = { 0x1A, 0xC0, 0x38, 0xBC, 0x7E };
       uint written;
-      if (!WriteFile(handle, reset, (uint)reset.Length, out written, IntPtr.Zero) || written != reset.Length) return "no_response";
-      return ReadResetAck(() => {
+      report.stage = "write_reset";
+      bool complete = WriteFile(handle, reset, (uint)reset.Length, out written, IntPtr.Zero);
+      if (!complete) report.WindowsFailure();
+      report.bytes_written = written;
+      if (!complete || written != reset.Length) return;
+      ReadReply(() => {
         byte b;
         uint read;
-        return ReadFile(handle, out b, 1, out read, IntPtr.Zero) ? (read == 0 ? -2 : b) : -1;
-      }) ? "responded" : "no_response";
+        if (ReadFile(handle, out b, 1, out read, IntPtr.Zero)) return read == 0 ? -2 : b;
+        report.WindowsFailure();
+        return -1;
+      }, report);
     }
   }
 
   // ASH v2 RSTACK with software-reset reason and its CRC, after unescaping.
   private static readonly byte[] SoftwareResetAck = { 0xC1, 0x02, 0x0B, 0x0A, 0x52 };
 
-  public static bool ReadResetAck(Stream stream) { return ReadResetAck(stream.ReadByte); }
+  public static Report InspectReply(Stream stream) {
+    var report = new Report();
+    ReadReply(stream.ReadByte, report);
+    return report;
+  }
 
-  private static bool ReadResetAck(Func<int> next) {
+  // Only expose the control metadata of CRC-checked, fixed-size ASH status frames.
+  private static bool HasStatusCrc(byte[] frame) {
+    int crc = 0xFFFF;
+    for (int i = 0; i < 3; i++) {
+      crc ^= frame[i] << 8;
+      for (int bit = 0; bit < 8; bit++) crc = ((crc << 1) ^ ((crc & 0x8000) != 0 ? 0x1021 : 0)) & 0xFFFF;
+    }
+    return crc == ((frame[3] << 8) | frame[4]);
+  }
+
+  private static void ReadReply(Func<int> next, Report report) {
     var elapsed = Stopwatch.StartNew();
-    int count = 0;
+    int count = 0, attempts = 0;
+    var frame = new byte[SoftwareResetAck.Length];
+    report.stage = "read_reply";
+    report.bytes_read = report.rejected_frames = 0;
     bool escaping = false, invalid = false;
-    for (int read = 0; read < 512 && elapsed.ElapsedMilliseconds < 2800; read++) {
+    for (; attempts < 512 && elapsed.ElapsedMilliseconds < 2800; attempts++) {
       int b = next();
       if (b == -2) continue;
-      if (b < 0) return false;
+      if (b < 0) {
+        if (report.win32_error.HasValue) return;
+        break; // End of an in-memory fixture; live idle reads return -2.
+      }
+      report.bytes_read++;
+      if (!report.first_byte_ms.HasValue) report.first_byte_ms = (int)elapsed.ElapsedMilliseconds;
       if (b == 0x7E || b == 0x1A) {
-        if (b == 0x7E && !escaping && !invalid && count == SoftwareResetAck.Length) return true;
+        if (b == 0x7E && !escaping && !invalid && count == frame.Length &&
+            (frame[0] == 0xC1 || frame[0] == 0xC2) && HasStatusCrc(frame)) {
+          report.ash_frame = frame[0] == 0xC1 ? "RSTACK" : "ERROR";
+          // UG101 lists known reset codes and the NCP maximum ACK timeout.
+          // Do not export unknown bytes from an otherwise well-formed frame.
+          report.ash_version = frame[1] == 2 ? (int?)2 : null;
+          switch (frame[2]) {
+            case 0: case 1: case 2: case 3: case 6: case 9: case 11: case 0x51:
+              report.ash_code = report.ash_version.HasValue ? (int?)frame[2] : null; break;
+            default: report.ash_code = null; break;
+          }
+          if (frame[0] == SoftwareResetAck[0] && frame[1] == SoftwareResetAck[1] && frame[2] == SoftwareResetAck[2]) {
+            report.stage = "reset_ack";
+            return;
+          }
+        }
+        if (count != 0 || escaping || invalid) report.rejected_frames++;
         count = 0;
         escaping = invalid = false;
         continue;
@@ -161,9 +257,13 @@ public static class RoostSerialInventory {
       if (b == 0x18) { invalid = true; continue; }
       if (escaping) { b ^= 0x20; escaping = false; }
       else if (b == 0x7D) { escaping = true; continue; }
-      if (count >= SoftwareResetAck.Length || b != SoftwareResetAck[count++]) invalid = true;
+      if (count >= frame.Length) invalid = true;
+      else frame[count++] = (byte)b;
     }
-    return false;
+    if (count != 0 || escaping || invalid) report.rejected_frames++;
+    report.stage = report.bytes_read == 0 ? "no_bytes" : "unexpected_reply";
+    if (attempts == 512) report.read_limit = "attempts";
+    else if (elapsed.ElapsedMilliseconds >= 2800) report.read_limit = "deadline";
   }
 }
 '@
@@ -191,14 +291,16 @@ const testCommand = zigbeeWindowsSupport + String.raw`
 $id = $env:ROOST_ZIGBEE_INSTANCE
 $port = $env:ROOST_ZIGBEE_PORT
 if ($id -notmatch '^USB\\VID_10C4&PID_8A2A&MI_01\\[^\\]+$' -or $port -cnotmatch '^COM[1-9][0-9]{0,4}$') { throw 'Invalid Zigbee target' }
-[RoostSerialInventory]::Probe($id, $port)
+ConvertTo-Json -Compress -InputObject ([RoostSerialInventory]::Probe($id, $port))
 `;
 
 export async function runZigbeeWindows(command: string, env?: Record<string, string>): Promise<string> {
   const windows = process.env.SystemRoot;
   if (!windows) throw new Error('Missing system directory');
-  const {stdout} = await promisify(execFile)(join(windows, 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe'),
-    ['-NoLogo', '-NoProfile', '-NonInteractive', '-EncodedCommand', Buffer.from(command, 'utf16le').toString('base64')],
+  const executable = join(windows, 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe');
+  const args = ['-NoLogo', '-NoProfile', '-NonInteractive', '-EncodedCommand', Buffer.from(command, 'utf16le').toString('base64')];
+  if (executable.length + args.join(' ').length + 4 > 32767) throw new Error('Zigbee Windows command is too long');
+  const {stdout} = await promisify(execFile)(executable, args,
     {windowsHide:true, timeout:7_000, maxBuffer:64 * 1024, ...(env && {env:{...process.env,...env}})});
   return stdout.trim();
 }
@@ -208,10 +310,26 @@ async function windowsInventory(): Promise<unknown> {
 }
 
 export const testZigbeeConnection: ZigbeeTest = async ({port, instanceId}) => {
-  if (process.platform !== 'win32' || !zigbeeInstance.test(instanceId) || !comPort.test(port)) return 'changed';
-  const result = await runZigbeeWindows(testCommand,{ROOST_ZIGBEE_PORT:port, ROOST_ZIGBEE_INSTANCE:instanceId});
-  if (result === 'responded' || result === 'port_unavailable' || result === 'no_response' || result === 'changed') return result;
-  throw new Error('Invalid Zigbee test response');
+  const start = performance.now();
+  const elapsed = () => Math.round(performance.now() - start);
+  if (process.platform !== 'win32' || !zigbeeInstance.test(instanceId) || !comPort.test(port)) return {stage:'check_port',elapsed_ms:elapsed()};
+  try {
+    const report = JSON.parse(await runZigbeeWindows(testCommand,{ROOST_ZIGBEE_PORT:port, ROOST_ZIGBEE_INSTANCE:instanceId}));
+    if (!report || typeof report.stage !== 'string' || !Object.hasOwn(probeOutcomes,report.stage) ||
+        !Number.isSafeInteger(report.elapsed_ms) || report.elapsed_ms < 0) throw new Error('Invalid Zigbee test response');
+    // Forward only bounded numerical counters and known status labels, never worker output or exceptions.
+    const result: ZigbeeProbe = {stage:report.stage,elapsed_ms:report.elapsed_ms};
+    const limits = {win32_error:0x7fffffff,bytes_written:5,bytes_read:512,first_byte_ms:7000,rejected_frames:512,ash_version:255,ash_code:255} as const;
+    for (const field of Object.keys(limits) as (keyof typeof limits)[]) {
+      const value = report[field];
+      if (Number.isSafeInteger(value) && value >= 0 && value <= limits[field]) result[field] = value;
+    }
+    if (report.read_limit === 'attempts' || report.read_limit === 'deadline') result.read_limit = report.read_limit;
+    if (report.ash_frame === 'RSTACK' || report.ash_frame === 'ERROR') result.ash_frame = report.ash_frame;
+    return result;
+  } catch (error) {
+    return {stage:typeof error === 'object' && error !== null && 'killed' in error && error.killed === true ? 'worker_timeout' : 'worker_failed', elapsed_ms:elapsed()};
+  }
 };
 
 export function createZigbeeDiscovery(platform = process.platform, inventory = windowsInventory): ZigbeeDiscovery {

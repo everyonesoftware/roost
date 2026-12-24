@@ -71,6 +71,7 @@ async function api(path, method = 'GET', body, context = profile?.browser_sessio
   if (!response.ok) throw Object.assign(new Error(data?.error || 'Request failed.'), {
     status:response.status, hasServerError:typeof data?.error === 'string',
     ...(path === 'integrations/mysa/import' && {unconfirmed:data?.unconfirmed}),
+    ...(path === 'settings/zigbee/test-connection' && {zigbeeReport:data}),
   });
   if (!data) throw new Error('The server returned an invalid response.');
   if (!rememberSignIn && ((path === 'auth/setup' && method === 'POST') || path === 'auth/sign-in')) {
@@ -1025,10 +1026,65 @@ el('refresh-logs').addEventListener('click', loadLogs);
 
 function closeZigbee() {
   zigbeeScan = null;
+  clearZigbeeReport();
   el('zigbee-coordinators').hidden = true;
   el('zigbee-results').hidden = true;
   for (const id of ['zigbee-status', 'zigbee-results', 'zigbee-error']) text(id);
   el('scan-zigbee').removeAttribute('aria-disabled');
+}
+
+function clearZigbeeReport() {
+  const panel = el('zigbee-diagnostics');
+  panel.hidden = true;
+  panel.open = false;
+  el('zigbee-report').value = '';
+}
+
+const zigbeeStages = {
+  check_port: 'Verify Windows port assignment',
+  resolve_interface: 'Find the Windows serial device interface',
+  open_port: 'Open the port exclusively',
+  recheck_port: 'Recheck the open port’s device binding',
+  get_settings: 'Read Windows serial settings',
+  set_settings: 'Apply serial settings',
+  set_timeouts: 'Set serial timeouts',
+  clear_input: 'Clear pending serial input',
+  write_reset: 'Write the ASH reset request',
+  read_reply: 'Read serial data',
+  no_bytes: 'Read completed with no serial bytes',
+  unexpected_reply: 'Serial data received without a matching reset acknowledgement',
+  reset_ack: 'Verified ASH software-reset acknowledgement',
+  worker_timeout: 'Windows test process timed out',
+  worker_failed: 'Windows test process failed or returned no usable report',
+};
+
+function renderZigbeeReport(port, detail) {
+  if (!detail || !Object.hasOwn(zigbeeStages, detail.stage)) return;
+  const lines = [
+    `Roost: ${buildVersion}`,
+    `Coordinator: Nortek HUSBZB-1 (Zigbee only, ${port})`,
+    'Requested serial settings: 57600 baud, 8N1, XON/XOFF',
+    'Request: ASH CANCEL + RST; expected ASH v2 RSTACK, code 0x0B',
+    `Result: ${zigbeeStages[detail.stage]} (${detail.stage})`,
+  ];
+  const add = (label, value, unit = '') => {
+    if (Number.isSafeInteger(value) && value >= 0) lines.push(`${label}: ${value}${unit}`);
+  };
+  add('Elapsed', detail.elapsed_ms, ' ms');
+  add('Windows error', detail.win32_error);
+  add('Bytes written', detail.bytes_written, ' of 5');
+  add('Bytes received', detail.bytes_read);
+  add('First byte after read began', detail.first_byte_ms, ' ms');
+  add('Rejected or incomplete frame candidates', detail.rejected_frames);
+  if (detail.read_limit === 'deadline') lines.push('Read ended at the response deadline.');
+  if (detail.read_limit === 'attempts') lines.push('Read ended at the attempt limit.');
+  if (['RSTACK', 'ERROR'].includes(detail.ash_frame)) {
+    const status = Number.isInteger(detail.ash_version) && Number.isInteger(detail.ash_code) ?
+      `version ${detail.ash_version}, code 0x${detail.ash_code.toString(16).toUpperCase().padStart(2, '0')}` : 'unrecognized version or status code';
+    lines.push(`Last CRC-checked ASH status: ${detail.ash_frame}, ${status}`);
+  }
+  el('zigbee-report').value = lines.join('\n');
+  el('zigbee-diagnostics').hidden = false;
 }
 
 function setZigbeeBusy(busy) {
@@ -1042,6 +1098,7 @@ async function scanZigbee() {
   if (zigbeeScan || !owner() || el('zigbee-coordinators').hidden) return;
   const scan = zigbeeScan = {};
   setZigbeeBusy(true);
+  clearZigbeeReport();
   el('zigbee-results').hidden = true;
   text('zigbee-results');
   text('zigbee-error');
@@ -1091,6 +1148,7 @@ async function testZigbee(button, port, test_id) {
   if (zigbeeScan || !owner() || button.dataset.stale === 'true' || el('zigbee-coordinators').hidden) return;
   const test = zigbeeScan = {};
   setZigbeeBusy(true);
+  clearZigbeeReport();
   text('zigbee-error');
   text('zigbee-status', `Testing the Zigbee radio on ${port}…`);
   const rescan = () => {
@@ -1104,17 +1162,33 @@ async function testZigbee(button, port, test_id) {
     if (result.port !== port) throw new Error('Unexpected Zigbee port');
     switch (result.outcome) {
       case 'responded': text('zigbee-status', `Coordinator responded on ${port}. Pairing devices isn’t available yet.`); break;
-      case 'port_unavailable': text('zigbee-error', `Roost couldn’t open ${port}. It may be in use by another app or unavailable to the Roost service.`); break;
-      case 'no_response': text('zigbee-error', `Roost opened ${port}, but the Zigbee radio did not respond to the test.`); break;
+      case 'port_unavailable': {
+        const stage = result.details?.stage;
+        text('zigbee-error', stage === 'resolve_interface' ? `Windows didn’t report a unique active serial interface for ${port}.` :
+          stage === 'open_port' || !stage ? `Roost couldn’t open ${port}. It may be in use by another app or unavailable to the Roost service.` :
+          `Roost opened ${port}, but Windows couldn’t prepare it for the test.`);
+        break;
+      }
+      case 'no_response': {
+        const stage = result.details?.stage;
+        text('zigbee-error', stage === 'write_reset' ? `Roost opened ${port}, but Windows didn’t report a complete reset write.` :
+          stage === 'read_reply' ? `Windows reported a serial read error on ${port}.` :
+          stage === 'unexpected_reply' ? `Roost received serial data on ${port}, but not the expected Zigbee reset acknowledgement.` :
+          stage === 'no_bytes' ? `Roost got no serial bytes back on ${port} before the test ended.` :
+          'Roost couldn’t confirm the result of the Windows test. No test was retried automatically.');
+        break;
+      }
       case 'changed': rescan(); break;
       default: throw new Error('Invalid Zigbee test response');
     }
+    renderZigbeeReport(port, result.details);
   } catch (error) {
     if (test !== zigbeeScan) return;
     text('zigbee-status');
     if (error.status === 401) return refresh(true);
     if (error.status === 409) rescan();
     else text('zigbee-error', error.status === 429 ? 'A scan or test is already running. Try again in a moment.' : 'Roost couldn’t confirm the test result. No test will be retried automatically.');
+    if (error.status === 503 && error.zigbeeReport?.port === port) renderZigbeeReport(port, error.zigbeeReport.details);
   } finally {
     if (test === zigbeeScan) {
       zigbeeScan = null;

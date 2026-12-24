@@ -15,6 +15,7 @@ test('only an owner can scan the server for Zigbee coordinators', {timeout:15_00
   const detected = {supported:true, coordinators:[{model:'Nortek HUSBZB-1' as const, port:'COM7'}]};
   let scans = 0, fail = false, release: (() => void) | undefined, entered: (() => void) | undefined;
   const checked: unknown[] = [];
+  let workerStage: 'worker_timeout' | 'worker_failed' | undefined;
   const instanceId = 'USB\\VID_10C4&PID_8A2A&MI_01\\private-fixture';
   const fixture = {zigbeeDiscovery:async () => {
     scans++;
@@ -23,7 +24,8 @@ test('only an owner can scan the server for Zigbee coordinators', {timeout:15_00
     return {supported:true, coordinators:[{...detected.coordinators[0],instanceId}]};
   }, async zigbeeTest(target: unknown) {
     checked.push(target);
-    return 'responded' as const;
+    if (workerStage) return {stage:workerStage,elapsed_ms:7000,private_identity:instanceId};
+    return {stage:'unexpected_reply',elapsed_ms:2900,bytes_written:5,bytes_read:6,rejected_frames:1,private_identity:instanceId} as const;
   }};
   const server = await startServer({dbPath:join(dir, 'private', 'roost.sqlite'), port:0, ...fixture});
   context.after(async () => {
@@ -77,7 +79,8 @@ test('only an owner can scan the server for Zigbee coordinators', {timeout:15_00
   assert.equal((await call(testPath,'POST',owner,{test_id:testId},'https://other.example')).status,403);
   const testResponse = await call(testPath,'POST',owner,{test_id:testId});
   assert.equal(testResponse.status,200);
-  assert.deepEqual(await testResponse.json(),{port:'COM7',outcome:'responded'});
+  assert.equal(testResponse.headers.get('cache-control'),'no-store');
+  assert.deepEqual(await testResponse.json(),{port:'COM7',outcome:'no_response',details:{stage:'unexpected_reply',elapsed_ms:2900,bytes_written:5,bytes_read:6,rejected_frames:1}});
   assert.deepEqual(checked,[{port:'COM7',instanceId}]);
   fail = true;
   const unavailable = await call(path,'GET',owner);
@@ -88,6 +91,13 @@ test('only an owner can scan the server for Zigbee coordinators', {timeout:15_00
   fail = false;
   const fresh = await (await call(path,'GET',owner)).json();
   assert.notEqual(fresh.coordinators[0].test_id,testId);
+  for (const stage of ['worker_timeout','worker_failed'] as const) {
+    workerStage = stage;
+    const failure = await call(testPath,'POST',owner,{test_id:fresh.coordinators[0].test_id});
+    assert.equal(failure.status,503);
+    assert.equal(failure.headers.get('cache-control'),'no-store');
+    assert.deepEqual(await failure.json(),{error:'Could not complete the Zigbee coordinator test',port:'COM7',details:{stage,elapsed_ms:7000}});
+  }
 });
 
 test('Zigbee detection uses the assigned port of the exact USB interface, not a display label', async () => {
@@ -114,7 +124,7 @@ test('Windows ASH parser requires the documented software reset acknowledgement'
   const result = await runZigbeeWindows(zigbeeWindowsSupport + String.raw`
 function Test-Frame([byte[]] $data) {
   $stream = [System.IO.MemoryStream]::new($data)
-  try { [RoostSerialInventory]::ReadResetAck($stream) }
+  try { [RoostSerialInventory]::InspectReply($stream) }
   finally { $stream.Dispose() }
 }
 ConvertTo-Json -Compress -InputObject @(
@@ -123,14 +133,36 @@ ConvertTo-Json -Compress -InputObject @(
   (Test-Frame @(0xC1,0x02,0x0B,0x0A,0x52)),
   (Test-Frame @(0x18,0xC1,0x02,0x0B,0x0A,0x52,0x7E)),
   (Test-Frame @(0xC1,0x02,0x02,0x9B,0x7B,0x7E)),
-  (Test-Frame @(0x18,0xC1,0x02,0x0B,0x1A,0xC1,0x02,0x0B,0x0A,0x52,0x7E))
+  (Test-Frame @(0x18,0xC1,0x02,0x0B,0x1A,0xC1,0x02,0x0B,0x0A,0x52,0x7E)),
+  (Test-Frame @()),
+  (Test-Frame @(0xC2,0x02,0x52,0x98,0xDE,0x7E)),
+  (Test-Frame ([byte[]]::new(513)))
 )
 `);
-  assert.deepEqual(JSON.parse(result),[true,false,false,false,false,true]);
+  const reports = JSON.parse(result);
+  assert.deepEqual(reports.map((row: {stage:string}) => row.stage),
+    ['reset_ack','unexpected_reply','unexpected_reply','unexpected_reply','unexpected_reply','reset_ack','no_bytes','unexpected_reply','unexpected_reply']);
+  assert.deepEqual(reports.map((row: {bytes_read:number}) => row.bytes_read),[7,6,5,7,6,11,0,6,512]);
+  assert.equal(reports[1].ash_frame,null,'corrupt CRC never exposes status metadata');
+  assert.equal(reports[4].ash_frame,'RSTACK');
+  assert.equal(reports[4].ash_version,2);
+  assert.equal(reports[4].ash_code,2);
+  assert.equal(reports[5].rejected_frames,1);
+  assert.equal(reports[6].first_byte_ms,null);
+  assert.equal(reports[7].ash_frame,'ERROR');
+  assert.equal(reports[7].ash_version,2);
+  assert.equal(reports[7].ash_code,null,'an unrecognized status byte must stay private even with a valid CRC');
+  assert.equal(reports[8].read_limit,'attempts');
 });
 
 test('Windows test transport rejects a missing Zigbee interface before opening its port', {skip:process.platform !== 'win32'}, async () => {
-  assert.equal(await testZigbeeConnection({port:'COM7',instanceId:'USB\\VID_10C4&PID_8A2A&MI_01\\ROOST-NOT-PRESENT'}),'changed');
+  const result = await testZigbeeConnection({port:'COM7',instanceId:'USB\\VID_10C4&PID_8A2A&MI_01\\ROOST-NOT-PRESENT'});
+  assert.equal(result.stage,'check_port');
+  assert.equal(result.bytes_written,undefined);
+});
+
+test('Windows Zigbee helper rejects an oversized command before launching', {skip:process.platform !== 'win32'}, async () => {
+  await assert.rejects(runZigbeeWindows(' '.repeat(16000)), /command is too long/);
 });
 
 test('unsupported hosts do not launch the Windows inventory and inventory failure is not an empty scan', async () => {

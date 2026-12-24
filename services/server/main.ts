@@ -22,7 +22,7 @@ import { daikinHome } from './daikin-home.js';
 import { listenerPort } from './port.js';
 import { allowedUrls, allowedUrlsPath, configuredOrigins } from './origins.js';
 import { logsPath, operationalLogs, type RecordOperationalLog } from './operational-logs.js';
-import { createZigbeeDiscovery, testZigbeeConnection, zigbeeCoordinatorsPath, zigbeeTestPath, type ZigbeeDiscovery, type ZigbeeTarget, type ZigbeeTest } from './zigbee.js';
+import { createZigbeeDiscovery, testZigbeeConnection, zigbeeCoordinatorsPath, zigbeeTestPath, zigbeeTestReport, type ZigbeeDiscovery, type ZigbeeTarget, type ZigbeeTest } from './zigbee.js';
 import { Problem, json, jsonBody } from './http.js';
 
 const maxBody = 64 * 1024;
@@ -266,10 +266,12 @@ export async function startServer({dbPath,port,origins=[],kasaAdapter=createKasa
           await guard();
           const target=zigbeeTargets.get(test_id);
           if(!target || performance.now()-zigbeeScannedAt>5*60_000) throw new Problem(409,'Scan for coordinators again before testing');
-          const outcome=await zigbeeTest(target).catch(()=>{throw new Problem(503,'Could not complete the Zigbee coordinator test');});
-          if(outcome==='changed') zigbeeTargets.delete(test_id);
+          const result=await zigbeeTest(target).catch(()=>{throw new Problem(503,'Could not complete the Zigbee coordinator test');});
+          const report=zigbeeTestReport(target.port,result);
+          if(report.outcome==='changed') zigbeeTargets.delete(test_id);
           await guard();
-          return json({port:target.port,outcome});
+          if(!report.outcome) return json({error:'Could not complete the Zigbee coordinator test',port:report.port,details:report.details},503);
+          return json(report);
         } finally { zigbeeBusy=false; }
       }
       const recheck=()=>auth.session(req);
