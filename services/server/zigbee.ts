@@ -13,7 +13,8 @@ const probeOutcomes = {
   check_port:'changed', resolve_interface:'port_unavailable', open_port:'port_unavailable', recheck_port:'changed',
   get_settings:'port_unavailable', set_settings:'port_unavailable', set_timeouts:'port_unavailable', clear_input:'port_unavailable',
   write_reset:'no_response', read_reply:'no_response', no_bytes:'no_response', unexpected_reply:'no_response',
-  reset_ack:'responded', worker_timeout:undefined, worker_failed:undefined,
+  reset_ack:'no_response', version_write:'no_response', version_read:'no_response', version_unconfirmed:'no_response',
+  version_verified:'responded', worker_timeout:undefined, worker_failed:undefined,
 } as const;
 type ProbeStage = keyof typeof probeOutcomes;
 export type ZigbeeProbe = {
@@ -28,14 +29,17 @@ export type ZigbeeProbe = {
   ash_frame?: 'RSTACK' | 'ERROR';
   ash_version?: number;
   ash_code?: number;
+  ezsp_version?: number;
+  stack_version?: number;
+  version_bytes_read?: number;
 };
 export type ZigbeeTest = (target: ZigbeeTarget) => Promise<ZigbeeProbe>;
 
 export function zigbeeTestReport(port: string, result: ZigbeeProbe) {
   const {stage, elapsed_ms, win32_error, bytes_written, bytes_read, first_byte_ms,
-    rejected_frames, read_limit, ash_frame, ash_version, ash_code} = result;
+    rejected_frames, read_limit, ash_frame, ash_version, ash_code, ezsp_version, stack_version, version_bytes_read} = result;
   return {port,outcome:probeOutcomes[stage],details:{stage,elapsed_ms,win32_error,bytes_written,bytes_read,
-    first_byte_ms,rejected_frames,read_limit,ash_frame,ash_version,ash_code}};
+    first_byte_ms,rejected_frames,read_limit,ash_frame,ash_version,ash_code,ezsp_version,stack_version,version_bytes_read}};
 }
 export type ZigbeeDiscovery = () => Promise<{
   supported: boolean;
@@ -133,7 +137,7 @@ public static class RoostSerialInventory {
   public sealed class Report {
     public string stage, read_limit, ash_frame;
     public long elapsed_ms;
-    public int? win32_error, bytes_read, first_byte_ms, rejected_frames, ash_version, ash_code;
+    public int? win32_error, bytes_read, first_byte_ms, rejected_frames, ash_version, ash_code, ezsp_version, stack_version, version_bytes_read;
     public uint? bytes_written;
 
     public void WindowsFailure() { win32_error = Marshal.GetLastWin32Error(); }
@@ -178,7 +182,7 @@ public static class RoostSerialInventory {
       if (!SetCommTimeouts(handle, ref timeouts)) { report.WindowsFailure(); return; }
       report.stage = "clear_input";
       if (!PurgeComm(handle, 8)) { report.WindowsFailure(); return; }
-      // ASH CANCEL + RST, and nothing else: no EZSP/network commands.
+      // Start ASH, then ask only for the firmware's EZSP version.
       byte[] reset = { 0x1A, 0xC0, 0x38, 0xBC, 0x7E };
       uint written;
       report.stage = "write_reset";
@@ -186,18 +190,21 @@ public static class RoostSerialInventory {
       if (!complete) report.WindowsFailure();
       report.bytes_written = written;
       if (!complete || written != reset.Length) return;
-      ReadReply(() => {
+      Func<int> next = () => {
         byte b;
         uint read;
         if (ReadFile(handle, out b, 1, out read, IntPtr.Zero)) return read == 0 ? -2 : b;
         report.WindowsFailure();
         return -1;
-      }, report);
+      };
+      ReadReply(next, report);
+      ConfirmVersion(next, data => {
+        bool sent = WriteFile(handle, data, (uint)data.Length, out written, IntPtr.Zero);
+        if (!sent) report.WindowsFailure();
+        return sent && written == data.Length;
+      }, report, new Random().Next(1, 256));
     }
   }
-
-  // ASH v2 RSTACK with software-reset reason and its CRC, after unescaping.
-  private static readonly byte[] SoftwareResetAck = { 0xC1, 0x02, 0x0B, 0x0A, 0x52 };
 
   public static Report InspectReply(Stream stream) {
     var report = new Report();
@@ -205,35 +212,104 @@ public static class RoostSerialInventory {
     return report;
   }
 
-  // Only expose the control metadata of CRC-checked, fixed-size ASH status frames.
-  private static bool HasStatusCrc(byte[] frame) {
+  private static int Crc(byte[] frame, int length) {
     int crc = 0xFFFF;
-    for (int i = 0; i < 3; i++) {
+    for (int i = 0; i < length; i++) {
       crc ^= frame[i] << 8;
       for (int bit = 0; bit < 8; bit++) crc = ((crc << 1) ^ ((crc & 0x8000) != 0 ? 0x1021 : 0)) & 0xFFFF;
     }
-    return crc == ((frame[3] << 8) | frame[4]);
+    return crc;
   }
 
-  private static void ReadReply(Func<int> next, Report report) {
+  private static bool HasCrc(byte[] frame, int length) {
+    return Crc(frame, length - 2) == ((frame[length - 2] << 8) | frame[length - 1]);
+  }
+
+  // ASH DATA whitening, not encryption. The control byte is not whitened.
+  private static void Randomize(byte[] frame, int end) {
+    int value = 0x42;
+    for (int i = 1; i < end; i++) {
+      frame[i] ^= (byte)value;
+      value = (value >> 1) ^ ((value & 1) == 0 ? 0 : 0xB8);
+    }
+  }
+
+  private static byte[] Encode(byte[] body) {
+    int crc = Crc(body, body.Length);
+    using (var stream = new MemoryStream()) {
+      foreach (byte b in body) Stuff(stream, b);
+      Stuff(stream, (byte)(crc >> 8));
+      Stuff(stream, (byte)crc);
+      stream.WriteByte(0x7E);
+      return stream.ToArray();
+    }
+  }
+
+  private static void Stuff(Stream stream, byte b) {
+    if (b == 0x7E || b == 0x7D || b == 0x11 || b == 0x13 || b == 0x18 || b == 0x1A) {
+      stream.WriteByte(0x7D);
+      b ^= 0x20;
+    }
+    stream.WriteByte(b);
+  }
+
+  private static void ConfirmVersion(Func<int> next, Func<byte[],bool> write, Report report, int sequence) {
+    if (report.stage != "reset_ack") return;
+    // Legacy EZSP version request (frame ID 0), sequence-bound to this attempt.
+    byte[] request = { 0, (byte)sequence, 0, 0, 4 };
+    Randomize(request, request.Length);
+    report.stage = "version_write";
+    if (!write(Encode(request))) return;
+    ReadReply(next, report, sequence);
+    if (report.stage == "version_verified") {
+      // End the one-exchange ASH session with ACK 1. No other EZSP is sent.
+      // The reply already proves communication even if this final ACK fails.
+      write(Encode(new byte[] {0x81}));
+    }
+  }
+
+  public static Report InspectVersion(Stream stream, Stream sent, int sequence) {
+    var report = InspectReply(stream);
+    ConfirmVersion(stream.ReadByte, frame => { sent.Write(frame, 0, frame.Length); return true; }, report, sequence);
+    return report;
+  }
+
+  private static void ReadReply(Func<int> next, Report report, int sequence = -1) {
     var elapsed = Stopwatch.StartNew();
     int count = 0, attempts = 0;
-    var frame = new byte[SoftwareResetAck.Length];
-    report.stage = "read_reply";
-    report.bytes_read = report.rejected_frames = 0;
+    bool version = sequence >= 0;
+    int deadline = version ? 1500 : 2800;
+    var frame = new byte[version ? 10 : 5];
+    report.stage = version ? "version_read" : "read_reply";
+    if (version) report.version_bytes_read = 0;
+    else report.bytes_read = report.rejected_frames = 0;
     bool escaping = false, invalid = false;
-    for (; attempts < 512 && elapsed.ElapsedMilliseconds < 2800; attempts++) {
+    for (; attempts < 512 && elapsed.ElapsedMilliseconds < deadline; attempts++) {
       int b = next();
       if (b == -2) continue;
       if (b < 0) {
         if (report.win32_error.HasValue) return;
         break; // End of an in-memory fixture; live idle reads return -2.
       }
-      report.bytes_read++;
-      if (!report.first_byte_ms.HasValue) report.first_byte_ms = (int)elapsed.ElapsedMilliseconds;
+      if (version) report.version_bytes_read++;
+      else {
+        report.bytes_read++;
+        if (!report.first_byte_ms.HasValue) report.first_byte_ms = (int)elapsed.ElapsedMilliseconds;
+      }
       if (b == 0x7E || b == 0x1A) {
-        if (b == 0x7E && !escaping && !invalid && count == frame.Length &&
-            (frame[0] == 0xC1 || frame[0] == 0xC2) && HasStatusCrc(frame)) {
+        if (version && b == 0x7E && !escaping && !invalid && count == frame.Length &&
+            (frame[0] & 0xF7) == 1 && HasCrc(frame, count)) {
+          Randomize(frame, count - 2);
+          // Only callback-pending (bit 2) may accompany this synchronous legacy response.
+          if (frame[1] == sequence && (frame[2] & 0xFB) == 0x80 && frame[3] == 0 && frame[4] >= 4 && frame[5] == 2) {
+            report.ezsp_version = frame[4];
+            report.stack_version = frame[6] | (frame[7] << 8);
+            report.stage = "version_verified";
+            return;
+          }
+        }
+        if (!version && b == 0x7E && !escaping && !invalid && count == frame.Length &&
+            (frame[0] == 0xC1 || frame[0] == 0xC2) && HasCrc(frame, count)) {
           report.ash_frame = frame[0] == 0xC1 ? "RSTACK" : "ERROR";
           // UG101 lists known reset codes and the NCP maximum ACK timeout.
           // Do not export unknown bytes from an otherwise well-formed frame.
@@ -243,12 +319,12 @@ public static class RoostSerialInventory {
               report.ash_code = report.ash_version.HasValue ? (int?)frame[2] : null; break;
             default: report.ash_code = null; break;
           }
-          if (frame[0] == SoftwareResetAck[0] && frame[1] == SoftwareResetAck[1] && frame[2] == SoftwareResetAck[2]) {
+          if (frame[0] == 0xC1 && frame[1] == 2 && (frame[2] == 2 || frame[2] == 11)) {
             report.stage = "reset_ack";
             return;
           }
         }
-        if (count != 0 || escaping || invalid) report.rejected_frames++;
+        if (!version && (count != 0 || escaping || invalid)) report.rejected_frames++;
         count = 0;
         escaping = invalid = false;
         continue;
@@ -260,10 +336,10 @@ public static class RoostSerialInventory {
       if (count >= frame.Length) invalid = true;
       else frame[count++] = (byte)b;
     }
-    if (count != 0 || escaping || invalid) report.rejected_frames++;
-    report.stage = report.bytes_read == 0 ? "no_bytes" : "unexpected_reply";
+    if (!version && (count != 0 || escaping || invalid)) report.rejected_frames++;
+    report.stage = version ? "version_unconfirmed" : report.bytes_read == 0 ? "no_bytes" : "unexpected_reply";
     if (attempts == 512) report.read_limit = "attempts";
-    else if (elapsed.ElapsedMilliseconds >= 2800) report.read_limit = "deadline";
+    else if (elapsed.ElapsedMilliseconds >= deadline) report.read_limit = "deadline";
   }
 }
 '@
@@ -285,8 +361,7 @@ $devices = @(PnpDevice\Get-PnpDevice -PresentOnly | Where-Object {
 ConvertTo-Json -InputObject $devices -Compress
 `;
 
-// Only ASH CANCEL + RST is transmitted. No EZSP configuration, network, or
-// pairing commands are sent. The explicit test briefly restarts the Zigbee NCP.
+// The explicit test can restart the Zigbee NCP. Only EZSP version is queried.
 const testCommand = zigbeeWindowsSupport + String.raw`
 $id = $env:ROOST_ZIGBEE_INSTANCE
 $port = $env:ROOST_ZIGBEE_PORT
@@ -298,10 +373,15 @@ export async function runZigbeeWindows(command: string, env?: Record<string, str
   const windows = process.env.SystemRoot;
   if (!windows) throw new Error('Missing system directory');
   const executable = join(windows, 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe');
-  const args = ['-NoLogo', '-NoProfile', '-NonInteractive', '-EncodedCommand', Buffer.from(command, 'utf16le').toString('base64')];
-  if (executable.length + args.join(' ').length + 4 > 32767) throw new Error('Zigbee Windows command is too long');
-  const {stdout} = await promisify(execFile)(executable, args,
-    {windowsHide:true, timeout:7_000, maxBuffer:64 * 1024, ...(env && {env:{...process.env,...env}})});
+  if (command.length > 32000) throw new Error('Zigbee Windows command is too long');
+  // Keep the fixed bootstrap on the command line; the bundled script outgrew Windows' argv limit.
+  const bootstrap = "& ([ScriptBlock]::Create([Text.Encoding]::Unicode.GetString([Convert]::FromBase64String([Console]::In.ReadToEnd()))))";
+  const args = ['-NoLogo', '-NoProfile', '-NonInteractive', '-EncodedCommand', Buffer.from(bootstrap, 'utf16le').toString('base64')];
+  const child = promisify(execFile)(executable, args,
+    {windowsHide:true, timeout:env ? 9_000 : 7_000, maxBuffer:64 * 1024, ...(env && {env:{...process.env,...env}})});
+  child.child.stdin?.on('error', () => {}); // Process failure is reported by execFile.
+  child.child.stdin?.end(Buffer.from(command, 'utf16le').toString('base64'));
+  const {stdout} = await child;
   return stdout.trim();
 }
 
@@ -319,7 +399,8 @@ export const testZigbeeConnection: ZigbeeTest = async ({port, instanceId}) => {
         !Number.isSafeInteger(report.elapsed_ms) || report.elapsed_ms < 0) throw new Error('Invalid Zigbee test response');
     // Forward only bounded numerical counters and known status labels, never worker output or exceptions.
     const result: ZigbeeProbe = {stage:report.stage,elapsed_ms:report.elapsed_ms};
-    const limits = {win32_error:0x7fffffff,bytes_written:5,bytes_read:512,first_byte_ms:7000,rejected_frames:512,ash_version:255,ash_code:255} as const;
+    const limits = {win32_error:0x7fffffff,bytes_written:5,bytes_read:512,first_byte_ms:7000,rejected_frames:512,ash_version:255,ash_code:255,
+      ezsp_version:255,stack_version:65535,version_bytes_read:512} as const;
     for (const field of Object.keys(limits) as (keyof typeof limits)[]) {
       const value = report[field];
       if (Number.isSafeInteger(value) && value >= 0 && value <= limits[field]) result[field] = value;

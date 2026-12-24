@@ -51,12 +51,12 @@ test('Zigbee coordinator scan in Settings shows the host port and handles rescan
       tested.push(target);
       if (tested.length === 1) {
         await new Promise(resolve => { releaseTest = resolve; });
-        return {stage:'unexpected_reply',elapsed_ms:2900,bytes_written:5,bytes_read:6,rejected_frames:1,ash_frame:'RSTACK',ash_version:2,ash_code:2};
+        return {stage:'reset_ack',elapsed_ms:2900,bytes_written:5,bytes_read:6,rejected_frames:0,ash_frame:'RSTACK',ash_version:2,ash_code:2};
       }
       if (tested.length === 3) return {stage:'write_reset',elapsed_ms:350,win32_error:121,bytes_written:2};
       if (tested.length === 4) return {stage:'no_bytes',elapsed_ms:2850,bytes_written:5,bytes_read:0,read_limit:'deadline'};
       if (tested.length === 5) return {stage:'worker_timeout',elapsed_ms:7012};
-      return {stage:'reset_ack',elapsed_ms:20,bytes_written:5,bytes_read:6,first_byte_ms:12,rejected_frames:0,ash_frame:'RSTACK',ash_version:2,ash_code:11};
+      return {stage:'version_verified',elapsed_ms:20,bytes_written:5,bytes_read:6,first_byte_ms:12,rejected_frames:0,ash_frame:'RSTACK',ash_version:2,ash_code:11,ezsp_version:4,stack_version:0x3011,version_bytes_read:11};
     }});
     await withBrowser(join(scratch, 'browser'), async ({send, evaluate, until, waitFor, click, key}) => {
       await send('Emulation.setDeviceMetricsOverride', {width:360,height:700,deviceScaleFactor:1,mobile:true});
@@ -86,7 +86,7 @@ test('Zigbee coordinator scan in Settings shows the host port and handles rescan
       await until('Zigbee test pending', async () => tested.length === 1 && await evaluate('document.querySelector("#scan-zigbee").getAttribute("aria-disabled") === "true"'));
       await key('Enter', 13);
       releaseTest();
-      await until('Serial traffic without a confirmed reply', () => evaluate('document.querySelector("#zigbee-error").textContent.includes("received serial data")'));
+      await until('Power-on response shows detected, not verified', () => evaluate('document.querySelector("#zigbee-error").textContent.includes("Radio detected") && document.querySelector("#zigbee-error").textContent.includes("not verified")'));
       assert.equal(await evaluate(`document.activeElement.matches('${check}')`), true);
       await click('#zigbee-diagnostics summary');
       assert.match(await evaluate('document.querySelector("#zigbee-report").value'), /Bytes received: 6/);
@@ -96,7 +96,8 @@ test('Zigbee coordinator scan in Settings shows the host port and handles rescan
       assert.equal(await evaluate('document.querySelector("#zigbee-report").getBoundingClientRect().right <= innerWidth'), true);
       await evaluate(`document.querySelector('${check}').focus()`);
       await key('Enter', 13);
-      await until('Confirmed radio reply', () => evaluate('document.querySelector("#zigbee-status").textContent.includes("Coordinator responded on COM7")'));
+      await until('Confirmed radio reply', () => evaluate('document.querySelector("#zigbee-status").textContent.includes("Two-way communication verified on COM7")'));
+      assert.match(await evaluate('document.querySelector("#zigbee-report").value'), /EZSP protocol version: 4/);
       assert.deepEqual(tested, [{port:'COM7',instanceId},{port:'COM7',instanceId}]);
       await key('Enter', 13);
       await until('Short write surfaced', () => evaluate('document.querySelector("#zigbee-error").textContent.includes("complete reset write")'));

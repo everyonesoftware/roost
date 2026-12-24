@@ -120,7 +120,7 @@ test('Zigbee detection uses the assigned port of the exact USB interface, not a 
   ]});
 });
 
-test('Windows ASH parser requires the documented software reset acknowledgement', {skip:process.platform !== 'win32'}, async () => {
+test('Windows ASH parser distinguishes valid power-on and software reset acknowledgements from noise', {skip:process.platform !== 'win32'}, async () => {
   const result = await runZigbeeWindows(zigbeeWindowsSupport + String.raw`
 function Test-Frame([byte[]] $data) {
   $stream = [System.IO.MemoryStream]::new($data)
@@ -141,7 +141,7 @@ ConvertTo-Json -Compress -InputObject @(
 `);
   const reports = JSON.parse(result);
   assert.deepEqual(reports.map((row: {stage:string}) => row.stage),
-    ['reset_ack','unexpected_reply','unexpected_reply','unexpected_reply','unexpected_reply','reset_ack','no_bytes','unexpected_reply','unexpected_reply']);
+    ['reset_ack','unexpected_reply','unexpected_reply','unexpected_reply','reset_ack','reset_ack','no_bytes','unexpected_reply','unexpected_reply']);
   assert.deepEqual(reports.map((row: {bytes_read:number}) => row.bytes_read),[7,6,5,7,6,11,0,6,512]);
   assert.equal(reports[1].ash_frame,null,'corrupt CRC never exposes status metadata');
   assert.equal(reports[4].ash_frame,'RSTACK');
@@ -155,6 +155,38 @@ ConvertTo-Json -Compress -InputObject @(
   assert.equal(reports[8].read_limit,'attempts');
 });
 
+test('Windows EZSP probe verifies the read-only version exchange after power-on, not the reset frame alone', {skip:process.platform !== 'win32'}, async () => {
+  const result = await runZigbeeWindows(zigbeeWindowsSupport + String.raw`
+function Check-Version([byte[]] $bytes) {
+  $incoming = [System.IO.MemoryStream]::new($bytes)
+  $sent = [System.IO.MemoryStream]::new()
+  try {
+    $r = [RoostSerialInventory]::InspectVersion($incoming, $sent, 7)
+    [pscustomobject]@{ stage = $r.stage; version = $r.ezsp_version; stack = $r.stack_version; sent = [BitConverter]::ToString($sent.ToArray()) }
+  } finally { $incoming.Dispose(); $sent.Dispose() }
+}
+$boot = @(0x1A,0xC1,0x02,0x02,0x9B,0x7B,0x7E)
+$reply = @(0x01,0x45,0xA1,0xA8,0x50,0x28,0x04,0x82,0x79,0x35,0x7E)
+$wrongSequence = @(0x01,0x44,0xA1,0xA8,0x50,0x28,0x04,0x82,0xC1,0x54,0x7E)
+$badCrc = @(0x01,0x45,0xA1,0xA8,0x50,0x28,0x04,0x82,0x79,0x36,0x7E)
+$callbackPending = @(0x01,0x45,0xA5,0xA8,0x50,0x28,0x04,0x82,0x7F,0x94,0x7E)
+$truncated = @(0x01,0x45,0xA3,0xA8,0x50,0x28,0x04,0x82,0xF2,0x75,0x7E)
+$callback = @(0x01,0x45,0xA9,0xA8,0x50,0x28,0x04,0x82,0x74,0x77,0x7E)
+ConvertTo-Json -Compress -InputObject @(
+  (Check-Version ($boot + $reply)), (Check-Version ($boot + $callbackPending)), (Check-Version $boot),
+  (Check-Version ($boot + $wrongSequence)), (Check-Version ($boot + $badCrc)),
+  (Check-Version ($boot + $truncated)), (Check-Version ($boot + $callback)), (Check-Version $reply)
+)
+`);
+  const request = '00-45-21-A8-50-BC-01-7E';
+  const verified = {stage:'version_verified',version:4,stack:0x3011,sent:request+'-81-60-59-7E'};
+  const unconfirmed = {stage:'version_unconfirmed',version:null,stack:null,sent:request};
+  assert.deepEqual(JSON.parse(result),[
+    verified,verified,unconfirmed,unconfirmed,unconfirmed,unconfirmed,unconfirmed,
+    {stage:'unexpected_reply',version:null,stack:null,sent:''},
+  ]);
+});
+
 test('Windows test transport rejects a missing Zigbee interface before opening its port', {skip:process.platform !== 'win32'}, async () => {
   const result = await testZigbeeConnection({port:'COM7',instanceId:'USB\\VID_10C4&PID_8A2A&MI_01\\ROOST-NOT-PRESENT'});
   assert.equal(result.stage,'check_port');
@@ -162,7 +194,7 @@ test('Windows test transport rejects a missing Zigbee interface before opening i
 });
 
 test('Windows Zigbee helper rejects an oversized command before launching', {skip:process.platform !== 'win32'}, async () => {
-  await assert.rejects(runZigbeeWindows(' '.repeat(16000)), /command is too long/);
+  await assert.rejects(runZigbeeWindows(' '.repeat(32001)), /command is too long/);
 });
 
 test('unsupported hosts do not launch the Windows inventory and inventory failure is not an empty scan', async () => {

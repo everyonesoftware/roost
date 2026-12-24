@@ -1053,7 +1053,11 @@ const zigbeeStages = {
   read_reply: 'Read serial data',
   no_bytes: 'Read completed with no serial bytes',
   unexpected_reply: 'Serial data received without a matching reset acknowledgement',
-  reset_ack: 'Verified ASH software-reset acknowledgement',
+  reset_ack: 'Received a compatible ASH reset acknowledgement',
+  version_write: 'Could not complete the EZSP version request write',
+  version_read: 'Windows reported a read error during EZSP version verification',
+  version_unconfirmed: 'No matching EZSP version response',
+  version_verified: 'Verified a matching EZSP version response',
   worker_timeout: 'Windows test process timed out',
   worker_failed: 'Windows test process failed or returned no usable report',
 };
@@ -1064,7 +1068,7 @@ function renderZigbeeReport(port, detail) {
     `Roost: ${buildVersion}`,
     `Coordinator: Nortek HUSBZB-1 (Zigbee only, ${port})`,
     'Requested serial settings: 57600 baud, 8N1, XON/XOFF',
-    'Request: ASH CANCEL + RST; expected ASH v2 RSTACK, code 0x0B',
+    'Test: ASH reset, then a read-only EZSP version query if the radio responds',
     `Result: ${zigbeeStages[detail.stage]} (${detail.stage})`,
   ];
   const add = (label, value, unit = '') => {
@@ -1074,14 +1078,18 @@ function renderZigbeeReport(port, detail) {
   add('Windows error', detail.win32_error);
   add('Bytes written', detail.bytes_written, ' of 5');
   add('Bytes received', detail.bytes_read);
+  add('Bytes received while checking EZSP version', detail.version_bytes_read);
   add('First byte after read began', detail.first_byte_ms, ' ms');
   add('Rejected or incomplete frame candidates', detail.rejected_frames);
   if (detail.read_limit === 'deadline') lines.push('Read ended at the response deadline.');
   if (detail.read_limit === 'attempts') lines.push('Read ended at the attempt limit.');
+  add('EZSP protocol version', detail.ezsp_version);
+  if (Number.isInteger(detail.stack_version)) lines.push(`EmberZNet stack version (raw): 0x${detail.stack_version.toString(16).toUpperCase().padStart(4, '0')}`);
   if (['RSTACK', 'ERROR'].includes(detail.ash_frame)) {
     const status = Number.isInteger(detail.ash_version) && Number.isInteger(detail.ash_code) ?
       `version ${detail.ash_version}, code 0x${detail.ash_code.toString(16).toUpperCase().padStart(2, '0')}` : 'unrecognized version or status code';
-    lines.push(`Last CRC-checked ASH status: ${detail.ash_frame}, ${status}`);
+    const reason = detail.ash_frame === 'RSTACK' ? ({2:' (power-on reset)',11:' (software reset)'}[detail.ash_code] ?? '') : '';
+    lines.push(`Last CRC-checked ASH status: ${detail.ash_frame}, ${status}${reason}`);
   }
   el('zigbee-report').value = lines.join('\n');
   el('zigbee-diagnostics').hidden = false;
@@ -1161,7 +1169,7 @@ async function testZigbee(button, port, test_id) {
     text('zigbee-status');
     if (result.port !== port) throw new Error('Unexpected Zigbee port');
     switch (result.outcome) {
-      case 'responded': text('zigbee-status', `Coordinator responded on ${port}. Pairing devices isn’t available yet.`); break;
+      case 'responded': text('zigbee-status', `Two-way communication verified on ${port}. Pairing devices isn’t available yet.`); break;
       case 'port_unavailable': {
         const stage = result.details?.stage;
         text('zigbee-error', stage === 'resolve_interface' ? `Windows didn’t report a unique active serial interface for ${port}.` :
@@ -1173,7 +1181,8 @@ async function testZigbee(button, port, test_id) {
         const stage = result.details?.stage;
         text('zigbee-error', stage === 'write_reset' ? `Roost opened ${port}, but Windows didn’t report a complete reset write.` :
           stage === 'read_reply' ? `Windows reported a serial read error on ${port}.` :
-          stage === 'unexpected_reply' ? `Roost received serial data on ${port}, but not the expected Zigbee reset acknowledgement.` :
+          ['reset_ack','version_write','version_read','version_unconfirmed'].includes(stage) ? `Radio detected on ${port}, but two-way communication was not verified.` :
+          stage === 'unexpected_reply' ? `Roost received serial data on ${port}, but not a compatible Zigbee reset acknowledgement.` :
           stage === 'no_bytes' ? `Roost got no serial bytes back on ${port} before the test ended.` :
           'Roost couldn’t confirm the result of the Windows test. No test was retried automatically.');
         break;
