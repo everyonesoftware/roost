@@ -4,6 +4,7 @@ import { promisify } from 'node:util';
 
 export const zigbeeCoordinatorsPath = '/api/v1/settings/zigbee/coordinators';
 export const zigbeeTestPath = '/api/v1/settings/zigbee/test-connection';
+export const zigbeeNetworkPath = '/api/v1/settings/zigbee/check-network';
 const model = 'Nortek HUSBZB-1';
 const maxCoordinators = 32;
 const zigbeeInstance = /^USB\\VID_10C4&PID_8A2A&MI_01\\[^\\]+$/i;
@@ -14,7 +15,9 @@ const probeOutcomes = {
   get_settings:'port_unavailable', set_settings:'port_unavailable', set_timeouts:'port_unavailable', clear_input:'port_unavailable',
   write_reset:'no_response', read_reply:'no_response', no_bytes:'no_response', unexpected_reply:'no_response',
   reset_ack:'no_response', version_write:'no_response', version_read:'no_response', version_unconfirmed:'no_response',
-  version_verified:'responded', worker_timeout:undefined, worker_failed:undefined,
+  version_verified:'responded', network_checked:'responded', network_unsupported:'no_response',
+  network_write:'no_response', network_read:'no_response', network_unconfirmed:'no_response', network_rejected:'no_response', network_ack:'no_response',
+  worker_timeout:undefined, worker_failed:undefined,
 } as const;
 type ProbeStage = keyof typeof probeOutcomes;
 export type ZigbeeProbe = {
@@ -32,14 +35,18 @@ export type ZigbeeProbe = {
   ezsp_version?: number;
   stack_version?: number;
   version_bytes_read?: number;
+  network_bytes_read?: number;
+  network_state?: 'saved' | 'none' | 'unknown';
 };
-export type ZigbeeTest = (target: ZigbeeTarget) => Promise<ZigbeeProbe>;
+export type ZigbeeTest = (target: ZigbeeTarget, checkNetwork?: boolean) => Promise<ZigbeeProbe>;
 
-export function zigbeeTestReport(port: string, result: ZigbeeProbe) {
+export function zigbeeTestReport(port: string, result: ZigbeeProbe, checkNetwork: boolean) {
   const {stage, elapsed_ms, win32_error, bytes_written, bytes_read, first_byte_ms,
-    rejected_frames, read_limit, ash_frame, ash_version, ash_code, ezsp_version, stack_version, version_bytes_read} = result;
+    rejected_frames, read_limit, ash_frame, ash_version, ash_code, ezsp_version, stack_version, version_bytes_read, network_bytes_read} = result;
   return {port,outcome:probeOutcomes[stage],details:{stage,elapsed_ms,win32_error,bytes_written,bytes_read,
-    first_byte_ms,rejected_frames,read_limit,ash_frame,ash_version,ash_code,ezsp_version,stack_version,version_bytes_read}};
+    first_byte_ms,rejected_frames,read_limit,ash_frame,ash_version,ash_code,ezsp_version,stack_version,version_bytes_read,
+    ...(checkNetwork && {network_bytes_read,network_state: stage === 'network_checked' && ezsp_version === 4 &&
+      (result.network_state === 'saved' || result.network_state === 'none') ? result.network_state : 'unknown'})}};
 }
 export type ZigbeeDiscovery = () => Promise<{
   supported: boolean;
@@ -135,23 +142,23 @@ public static class RoostSerialInventory {
   }
 
   public sealed class Report {
-    public string stage, read_limit, ash_frame;
+    public string stage, read_limit, ash_frame, network_state;
     public long elapsed_ms;
-    public int? win32_error, bytes_read, first_byte_ms, rejected_frames, ash_version, ash_code, ezsp_version, stack_version, version_bytes_read;
+    public int? win32_error, bytes_read, first_byte_ms, rejected_frames, ash_version, ash_code, ezsp_version, stack_version, version_bytes_read, network_bytes_read;
     public uint? bytes_written;
 
     public void WindowsFailure() { win32_error = Marshal.GetLastWin32Error(); }
   }
 
-  public static Report Probe(string instance, string port) {
+  public static Report Probe(string instance, string port, bool checkNetwork) {
     var elapsed = Stopwatch.StartNew();
     var report = new Report { stage = "check_port" };
-    try { Probe(instance, port, report); }
+    try { Probe(instance, port, report, checkNetwork); }
     finally { report.elapsed_ms = elapsed.ElapsedMilliseconds; }
     return report;
   }
 
-  private static void Probe(string instance, string port, Report report) {
+  private static void Probe(string instance, string port, Report report, bool checkNetwork) {
     if (!String.Equals(ReadPortName(instance), port, StringComparison.OrdinalIgnoreCase)) return;
     // COM numbers can collide. Open this devnode's active Windows interface,
     // not its COM alias. Request no sharing and never reopen.
@@ -182,7 +189,7 @@ public static class RoostSerialInventory {
       if (!SetCommTimeouts(handle, ref timeouts)) { report.WindowsFailure(); return; }
       report.stage = "clear_input";
       if (!PurgeComm(handle, 8)) { report.WindowsFailure(); return; }
-      // Start ASH, then ask only for the firmware's EZSP version.
+      // Start ASH and verify the firmware version before any optional network check.
       byte[] reset = { 0x1A, 0xC0, 0x38, 0xBC, 0x7E };
       uint written;
       report.stage = "write_reset";
@@ -202,7 +209,7 @@ public static class RoostSerialInventory {
         bool sent = WriteFile(handle, data, (uint)data.Length, out written, IntPtr.Zero);
         if (!sent) report.WindowsFailure();
         return sent && written == data.Length;
-      }, report, new Random().Next(1, 256));
+      }, report, new Random().Next(1, 256), checkNetwork);
     }
   }
 
@@ -253,7 +260,7 @@ public static class RoostSerialInventory {
     stream.WriteByte(b);
   }
 
-  private static void ConfirmVersion(Func<int> next, Func<byte[],bool> write, Report report, int sequence) {
+  private static void ConfirmVersion(Func<int> next, Func<byte[],bool> write, Report report, int sequence, bool checkNetwork) {
     if (report.stage != "reset_ack") return;
     // Legacy EZSP version request (frame ID 0), sequence-bound to this attempt.
     byte[] request = { 0, (byte)sequence, 0, 0, 4 };
@@ -261,27 +268,41 @@ public static class RoostSerialInventory {
     report.stage = "version_write";
     if (!write(Encode(request))) return;
     ReadReply(next, report, sequence);
-    if (report.stage == "version_verified") {
-      // End the one-exchange ASH session with ACK 1. No other EZSP is sent.
-      // The reply already proves communication even if this final ACK fails.
-      write(Encode(new byte[] {0x81}));
-    }
+    if (report.stage != "version_verified") return;
+    bool acknowledged = write(Encode(new byte[] {0x81}));
+    if (!checkNetwork) return;
+    if (report.ezsp_version != 4) { report.stage = "network_unsupported"; return; }
+    if (!acknowledged) { report.stage = "network_ack"; return; }
+    report.stage = "network_write";
+    int networkSequence = (sequence + 1) & 0xFF;
+    // EZSP v4 networkInitExtended (0x70), zero options: only resume saved
+    // settings; no orphan scan, rejoin request, network formation or permit-join.
+    byte[] requestNetwork = { 0x11, (byte)networkSequence, 0, 0x70, 0, 0 };
+    Randomize(requestNetwork, requestNetwork.Length);
+    if (!write(Encode(requestNetwork))) return;
+    ReadReply(next, report, networkSequence, write);
   }
 
-  public static Report InspectVersion(Stream stream, Stream sent, int sequence) {
+  public static Report InspectVersion(Stream stream, Stream sent, int sequence, bool checkNetwork, bool failVersionAck) {
     var report = InspectReply(stream);
-    ConfirmVersion(stream.ReadByte, frame => { sent.Write(frame, 0, frame.Length); return true; }, report, sequence);
+    ConfirmVersion(stream.ReadByte, frame => {
+      sent.Write(frame, 0, frame.Length);
+      return !failVersionAck || frame[0] != 0x81;
+    }, report, sequence, checkNetwork);
     return report;
   }
 
-  private static void ReadReply(Func<int> next, Report report, int sequence = -1) {
+  private static void ReadReply(Func<int> next, Report report, int sequence = -1, Func<byte[],bool> sendAck = null) {
     var elapsed = Stopwatch.StartNew();
     int count = 0, attempts = 0;
     bool version = sequence >= 0;
+    bool network = sendAck != null;
+    int receiveSequence = 1; // The successfully acknowledged Version response was DATA frame 0.
     int deadline = version ? 1500 : 2800;
-    var frame = new byte[version ? 10 : 5];
-    report.stage = version ? "version_read" : "read_reply";
-    if (version) report.version_bytes_read = 0;
+    var frame = new byte[network ? 131 : version ? 10 : 5]; // ASH allows up to 128 DATA bytes.
+    report.stage = network ? "network_read" : version ? "version_read" : "read_reply";
+    if (network) report.network_bytes_read = 0;
+    else if (version) report.version_bytes_read = 0;
     else report.bytes_read = report.rejected_frames = 0;
     bool escaping = false, invalid = false;
     for (; attempts < 512 && elapsed.ElapsedMilliseconds < deadline; attempts++) {
@@ -291,13 +312,35 @@ public static class RoostSerialInventory {
         if (report.win32_error.HasValue) return;
         break; // End of an in-memory fixture; live idle reads return -2.
       }
-      if (version) report.version_bytes_read++;
+      if (network) report.network_bytes_read++;
+      else if (version) report.version_bytes_read++;
       else {
         report.bytes_read++;
         if (!report.first_byte_ms.HasValue) report.first_byte_ms = (int)elapsed.ElapsedMilliseconds;
       }
       if (b == 0x7E || b == 0x1A) {
-        if (version && b == 0x7E && !escaping && !invalid && count == frame.Length &&
+        if (network && b == 0x7E && !escaping && !invalid && count >= 6 &&
+            (frame[0] & 0x80) == 0 && HasCrc(frame, count)) {
+          int remoteAck = frame[0] & 7;
+          int remoteFrame = frame[0] >> 4;
+          // Advance the ASH transport independently of the EZSP exchange. A callback
+          // can arrive before the command reply and must never decide network state.
+          if ((remoteAck == 1 || remoteAck == 2) && remoteFrame == receiveSequence) {
+            receiveSequence = (receiveSequence + 1) & 7;
+            Randomize(frame, count - 2);
+            bool matches = remoteAck == 2 && count == 7 && frame[1] == sequence && (frame[2] & 0xFB) == 0x80;
+            if (matches && (frame[3] == 0x70 || frame[3] == 0x58)) {
+              report.network_state = frame[3] == 0x58 ? "unknown" : frame[4] == 0 ? "saved" : frame[4] == 0x93 ? "none" : "unknown";
+              report.stage = frame[3] == 0x58 ? "network_rejected" : report.network_state == "unknown" ? "network_unconfirmed" : "network_checked";
+              sendAck(Encode(new byte[] {(byte)(0x80 | receiveSequence)}));
+              return;
+            }
+            if (!sendAck(Encode(new byte[] {(byte)(0x80 | receiveSequence)}))) { report.stage = "network_ack"; return; }
+          } else if ((remoteAck == 1 || remoteAck == 2) && (frame[0] & 8) != 0 && remoteFrame == ((receiveSequence + 7) & 7)) {
+            if (!sendAck(Encode(new byte[] {(byte)(0x80 | receiveSequence)}))) { report.stage = "network_ack"; return; }
+          }
+        }
+        if (!network && version && b == 0x7E && !escaping && !invalid && count == frame.Length &&
             (frame[0] & 0xF7) == 1 && HasCrc(frame, count)) {
           Randomize(frame, count - 2);
           // Only callback-pending (bit 2) may accompany this synchronous legacy response.
@@ -337,7 +380,7 @@ public static class RoostSerialInventory {
       else frame[count++] = (byte)b;
     }
     if (!version && (count != 0 || escaping || invalid)) report.rejected_frames++;
-    report.stage = version ? "version_unconfirmed" : report.bytes_read == 0 ? "no_bytes" : "unexpected_reply";
+    report.stage = network ? "network_unconfirmed" : version ? "version_unconfirmed" : report.bytes_read == 0 ? "no_bytes" : "unexpected_reply";
     if (attempts == 512) report.read_limit = "attempts";
     else if (elapsed.ElapsedMilliseconds >= deadline) report.read_limit = "deadline";
   }
@@ -361,12 +404,12 @@ $devices = @(PnpDevice\Get-PnpDevice -PresentOnly | Where-Object {
 ConvertTo-Json -InputObject $devices -Compress
 `;
 
-// The explicit test can restart the Zigbee NCP. Only EZSP version is queried.
+// Keep connection testing and the opt-in saved-network resume separate.
 const testCommand = zigbeeWindowsSupport + String.raw`
 $id = $env:ROOST_ZIGBEE_INSTANCE
 $port = $env:ROOST_ZIGBEE_PORT
 if ($id -notmatch '^USB\\VID_10C4&PID_8A2A&MI_01\\[^\\]+$' -or $port -cnotmatch '^COM[1-9][0-9]{0,4}$') { throw 'Invalid Zigbee target' }
-ConvertTo-Json -Compress -InputObject ([RoostSerialInventory]::Probe($id, $port))
+ConvertTo-Json -Compress -InputObject ([RoostSerialInventory]::Probe($id, $port, ($env:ROOST_ZIGBEE_NETWORK -ceq 'check')))
 `;
 
 export async function runZigbeeWindows(command: string, env?: Record<string, string>): Promise<string> {
@@ -389,24 +432,26 @@ async function windowsInventory(): Promise<unknown> {
   return JSON.parse(await runZigbeeWindows(inventoryCommand));
 }
 
-export const testZigbeeConnection: ZigbeeTest = async ({port, instanceId}) => {
+export const testZigbeeConnection: ZigbeeTest = async ({port, instanceId}, checkNetwork = false) => {
   const start = performance.now();
   const elapsed = () => Math.round(performance.now() - start);
   if (process.platform !== 'win32' || !zigbeeInstance.test(instanceId) || !comPort.test(port)) return {stage:'check_port',elapsed_ms:elapsed()};
   try {
-    const report = JSON.parse(await runZigbeeWindows(testCommand,{ROOST_ZIGBEE_PORT:port, ROOST_ZIGBEE_INSTANCE:instanceId}));
+    const report = JSON.parse(await runZigbeeWindows(testCommand,{ROOST_ZIGBEE_PORT:port, ROOST_ZIGBEE_INSTANCE:instanceId,
+      ROOST_ZIGBEE_NETWORK:checkNetwork ? 'check' : 'skip'}));
     if (!report || typeof report.stage !== 'string' || !Object.hasOwn(probeOutcomes,report.stage) ||
         !Number.isSafeInteger(report.elapsed_ms) || report.elapsed_ms < 0) throw new Error('Invalid Zigbee test response');
     // Forward only bounded numerical counters and known status labels, never worker output or exceptions.
     const result: ZigbeeProbe = {stage:report.stage,elapsed_ms:report.elapsed_ms};
     const limits = {win32_error:0x7fffffff,bytes_written:5,bytes_read:512,first_byte_ms:7000,rejected_frames:512,ash_version:255,ash_code:255,
-      ezsp_version:255,stack_version:65535,version_bytes_read:512} as const;
+      ezsp_version:255,stack_version:65535,version_bytes_read:512,network_bytes_read:512} as const;
     for (const field of Object.keys(limits) as (keyof typeof limits)[]) {
       const value = report[field];
       if (Number.isSafeInteger(value) && value >= 0 && value <= limits[field]) result[field] = value;
     }
     if (report.read_limit === 'attempts' || report.read_limit === 'deadline') result.read_limit = report.read_limit;
     if (report.ash_frame === 'RSTACK' || report.ash_frame === 'ERROR') result.ash_frame = report.ash_frame;
+    if (checkNetwork && (report.network_state === 'saved' || report.network_state === 'none')) result.network_state = report.network_state;
     return result;
   } catch (error) {
     return {stage:typeof error === 'object' && error !== null && 'killed' in error && error.killed === true ? 'worker_timeout' : 'worker_failed', elapsed_ms:elapsed()};

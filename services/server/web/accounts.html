@@ -66,7 +66,7 @@
       <section id="zigbee-coordinators" class="panel narrow" aria-labelledby="zigbee-title" hidden>
         <div class="sidehead"><h2 id="zigbee-title">Zigbee coordinator</h2><button id="scan-zigbee" type="button" class="soft">Scan for coordinators</button></div>
         <div class="settingsbody">
-          <p class="muted">Scan for a Nortek HUSBZB-1 plugged into the Windows computer running Roost. <strong>Test connection</strong> restarts the Zigbee radio to check for a reply. If it already serves a network, that network may be interrupted until its controller reconnects. The test doesn’t erase settings, pair devices, or touch Z-Wave.</p>
+          <p class="muted">Scan for a Nortek HUSBZB-1 plugged into the Windows computer running Roost. <strong>Test connection</strong> checks for a radio reply. <strong>Check saved network</strong> also asks the radio to resume any saved network. Both request a Zigbee restart, which may interrupt an existing network until its controller reconnects. Neither erases settings, pairs devices, or touches Z-Wave.</p>
           <p id="zigbee-status" class="muted" role="status"></p>
           <p id="zigbee-error" class="error" role="alert"></p>
           <ul id="zigbee-results" class="account-list" aria-label="Detected Zigbee coordinators" hidden></ul>

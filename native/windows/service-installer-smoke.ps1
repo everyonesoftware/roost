@@ -629,10 +629,11 @@ await createOwnerInBrowser(f.browser, f.profile, f.origin, f.grant, f.credential
     if ($zigbee.supported -ne $true -or $zigbee.coordinators -isnot [array] -or $zigbee.coordinators.Count -ne 0) {
         throw 'Installed service did not report an empty Windows Zigbee inventory on the disposable runner.'
     }
-    $zigbeeTestPath = '/api/v1/settings/zigbee/test-connection'
     $staleZigbee = @{ test_id = '00000000-0000-4000-8000-000000000000' }
-    [void](Invoke-Api $zigbeeTestPath 401 $staleZigbee)
-    [void](Invoke-Api $zigbeeTestPath 409 $staleZigbee @{ Authorization = 'Bearer ' + $priorToken })
+    foreach ($zigbeeTestPath in @('/api/v1/settings/zigbee/test-connection', '/api/v1/settings/zigbee/check-network')) {
+        [void](Invoke-Api $zigbeeTestPath 401 $staleZigbee)
+        [void](Invoke-Api $zigbeeTestPath 409 $staleZigbee @{ Authorization = 'Bearer ' + $priorToken })
+    }
     Record 'Owner-only Zigbee inventory ran under the installed Windows service account.'
     Assert-UninstallCacheRetired $rollbackLauncher
     Invoke-InstalledAppsUninstall

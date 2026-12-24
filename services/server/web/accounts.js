@@ -71,7 +71,7 @@ async function api(path, method = 'GET', body, context = profile?.browser_sessio
   if (!response.ok) throw Object.assign(new Error(data?.error || 'Request failed.'), {
     status:response.status, hasServerError:typeof data?.error === 'string',
     ...(path === 'integrations/mysa/import' && {unconfirmed:data?.unconfirmed}),
-    ...(path === 'settings/zigbee/test-connection' && {zigbeeReport:data}),
+    ...(['settings/zigbee/test-connection','settings/zigbee/check-network'].includes(path) && {zigbeeReport:data}),
   });
   if (!data) throw new Error('The server returned an invalid response.');
   if (!rememberSignIn && ((path === 'auth/setup' && method === 'POST') || path === 'auth/sign-in')) {
@@ -1058,6 +1058,13 @@ const zigbeeStages = {
   version_read: 'Windows reported a read error during EZSP version verification',
   version_unconfirmed: 'No matching EZSP version response',
   version_verified: 'Verified a matching EZSP version response',
+  network_checked: 'Received a matching saved-network status',
+  network_unsupported: 'Saved-network check supports EZSP protocol version 4 only',
+  network_write: 'Could not complete the saved-network request write',
+  network_read: 'Windows reported a read error during the saved-network check',
+  network_unconfirmed: 'No conclusive saved-network status',
+  network_rejected: 'The radio rejected the saved-network command',
+  network_ack: 'Could not acknowledge serial data during the saved-network check',
   worker_timeout: 'Windows test process timed out',
   worker_failed: 'Windows test process failed or returned no usable report',
 };
@@ -1068,7 +1075,8 @@ function renderZigbeeReport(port, detail) {
     `Roost: ${buildVersion}`,
     `Coordinator: Nortek HUSBZB-1 (Zigbee only, ${port})`,
     'Requested serial settings: 57600 baud, 8N1, XON/XOFF',
-    'Test: ASH reset, then a read-only EZSP version query if the radio responds',
+    detail.network_state ? 'Check saved network: ASH reset, EZSP version query, then a saved-network resume request if EZSP v4 is confirmed' :
+      'Test connection: ASH reset, then a read-only EZSP version query if the radio responds',
     `Result: ${zigbeeStages[detail.stage]} (${detail.stage})`,
   ];
   const add = (label, value, unit = '') => {
@@ -1079,6 +1087,8 @@ function renderZigbeeReport(port, detail) {
   add('Bytes written', detail.bytes_written, ' of 5');
   add('Bytes received', detail.bytes_read);
   add('Bytes received while checking EZSP version', detail.version_bytes_read);
+  add('Bytes received while checking saved network', detail.network_bytes_read);
+  if (['saved','none','unknown'].includes(detail.network_state)) lines.push(`Saved network: ${detail.network_state}`);
   add('First byte after read began', detail.first_byte_ms, ' ms');
   add('Rejected or incomplete frame candidates', detail.rejected_frames);
   if (detail.read_limit === 'deadline') lines.push('Read ended at the response deadline.');
@@ -1133,7 +1143,14 @@ async function scanZigbee() {
         button.textContent = 'Test connection';
         button.setAttribute('aria-label', `Test connection on ${port}`);
         button.addEventListener('click', () => testZigbee(button, port, test_id));
-        actions.append(button);
+        const network = document.createElement('button');
+        network.type = 'button';
+        network.className = 'soft';
+        network.dataset.checkZigbeeNetwork = '';
+        network.textContent = 'Check saved network';
+        network.setAttribute('aria-label', `Check saved network on ${port}`);
+        network.addEventListener('click', () => testZigbee(network, port, test_id, true));
+        actions.append(button, document.createTextNode(' '), network);
         row.append(actions);
       }
       el('zigbee-results').append(row);
@@ -1152,22 +1169,30 @@ async function scanZigbee() {
   }
 }
 
-async function testZigbee(button, port, test_id) {
+async function testZigbee(button, port, test_id, checkNetwork = false) {
   if (zigbeeScan || !owner() || button.dataset.stale === 'true' || el('zigbee-coordinators').hidden) return;
   const test = zigbeeScan = {};
   setZigbeeBusy(true);
   clearZigbeeReport();
   text('zigbee-error');
-  text('zigbee-status', `Testing the Zigbee radio on ${port}…`);
+  text('zigbee-status', checkNetwork ? `Checking for a saved Zigbee network on ${port}…` : `Testing the Zigbee radio on ${port}…`);
   const rescan = () => {
-    button.dataset.stale = 'true';
+    for (const action of button.parentElement.querySelectorAll('button')) action.dataset.stale = 'true';
     text('zigbee-error', 'That coordinator selection is no longer current. Scan again before testing.');
   };
   try {
-    const result = await api('settings/zigbee/test-connection', 'POST', {test_id});
+    const result = await api(checkNetwork ? 'settings/zigbee/check-network' : 'settings/zigbee/test-connection', 'POST', {test_id});
     if (test !== zigbeeScan) return;
     text('zigbee-status');
     if (result.port !== port) throw new Error('Unexpected Zigbee port');
+    if (checkNetwork && result.outcome !== 'changed') {
+      const state = result.details?.network_state;
+      if (result.outcome === 'responded' && state === 'saved') text('zigbee-status', `Saved Zigbee network found on ${port}. Roost didn’t create or replace a network.`);
+      else if (result.outcome === 'responded' && state === 'none') text('zigbee-status', `The radio on ${port} reported no saved Zigbee network. Network creation and pairing aren’t available yet.`);
+      else text('zigbee-error', `Roost couldn’t determine whether ${port} has a saved Zigbee network. No network was created.`);
+      renderZigbeeReport(port, result.details);
+      return;
+    }
     switch (result.outcome) {
       case 'responded': text('zigbee-status', `Two-way communication verified on ${port}. Pairing devices isn’t available yet.`); break;
       case 'port_unavailable': {

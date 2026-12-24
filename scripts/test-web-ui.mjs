@@ -36,6 +36,7 @@ test('Zigbee coordinator scan in Settings shows the host port and handles rescan
   const password = 'disposable Zigbee browser password';
   let server, scans = 0, release, releaseTest;
   const tested = [];
+  const networksChecked = [];
   const instanceId = 'USB\\VID_10C4&PID_8A2A&MI_01\\private-ui-fixture';
   try {
     server = await startServer({dbPath:join(scratch, 'private', 'roost.sqlite'), port:0, async zigbeeDiscovery() {
@@ -47,7 +48,12 @@ test('Zigbee coordinator scan in Settings shows the host port and handles rescan
         case 3: return {supported:true, coordinators:[]};
         default: return {supported:false, coordinators:[]};
       }
-    }, async zigbeeTest(target) {
+    }, async zigbeeTest(target, checkNetwork) {
+      if (checkNetwork) {
+        networksChecked.push(target);
+        if (networksChecked.length === 3) return {stage:'network_unconfirmed',elapsed_ms:2700,ezsp_version:4,network_bytes_read:0};
+        return {stage:'network_checked',elapsed_ms:1300,ezsp_version:4,network_state:networksChecked.length === 1 ? 'saved' : 'none',network_bytes_read:8};
+      }
       tested.push(target);
       if (tested.length === 1) {
         await new Promise(resolve => { releaseTest = resolve; });
@@ -109,6 +115,19 @@ test('Zigbee coordinator scan in Settings shows the host port and handles rescan
       await until('Worker timeout details surfaced from HTTP 503', () => evaluate('document.querySelector("#zigbee-report").value.includes("worker_timeout")'));
       assert.match(await evaluate('document.querySelector("#zigbee-error").textContent'), /No test will be retried automatically/);
       assert.equal(tested.length, 5);
+      assert.equal(networksChecked.length, 0, 'scan and connection test must not resume a network');
+      const network = '#zigbee-results [data-check-zigbee-network]';
+      await evaluate(`document.querySelector('${network}').focus()`);
+      await key('Enter', 13);
+      await until('Saved network found', () => evaluate('document.querySelector("#zigbee-status").textContent.includes("Saved Zigbee network found on COM7")'));
+      assert.equal(await evaluate(`document.activeElement.matches('${network}')`), true);
+      await key('Enter', 13);
+      await until('No saved network reported', () => evaluate('document.querySelector("#zigbee-status").textContent.includes("reported no saved Zigbee network")'));
+      await key('Enter', 13);
+      await until('Missing result does not mean empty', () => evaluate('document.querySelector("#zigbee-error").textContent.includes("couldn’t determine")'));
+      assert.match(await evaluate('document.querySelector("#zigbee-report").value'), /Saved network: unknown/);
+      assert.match(await evaluate('document.querySelector("#zigbee-report").value'), /Check saved network:.*resume request/);
+      assert.deepEqual(networksChecked, Array.from({length:3}, () => ({port:'COM7',instanceId})));
       await click('#scan-zigbee');
       await until('Zigbee scan failure', () => evaluate('document.querySelector("#zigbee-error").textContent.includes("Could not scan")'));
       assert.equal(await evaluate('document.querySelector("#zigbee-diagnostics").hidden && document.querySelector("#zigbee-report").value === ""'), true);

@@ -284,8 +284,10 @@ test('service starts the production listener, protects owner setup and preserves
     if (row.port !== null) assert.match(row.port,/^COM[1-9][0-9]{0,4}$/);
   }
   const staleZigbee = {test_id:'00000000-0000-4000-8000-000000000000'};
-  assert.equal((await first.call('/api/v1/settings/zigbee/test-connection',staleZigbee)).status,401);
-  assert.equal((await first.call('/api/v1/settings/zigbee/test-connection',staleZigbee,token)).status,409);
+  for (const path of ['/api/v1/settings/zigbee/test-connection','/api/v1/settings/zigbee/check-network']) {
+    assert.equal((await first.call(path,staleZigbee)).status,401);
+    assert.equal((await first.call(path,staleZigbee,token)).status,409);
+  }
   await assert.rejects(readFile(pendingFile), { code: 'ENOENT' });
   await assert.rejects(readFile(grantFile), { code: 'ENOENT' });
   assert.equal((await first.call(setupPath, claim)).status, 409);

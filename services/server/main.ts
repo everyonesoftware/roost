@@ -22,7 +22,7 @@ import { daikinHome } from './daikin-home.js';
 import { listenerPort } from './port.js';
 import { allowedUrls, allowedUrlsPath, configuredOrigins } from './origins.js';
 import { logsPath, operationalLogs, type RecordOperationalLog } from './operational-logs.js';
-import { createZigbeeDiscovery, testZigbeeConnection, zigbeeCoordinatorsPath, zigbeeTestPath, zigbeeTestReport, type ZigbeeDiscovery, type ZigbeeTarget, type ZigbeeTest } from './zigbee.js';
+import { createZigbeeDiscovery, testZigbeeConnection, zigbeeCoordinatorsPath, zigbeeNetworkPath, zigbeeTestPath, zigbeeTestReport, type ZigbeeDiscovery, type ZigbeeTarget, type ZigbeeTest } from './zigbee.js';
 import { Problem, json, jsonBody } from './http.js';
 
 const maxBody = 64 * 1024;
@@ -237,8 +237,9 @@ export async function startServer({dbPath,port,origins=[],kasaAdapter=createKasa
         if(!read) return Response.json({error:'Method not allowed'},{status:405,headers:{Allow:'GET, HEAD','Cache-Control':'no-store'}});
         return Response.json({entries:logs.list()},{headers:{'Cache-Control':'no-store'}});
       }
-      if(path===zigbeeCoordinatorsPath || path===zigbeeTestPath) {
+      if(path===zigbeeCoordinatorsPath || path===zigbeeTestPath || path===zigbeeNetworkPath) {
         const scan=path===zigbeeCoordinatorsPath;
+        const checkNetwork=path===zigbeeNetworkPath;
         const allowed=scan ? 'GET' : 'POST';
         if(session.role!=='owner') throw new Problem(403,'Only the owner can scan or test Zigbee coordinators');
         if(req.method!==allowed) return Response.json({error:'Method not allowed'},{status:405,headers:{Allow:allowed}});
@@ -266,8 +267,8 @@ export async function startServer({dbPath,port,origins=[],kasaAdapter=createKasa
           await guard();
           const target=zigbeeTargets.get(test_id);
           if(!target || performance.now()-zigbeeScannedAt>5*60_000) throw new Problem(409,'Scan for coordinators again before testing');
-          const result=await zigbeeTest(target).catch(()=>{throw new Problem(503,'Could not complete the Zigbee coordinator test');});
-          const report=zigbeeTestReport(target.port,result);
+          const result=await zigbeeTest(target,checkNetwork).catch(()=>{throw new Problem(503,'Could not complete the Zigbee coordinator test');});
+          const report=zigbeeTestReport(target.port,result,checkNetwork);
           if(report.outcome==='changed') zigbeeTargets.delete(test_id);
           await guard();
           if(!report.outcome) return json({error:'Could not complete the Zigbee coordinator test',port:report.port,details:report.details},503);
