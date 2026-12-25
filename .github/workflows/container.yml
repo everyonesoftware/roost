@@ -30,7 +30,7 @@ jobs:
   windows-release:
     needs: test
     if: github.event_name == 'push' && github.ref == 'refs/heads/main' && github.repository == 'everyonesoftware/roost'
-    uses: everyonesoftware/workflows-common/.github/workflows/release-v1.yml@61b0b54be7fd5a7bc776775bf74c7f50c70c1c89
+    uses: everyonesoftware/workflows-common/.github/workflows/release-v1.yml@8ad2955023e9a4159076cf99f9ccdcad2a7ae4af
     permissions:
       contents: write
       packages: read
