@@ -32,7 +32,7 @@ test('service browser offers local tray setup but tells remote visitors to finis
   ]) {
     const nodes = new Map();
     const getElementById = id => {
-      if (!nodes.has(id)) nodes.set(id, { addEventListener() {}, reset() {}, replaceChildren() {}, removeAttribute() {} });
+      if (!nodes.has(id)) nodes.set(id, { addEventListener() {}, reset() {}, replaceChildren() {}, removeAttribute() {}, close() { this.open = false; } });
       return nodes.get(id);
     };
     const elements = { password: {}, setup_code: { remove() { delete elements.setup_code; } } };

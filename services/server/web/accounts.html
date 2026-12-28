@@ -24,6 +24,9 @@
   <symbol id="i-close" viewBox="0 0 24 24"><path d="m6 6 12 12M18 6 6 18"/></symbol>
   <symbol id="i-more" viewBox="0 0 24 24"><circle cx="5" cy="12" r="1"/><circle cx="12" cy="12" r="1"/><circle cx="19" cy="12" r="1"/></symbol>
   <symbol id="i-next" viewBox="0 0 24 24"><path d="m9 5 7 7-7 7"/></symbol>
+  <symbol id="i-check" viewBox="0 0 24 24"><path d="m5 12 4 4 10-10"/></symbol>
+  <symbol id="i-clock" viewBox="0 0 24 24"><circle cx="12" cy="12" r="8.5"/><path d="M12 7.5v5l3 1.5"/></symbol>
+  <symbol id="i-sun" viewBox="0 0 24 24"><path d="M3 17h18M6 21h12M7 14a5 5 0 0 1 10 0m-5-12v4M4 7l2 2m14-2-2 2"/></symbol>
   <symbol id="i-bulb" viewBox="0 0 24 24"><path d="M9 18h6m-5 3h4M9 15c0-2-4-3-4-7a7 7 0 0 1 14 0c0 4-4 5-4 7z"/></symbol>
   <symbol id="i-tree" viewBox="0 0 24 24"><path d="m12 2-5 7h3l-5 6h4l-4 4h14l-4-4h4l-5-6h3zM12 19v3"/></symbol>
 </defs></svg>
@@ -63,6 +66,37 @@
   <main id="main" tabindex="0">
     <div class="main-content">
       <div id="view"></div>
+      <dialog id="automation-chooser" aria-labelledby="automation-chooser-title">
+        <div class="dlghead"><h2 id="automation-chooser-title">New automation</h2><button class="ghost icon" type="button" data-close-automation-chooser aria-label="Close"><svg aria-hidden="true"><use href="#i-close"/></svg></button></div>
+        <div class="dlgbody automation-choices">
+          <button class="automation-choice" type="button" data-choose-schedule autofocus><span class="symbol"><svg aria-hidden="true"><use href="#i-clock"/></svg></span><span><strong>Scheduled actions</strong><small>Turn a device on or off at set times or solar events.</small></span><svg aria-hidden="true"><use href="#i-next"/></svg></button>
+          <button class="automation-choice" type="button" data-choose-sync><span class="symbol"><svg aria-hidden="true"><use href="#i-sync"/></svg></span><span><strong>Sync devices</strong><small>Keep two or more devices in the same on or off state.</small></span><svg aria-hidden="true"><use href="#i-next"/></svg></button>
+        </div>
+      </dialog>
+      <dialog id="schedule-location" aria-labelledby="schedule-location-title">
+        <div class="dlghead"><h2 id="schedule-location-title" tabindex="-1">Home location</h2><button class="ghost icon" type="button" data-close-schedule-location aria-label="Close"><svg aria-hidden="true"><use href="#i-close"/></svg></button></div>
+        <form id="schedule-location-form" method="post">
+          <div class="dlgbody">
+            <p class="muted">Set your home time zone for clock schedules. Add a location to calculate sun events locally.</p>
+            <p id="schedule-location-loading" class="muted" role="status" hidden>Loading home location…</p>
+            <fieldset id="schedule-location-fields">
+              <label>Time zone<input name="time_zone" placeholder="America/Los_Angeles" required maxlength="128" autocomplete="off" autocapitalize="none" spellcheck="false" aria-describedby="schedule-zone-help"></label>
+              <p id="schedule-zone-help" class="muted">Use a named time zone, such as America/Los_Angeles or Europe/London.</p>
+              <label class="schedule-location-mode"><input type="checkbox" name="include_location"> Use sun events</label>
+              <div id="schedule-coordinates" hidden>
+                <label>Location name<input name="name" maxlength="64" autocomplete="off"></label>
+                <div class="schedule-coordinate-fields"><label>Latitude<input name="latitude" type="number" step="any" min="-90" max="90" inputmode="decimal"></label><label>Longitude<input name="longitude" type="number" step="any" min="-180" max="180" inputmode="decimal"></label></div>
+              </div>
+            </fieldset>
+            <p id="schedule-location-error" class="error" role="alert"></p>
+          </div>
+          <div class="automation-footer">
+            <button class="soft" type="button" data-close-schedule-location>Cancel</button>
+            <button class="primary" type="submit" data-save-schedule-location>Save home location</button>
+            <button class="primary" type="button" data-check-schedule-location hidden>Check again</button>
+          </div>
+        </form>
+      </dialog>
       <section id="zigbee-coordinators" class="panel narrow" aria-labelledby="zigbee-title" hidden>
         <div class="sidehead"><h2 id="zigbee-title">Zigbee coordinator</h2><button id="scan-zigbee" type="button" class="soft">Scan for coordinators</button></div>
         <div class="settingsbody">

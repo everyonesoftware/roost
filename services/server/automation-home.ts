@@ -228,6 +228,26 @@ export function automationHome(db: DatabaseSync, options: Options) {
     } finally { busy.delete(rule.id); }
   }
 
+  async function setPower(id: string, on: boolean, authorize: Guard) {
+    await authorize();
+    guard();
+    const rule = list().find(item => item.virtual_device_id === id || (item.enabled && item.device_ids.includes(id)));
+    if (rule) return track(control(rule,id,on,authorize));
+    const device = eligible(id);
+    if (!device) throw new Problem(404, 'Device not found');
+    if (standalone.has(id)) throw new Problem(409, 'A device operation is already in progress');
+    standalone.add(id);
+    const check = operationGuard(authorize);
+    try { return await track(options.operate(device,on,check).then(value => json(value))); }
+    finally { standalone.delete(id); }
+  }
+
+  async function scheduledPower(id: string, on: boolean, authorize: Guard) {
+    if (!eligible(id)) throw new Problem(404, 'Device not found');
+    const response = await setPower(id,on,authorize);
+    return response.json();
+  }
+
   async function route(req: Request, pathname: string, session: Session, recheck: () => Promise<Session>) {
     const detail = /^\/api\/v1\/automations\/(sync\.[a-f0-9-]{36})$/.exec(pathname);
     const authorize: Guard = async () => {
@@ -282,17 +302,8 @@ export function automationHome(db: DatabaseSync, options: Options) {
     } else if (match[2] || req.method !== 'PATCH' || !eligible(id)) return null;
     const {on} = await jsonBody(req, ['on']);
     if (typeof on !== 'boolean') throw new Problem(422, 'Use a boolean power setting');
-    await authorize();
-    guard();
-    const rule = list().find(item => item.virtual_device_id === id || (item.enabled && item.device_ids.includes(id)));
-    if (rule) return track(control(rule,id,on,authorize));
-    const device = eligible(id);
-    if (!device) throw new Problem(404, 'Device not found');
-    if (standalone.has(id)) throw new Problem(409, 'A device operation is already in progress');
-    standalone.add(id);
-    const check = operationGuard(authorize);
-    try { return await track(options.operate(device,on,check).then(value => json(value))); }
-    finally { standalone.delete(id); }
+    return setPower(id,on,authorize);
   }
-  return {route, stop, virtualDevices, invalidate, poll, pruneDevice, changeVirtualDevice};
+  return {route, stop, virtualDevices, invalidate, poll, pruneDevice, changeVirtualDevice, scheduledPower,
+    isScheduleTarget:(id: string) => !!eligible(id)};
 }

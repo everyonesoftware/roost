@@ -1452,6 +1452,7 @@ test('Automations editor preserves fuzzy-filtered selections and verifies writes
       await signIn();
       await click('[data-page=automations]');
       await click('[data-new-automation][aria-disabled=false]');
+      await click('[data-choose-sync]:enabled');
       await text('Sync devices');
       assert.equal(await evaluate('document.activeElement.textContent'), 'Sync devices');
       assert.equal(await evaluate('location.hash'), '#/automations/new');
@@ -1600,6 +1601,7 @@ test('compiled Roost creates device sync and confirms virtual power in Chromium'
       await click('[data-page=automations]');
       await text('No automations yet');
       await click('[data-new-automation][aria-disabled=false]');
+      await click('[data-choose-sync]:enabled');
       for (const id of device_ids) await click(`[name=devices][value="${id}"]`);
       await click('#create-virtual');
       await evaluate(`(() => { const input = document.querySelector('#virtual-name'); input.focus(); input.value='All fixture switches'; input.dispatchEvent(new Event('input', {bubbles:true})); })()`);

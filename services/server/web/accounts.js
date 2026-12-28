@@ -32,6 +32,16 @@ let automationEditor = null;
 let automationDraft = null;
 let automationPending = null;
 let automationError = '';
+let schedules = null;
+let schedulesLoading = false;
+let scheduleEditor = null;
+let scheduleDraft = null;
+let schedulePending = null;
+let scheduleError = '';
+let scheduleLocation = null;
+let scheduleReadZone = null;
+let scheduleLocationDialog = null;
+let scheduleReturnId = null;
 let accountListLoaded = false;
 let accountLoading = false;
 let urlsBusy = false;
@@ -53,7 +63,7 @@ const icon = name => `<svg aria-hidden="true"><use href="#i-${name}"/></svg>`;
 const count = (n, label) => `${n} ${label}${n === 1 ? '' : 's'}`;
 const message = e => e.message || 'Request failed.';
 
-async function api(path, method = 'GET', body, context = profile?.browser_session) {
+async function api(path, method = 'GET', body, context = profile?.browser_session, includeHeaders = false) {
   const headers = {};
   if (rememberSignIn) {
     headers['X-Roost-Browser'] = '1';
@@ -78,7 +88,7 @@ async function api(path, method = 'GET', body, context = profile?.browser_sessio
     session = response.headers.get('X-Roost-Session') || '';
     if (!session) throw new Error('The server did not issue a session.');
   }
-  return data;
+  return includeHeaders ? {data, headers:response.headers} : data;
 }
 
 function saveSignOut(context) {
@@ -110,6 +120,12 @@ function resetView() {
   automationEditor = null;
   automationLoading = false;
   automationError = '';
+  schedules = scheduleEditor = scheduleDraft = schedulePending = scheduleLocation = scheduleReadZone = scheduleLocationDialog = scheduleReturnId = null;
+  schedulesLoading = false;
+  scheduleError = '';
+  el('automation-chooser').close();
+  el('schedule-location').close();
+  el('schedule-location-form').reset();
   accountListLoaded = accountLoading = homeLoading = false;
   page = 'home'; tab = 'integrations';
   deviceDetail = null;
@@ -389,6 +405,7 @@ async function loadHome(focus = false) {
   render();
   if (deviceDetail && hasDeviceDetail(devices?.find(row => row.id === deviceDetail.id))) loadDeviceHistory();
   if (page === 'automations' && !automations) loadAutomations();
+  if (page === 'automations' && !schedules) loadSchedules();
 }
 
 const virtualIsPaused = (device, rules = automations) => rules?.some(rule => rule.virtual_device_id === device.id && !rule.enabled) ?? false;
@@ -633,6 +650,7 @@ function automationRows() {
 const automationNotice = '<div class="automation-notice"><p id="automation-status" class="muted" role="status"></p><p id="automation-error" class="error" role="alert"></p><div class="automation-actions"><button class="soft" type="button" data-check-automation hidden>Check again</button><button class="soft" type="button" data-dismiss-automation hidden>Close without confirmation</button></div></div>';
 
 function renderAutomations() {
+  if (scheduleEditor !== null) return renderScheduleEditor();
   if (automationEditor !== null && !automationDraft && !automationLoading && !homeLoading && !mutation && !automationPending && automations && devices) {
     const rule = automations.find(row => row.id === automationEditor);
     if (rule || automationEditor === '') automationDraft = makeAutomationDraft(rule);
@@ -645,12 +663,15 @@ function renderAutomations() {
         !devices ? `<p class="muted">Could not load devices.</p>${retryHome}` :
         !automationPending ? '<p class="muted">This automation is unavailable.</p>' : ''}${automationNotice}`;
   } else if (automationEditor === null) {
-    const locked = !automations || automationLoading || !devices || homeLoading || !!automationPending || !!mutation;
+    const locked = (!automations && !schedules) || !devices || homeLoading || !!automationPending || !!mutation;
+    const rows = `${scheduleRows()}${automations ? automationRows() : ''}`;
     view.innerHTML = `<section class="automations"><div class="pagehead"><div><h1 tabindex="-1">Automations</h1><p>Set up what Roost should do when something changes.</p></div>${owner() ? `<button class="primary" type="button" data-new-automation aria-disabled="${locked}">${icon('plus')}New automation</button>` : ''}</div>${
-      automationLoading ? '<p class="muted" role="status">Loading automations…</p>' : !automations ? '<button class="soft" type="button" data-retry-automations>Retry</button>' :
-      automations.length ? `<div class="panel automation-list">${automationRows()}</div>` :
-      `<div class="panel blank"><h2>No automations yet</h2>${owner() ? '<p class="muted">Create an automation to keep devices in sync.</p>' : ''}</div>`
-    }${automationNotice}</section>`;
+      rows ? `<div class="panel automation-list">${rows}</div>` :
+      schedules && automations ? `<div class="panel blank"><h2>No automations yet</h2></div>` : ''
+    }${automationLoading ? '<p class="muted" role="status">Loading sync automations…</p>' : !automations ? '<button class="soft" type="button" data-retry-automations>Retry sync automations</button>' : ''}${
+      schedulesLoading ? '<p class="muted" role="status">Loading scheduled actions…</p>' : !schedules ? '<button class="soft" type="button" data-retry-schedules>Retry scheduled actions</button>' : ''
+    }${automationNotice}${scheduleNotice}</section>`;
+    renderScheduleNotice();
   } else {
     if (!el('automation-form')) {
       const draft = automationDraft;
@@ -671,6 +692,382 @@ function renderAutomations() {
   text('automation-error', automationError);
   view.querySelector('[data-check-automation]').hidden = !automationPending?.ack || !!mutation;
   view.querySelector('[data-dismiss-automation]').hidden = !automationPending || !!mutation;
+}
+
+const scheduleRepeats = {daily:'Every day', weekdays:'Weekdays', weekends:'Weekends'};
+const solarGroups = [
+  ['Morning', [
+    ['astronomical_night_end', 'Astronomical night ends', 'The sun reaches 18° below the horizon, rising.'],
+    ['civil_dawn', 'Civil dawn', 'Civil twilight begins before sunrise.'],
+    ['am_golden_hour_start', 'AM golden hour start', 'Sun reaches 4° below the horizon, rising.'],
+    ['sunrise', 'Sunrise'],
+    ['am_golden_hour_end', 'AM golden hour end', 'Sun reaches 6° above the horizon, rising.'],
+  ]],
+  ['Midday', [['solar_noon', 'Solar noon', 'The sun crosses the local meridian.']]],
+  ['Evening', [
+    ['pm_golden_hour_start', 'PM golden hour start', 'Sun reaches 6° above the horizon, setting.'],
+    ['sunset', 'Sunset'],
+    ['pm_golden_hour_end', 'PM golden hour end', 'Sun reaches 4° below the horizon, setting.'],
+    ['civil_dusk', 'Civil dusk', 'Civil twilight ends after sunset.'],
+  ]],
+  ['Night', [
+    ['astronomical_night_start', 'Astronomical night begins', 'The sun reaches 18° below the horizon, setting. This doesn’t account for moonlight or artificial light.'],
+    ['solar_midnight', 'Solar midnight', 'The sun crosses the opposite meridian. For exactly 12:00 AM, choose Time.'],
+  ]],
+];
+const solarDetails = new Map(solarGroups.flatMap(([, entries]) => entries.map(([id, name, note]) => [id, {name, note}])));
+const scheduleLocationPath = 'settings/schedule-location';
+const homeZone = () => scheduleLocation?.location?.time_zone ?? scheduleReadZone;
+const validClockTime = value => typeof value === 'string' && /^([01]\d|2[0-3]):[0-5]\d$/.test(value);
+const validInstant = value => typeof value === 'string' && Number.isFinite(Date.parse(value));
+const validScheduleKind = value => value === 'time' || solarDetails.has(value);
+const validScheduleRun = (run, last = false) => run === null || (run && validInstant(run.at) &&
+  validScheduleKind(run.kind) && typeof run.on === 'boolean' && (!last || ['confirmed', 'unconfirmed'].includes(run.outcome)));
+const validSchedule = row => row && validKey(row.id) && validKey(row.name) && validKey(row.device_id) &&
+  Object.hasOwn(scheduleRepeats, row.repeat) && typeof row.enabled === 'boolean' && Array.isArray(row.rules) && row.rules.length > 0 &&
+  row.rules.every(rule => rule && typeof rule.on === 'boolean' && Array.isArray(rule.triggers) && rule.triggers.length > 0 &&
+    rule.triggers.every(trigger => trigger && validScheduleKind(trigger.kind) && (trigger.kind !== 'time' || validClockTime(trigger.time)))) &&
+  validScheduleRun(row.next) && validScheduleRun(row.last, true);
+const eligibleScheduleDevice = device => hasDeviceHistory(device) && ['plug', 'switch', 'light'].includes(device.kind) && typeof device.on === 'boolean';
+const clockTrigger = (time = '18:00') => ({kind:'time', time});
+const newScheduleRule = () => ({on:true, triggers:[clockTrigger()]});
+const scheduleBody = ({name, device_id, repeat, enabled, rules}) => ({name, device_id, repeat, enabled,
+  rules:rules.map(({on, triggers}) => ({on, triggers:triggers.map(({kind, time}) => kind === 'time' ? clockTrigger(time) : {kind})}))});
+const clockLabel = (at, zone) => new Intl.DateTimeFormat('en-US', {timeZone:zone, hour:'numeric', minute:'2-digit'}).format(new Date(at));
+const triggerLabel = trigger => trigger.kind === 'time' ? `Time · ${clockLabel(`2000-01-01T${trigger.time}:00Z`, 'UTC')}` : solarDetails.get(trigger.kind).name;
+const scheduleNotice = '<div class="schedule-notice automation-notice"><p id="schedule-error" class="error" role="alert"></p><div class="automation-actions"><button class="soft" type="button" data-check-schedule hidden>Check again</button><button class="soft" type="button" data-dismiss-schedule hidden>Close without confirmation</button></div></div>';
+
+function scheduleRows() {
+  const runTime = at => {
+    const zone = homeZone();
+    const label = new Intl.DateTimeFormat('en-US', {timeZone:zone ?? 'UTC', weekday:'short', month:'short', day:'numeric', hour:'numeric', minute:'2-digit', ...(!zone && {timeZoneName:'short'})}).format(new Date(at));
+    return `<time datetime="${escape(at)}">${escape(label)}</time>`;
+  };
+  const label = run => `${solarDetails.has(run.kind) ? `${solarDetails.get(run.kind).name} · ` : ''}${runTime(run.at)}`;
+  const locked = !!(mutation || schedulePending || homeLoading || !devices || schedulesLoading);
+  return (schedules ?? []).map(row => {
+    const target = devices?.find(device => device.id === row.device_id);
+    const state = row.enabled ? 'Enabled' : 'Paused', toggle = row.enabled ? 'Pause' : 'Resume';
+    const next = !row.enabled ? 'Paused' : row.next ? `${row.next.on ? 'Turn on' : 'Turn off'} · ${label(row.next)}` : 'No upcoming action';
+    const last = row.last;
+    const lastHeading = last?.outcome === 'confirmed' ? 'Last confirmed result' : 'Last result';
+    const result = !last ? 'No runs yet' : `${last.outcome === 'confirmed' ? (last.on ? 'Turned on' : 'Turned off') : `Unconfirmed ${last.on ? 'on' : 'off'}`} · ${label(last)}`;
+    return `<div class="item schedule-item"><span class="symbol">${icon('clock')}</span><div class="itemtext"><div class="automation-name"><strong>${escape(row.name)}</strong><small class="schedule-badge${row.enabled ? ' enabled' : ''}">${state}</small></div><small>Scheduled actions · ${escape(target?.name ?? 'Device unavailable')} · ${scheduleRepeats[row.repeat]}</small><dl class="schedule-runinfo"><div class="schedule-next"><dt>Next scheduled action</dt><dd>${next}</dd></div><div><dt>${lastHeading}</dt><dd>${result}</dd></div></dl></div>${owner() ? `<div class="automation-actions"><button class="soft" type="button" data-toggle-schedule="${escape(row.id)}" aria-label="${toggle} ${escape(row.name)}" aria-disabled="${locked}">${toggle}</button><button class="soft" type="button" data-edit-schedule="${escape(row.id)}" aria-label="Edit ${escape(row.name)}" aria-disabled="${locked}">Edit</button></div>` : ''}</div>`;
+  }).join('');
+}
+
+function renderScheduleNotice() {
+  text('schedule-error', scheduleError);
+  view.querySelector('[data-check-schedule]').hidden = !schedulePending?.id || !!mutation;
+  view.querySelector('[data-dismiss-schedule]').hidden = !schedulePending || !!mutation;
+}
+
+function renderScheduleEditor() {
+  const row = schedules?.find(row => row.id === scheduleEditor);
+  const heading = scheduleEditor ? 'Edit scheduled actions' : 'Scheduled actions';
+  const back = `<button class="link automation-back" type="button" data-back-schedule>${icon('arrow')}Automations</button>`;
+  if (!scheduleDraft && schedules && devices && (!scheduleEditor || row) && !schedulesLoading) {
+    scheduleDraft = row ? scheduleBody(row) : {name:'', device_id:'', repeat:'daily', enabled:true, rules:[newScheduleRule()]};
+  }
+  if (!scheduleDraft) {
+    view.innerHTML = `<section class="automations schedule-editor">${back}<div class="pagehead"><h1 tabindex="-1">${heading}</h1></div>${
+      schedulesLoading || homeLoading ? '<p class="muted" role="status">Loading scheduled actions…</p>' :
+        !schedules ? '<button class="soft" type="button" data-retry-schedules>Retry scheduled actions</button>' :
+        !devices ? retryHome : '<p class="muted">This automation is unavailable.</p>'}${scheduleNotice}</section>`;
+  } else if (!el('schedule-form')) {
+    const {name, device_id, repeat} = scheduleDraft;
+    const options = devices.filter(eligibleScheduleDevice);
+    view.innerHTML = `<section class="automations schedule-editor">${back}<div class="pagehead"><h1 tabindex="-1">${heading}</h1></div>
+      <form id="schedule-form" class="panel" method="post">
+        <div class="schedule-body"><fieldset id="schedule-fields"><div class="schedule-fields">
+          <label class="schedule-field"><span>Name</span><input id="schedule-name" name="name" value="${escape(name)}" required maxlength="64" placeholder="Automation name"></label>
+          <label class="schedule-field"><span>Device</span><select id="schedule-device" name="device_id" required><option value="">Choose a device</option>${device_id && !options.some(device => device.id === device_id) ? '<option value="" selected disabled>Saved device unavailable</option>' : ''}${options.map(device => `<option value="${escape(device.id)}"${device.id === device_id ? ' selected' : ''}>${escape(device.name)}</option>`).join('')}</select></label>
+          <label class="schedule-field"><span>Repeat</span><select id="schedule-repeat" name="repeat">${Object.entries(scheduleRepeats).map(([id, label]) => `<option value="${id}"${id === repeat ? ' selected' : ''}>${label}</option>`).join('')}</select></label>
+        </div><div class="schedule-ruleintro"><h2>Rules</h2><p class="muted">Each trigger runs its action independently.</p></div>
+        <div id="schedule-rules"></div><div><button type="button" class="soft" data-add-schedule-rule>${icon('plus')}Add rule</button></div></fieldset>
+        <div class="schedule-home-note">${icon('sun')}<span id="schedule-home-note"></span><button type="button" class="link" data-open-schedule-location>Home location</button></div>${scheduleNotice}</div>
+        <footer class="automation-footer"><button type="button" class="soft" data-back-schedule>Cancel</button><button type="submit" class="primary" data-save-schedule>${scheduleEditor ? 'Save changes' : 'Save automation'}</button></footer>
+      </form></section>`;
+    renderScheduleRules();
+  }
+  if (el('schedule-form')) {
+    const locked = !!(mutation || schedulePending);
+    el('schedule-fields').disabled = locked;
+    view.querySelector('[data-save-schedule]').disabled = locked || !devices?.some(eligibleScheduleDevice);
+    view.querySelector('[data-open-schedule-location]').disabled = locked;
+    for (const button of view.querySelectorAll('[data-back-schedule]')) button.disabled = locked;
+    text('schedule-home-note', scheduleLocation?.location?.name ? 'Uses your home location and time zone.' :
+      homeZone() ? 'Uses your home time zone. Add a location to use sun events.' : 'Set your home time zone for clock times and a location for sun events.');
+  }
+  renderScheduleNotice();
+}
+
+function schedulePicker(trigger, r, t, noteId) {
+  const {kind, time} = trigger, key = `${r}:${t}`, id = `schedule-picker-${r}-${t}`, label = triggerLabel(trigger);
+  const choice = ([value, name]) => `<button type="button" data-schedule-solar="${value}" aria-pressed="${kind === value}"><span class="schedule-solar-name">${name}</span><span class="schedule-solar-time" data-solar-time="${value}"></span>${kind === value ? icon('check') : ''}</button>`;
+  return `<div class="schedule-trigger-picker"><button type="button" data-schedule-trigger="${key}" popovertarget="${id}" aria-label="Rule ${r + 1} trigger ${t + 1}: ${label}"${noteId ? ` aria-describedby="${noteId}"` : ''}><span>${label}</span>${icon('next')}</button>
+    <div id="${id}" class="schedule-picker" popover data-schedule-picker="${key}" role="group" aria-label="Trigger choices">
+      <details name="${id}-group"><summary${kind === 'time' ? ' data-current' : ''}><span>Time</span>${icon('next')}</summary><div class="schedule-time-editor"><input type="time" step="60" data-schedule-time disabled value="${time ?? '18:00'}" aria-label="Scheduled time" aria-describedby="${id}-error"><button type="button" data-apply-schedule-time>Set time</button><small id="${id}-error" class="error" hidden>Enter a time.</small></div></details>
+      <details name="${id}-group" data-schedule-sun><summary${kind !== 'time' ? ' data-current' : ''}><span>Sun Events</span>${icon('next')}</summary><p class="schedule-solar-context" data-solar-context></p><ul>${solarGroups.map(([group, entries]) => `<li aria-hidden="true">${group}</li>${entries.map(item => `<li>${choice(item)}</li>`).join('')}`).join('')}</ul></details>
+    </div></div>`;
+}
+
+function renderScheduleRules() {
+  const rules = scheduleDraft.rules;
+  el('schedule-rules').innerHTML = rules.map(({on, triggers}, r) => `<section class="schedule-rule" aria-labelledby="schedule-rule-title-${r}">
+    <header><h3 id="schedule-rule-title-${r}">Rule ${r + 1}</h3><button class="ghost icon" type="button" data-remove-schedule-rule="${r}" aria-label="Remove rule ${r + 1}" title="Remove rule"${rules.length === 1 ? ' disabled' : ''}>${icon('close')}</button></header>
+    <div class="schedule-rulebody"><div><p class="muted"><strong>When</strong> any of these happen</p>${triggers.map((trigger, t) => {
+      const note = solarDetails.get(trigger.kind)?.note, noteId = `schedule-trigger-note-${r}-${t}`;
+      return `${t ? '<small class="schedule-or">or</small>' : ''}<div class="schedule-trigger">${schedulePicker(trigger, r, t, note ? noteId : '')}<button type="button" class="ghost icon" data-remove-schedule-trigger="${r}:${t}" aria-label="Remove trigger ${t + 1} from rule ${r + 1}" title="Remove trigger"${triggers.length === 1 ? ' disabled' : ''}>${icon('close')}</button></div>${note ? `<small class="schedule-trigger-note" id="${noteId}">${note}</small>` : ''}`;
+    }).join('')}<button class="link schedule-add-trigger" type="button" data-add-schedule-trigger="${r}">${icon('plus')}Add trigger</button></div>
+    <label class="schedule-field"><strong>Do</strong><select data-schedule-action="${r}" aria-label="Rule ${r + 1} action"><option value="true"${on ? ' selected' : ''}>Turn on</option><option value="false"${!on ? ' selected' : ''}>Turn off</option></select></label></div></section>`).join('');
+}
+
+function focusScheduleButton(key, value) {
+  [...view.querySelectorAll('button')].find(button => button.dataset[key] === String(value))?.focus();
+}
+
+function positionSchedulePicker(menu, focus = false) {
+  const box = menu.previousElementSibling.getBoundingClientRect(), viewport = document.documentElement, edge = 8;
+  const below = viewport.clientHeight - box.bottom - edge * 2, above = box.top - edge * 2;
+  const flip = below < 200 && above > below;
+  const width = Math.min(Math.max(box.width, 240), viewport.clientWidth - edge * 2);
+  for (const [property, value] of Object.entries({
+    width:`${width}px`, left:`${Math.max(edge, Math.min(box.left, viewport.clientWidth - width - edge))}px`,
+    'max-height':`${Math.max(44, flip ? above : below)}px`, top:flip ? 'auto' : `${box.bottom + 4}px`,
+    bottom:flip ? `${viewport.clientHeight - box.top + 4}px` : 'auto',
+  })) menu.style.setProperty(property, value);
+  if (focus) menu.querySelector('summary[data-current]').focus({preventScroll:true});
+}
+
+function renderSolarPreview(group) {
+  const preview = scheduleLocation, home = preview?.location;
+  const context = group.querySelector('[data-solar-context]');
+  if (home?.name && preview.day) {
+    const day = new Intl.DateTimeFormat('en-US', {timeZone:'UTC', weekday:'short', month:'short', day:'numeric'}).format(new Date(`${preview.day}T12:00:00Z`));
+    context.textContent = `${home.name} · ${day} · Estimated local times`;
+  } else context.textContent = preview ? 'Set a home location to see estimated local times.' : 'Estimated local times unavailable.';
+  for (const node of group.querySelectorAll('[data-solar-time]')) {
+    const at = preview?.events?.[node.dataset.solarTime];
+    const time = document.createElement(at ? 'time' : 'span');
+    time.className = node.className;
+    time.dataset.solarTime = node.dataset.solarTime;
+    time.textContent = at ? clockLabel(at, home.time_zone) : home?.name && preview.day ? 'No event today' : '';
+    if (at) time.dateTime = at;
+    node.replaceWith(time);
+  }
+}
+
+async function loadSchedules() {
+  if (!profile || schedulesLoading || schedulePending || mutation) return;
+  const turn = generation;
+  schedulesLoading = true;
+  scheduleError = '';
+  const current = () => turn === generation;
+  const previousLocation = scheduleLocation;
+  try {
+    const [response, preview] = await Promise.allSettled([api('schedules', 'GET', undefined, undefined, true), owner() ? readScheduleLocation() : null]);
+    if (!current()) return;
+    if (response.reason?.status === 401 || preview.reason?.status === 401) return refresh(true);
+    if (preview.value && scheduleLocation === previousLocation) scheduleLocation = preview.value;
+    if (response.status === 'rejected') throw response.reason;
+    const {data:rows, headers} = response.value;
+    if (!Array.isArray(rows) || !rows.every(validSchedule) || new Set(rows.map(row => row.id)).size !== rows.length) throw new Error('The server returned an invalid schedule list.');
+    const timeZone = headers.get('X-Roost-Schedule-Time-Zone');
+    scheduleReadZone = validScheduleZone(timeZone) ? timeZone : null;
+    schedules = rows;
+  } catch (e) {
+    if (current()) scheduleError = `Could not load scheduled actions. ${message(e)}`;
+  } finally {
+    if (current()) {
+      schedulesLoading = false;
+      updateAutomationChooser();
+      if (page === 'automations') render();
+    }
+  }
+}
+
+function editSchedule(id = '') {
+  if (!owner() || mutation || schedulePending || !schedules || schedulesLoading || !devices || homeLoading) return;
+  if (id && !schedules.some(row => row.id === id)) return;
+  navigate({page:'automations', schedule:id}, {parent:location.hash});
+}
+
+async function saveSchedule(write) {
+  if (!owner() || page !== 'automations' || mutation || (write ? schedulePending || schedulesLoading : !schedulePending?.id)) return;
+  const operation = write ?? schedulePending, turn = generation;
+  const matches = row => validSchedule(row) && (!operation.id || row.id === operation.id) &&
+    JSON.stringify(scheduleBody(row)) === JSON.stringify(operation.body);
+  schedulePending = mutation = operation;
+  scheduleError = '';
+  controlRevision++;
+  render();
+  let verified = false;
+  try {
+    if (write) {
+      const row = await api(write.id ? `schedules/${encodeURIComponent(write.id)}` : 'schedules', write.id ? 'PUT' : 'POST', write.body);
+      if (turn !== generation) return;
+      if (!matches(row)) throw new Error('The server did not return the expected schedule.');
+      operation.id = row.id;
+      operation.ack = true;
+    }
+    const row = await api(`schedules/${encodeURIComponent(operation.id)}`);
+    if (turn !== generation) return;
+    if (!matches(row)) throw new Error('The saved schedule did not match the requested change.');
+    schedules = schedules?.some(item => item.id === row.id) ? schedules.map(item => item.id === row.id ? row : item) : [...(schedules ?? []), row];
+    schedulePending = null;
+    verified = true;
+  } catch (e) {
+    if (turn !== generation) return;
+    if (e.status === 401) return refresh(true);
+    const rejected = write && !operation.ack && e.hasServerError && [400, 403, 404, 409, 422].includes(e.status);
+    if (rejected) schedulePending = null;
+    scheduleError = rejected ? message(e) : `Could not confirm the schedule change. ${message(e)}${operation.id ? '' : ' Check the schedule list before creating it again.'}`;
+  } finally {
+    if (turn === generation) {
+      mutation = null;
+      if (verified && scheduleEditor !== null && scheduleDraft === operation.draft && page === 'automations') {
+        scheduleReturnId = operation.id;
+        returnTo({page:'automations'});
+      } else {
+        render();
+        if (page === 'automations' && el('schedule-error')) {
+          if (verified) focusScheduleButton(operation.draft ? 'editSchedule' : 'toggleSchedule', operation.id);
+          else if (schedulePending) view.querySelector(operation.id ? '[data-check-schedule]' : '[data-dismiss-schedule]')?.focus();
+        }
+      }
+    }
+  }
+}
+
+function validScheduleZone(zone) {
+  if (typeof zone !== 'string' || !/^[A-Za-z][A-Za-z0-9_+.-]*(?:\/[A-Za-z0-9_+.-]+)*$/.test(zone) || zone.length > 128) return false;
+  try { new Intl.DateTimeFormat('en-US', {timeZone:zone}); return true; }
+  catch { return false; }
+}
+
+async function readScheduleLocation() {
+  const preview = await api(scheduleLocationPath);
+  const {location:home, day, events} = preview;
+  const validHome = home === null || (home && validScheduleZone(home.time_zone) &&
+    (home.name === null ? home.latitude === null && home.longitude === null :
+      validKey(home.name) && Number.isFinite(home.latitude) && Math.abs(home.latitude) <= 90 && Number.isFinite(home.longitude) && Math.abs(home.longitude) <= 180));
+  if (!validHome || (day !== null && (typeof day !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(day) || !validInstant(`${day}T12:00:00Z`))) ||
+    !events || typeof events !== 'object' || Array.isArray(events) ||
+    !Object.entries(events).every(([kind, at]) => solarDetails.has(kind) && (at === null || (home?.name && validInstant(at))))) {
+    throw new Error('The server returned invalid home location settings.');
+  }
+  return preview;
+}
+
+function updateScheduleLocationDialog() {
+  const state = scheduleLocationDialog, form = el('schedule-location-form');
+  const show = form.elements.include_location.checked;
+  el('schedule-coordinates').hidden = !show;
+  for (const name of ['name', 'latitude', 'longitude']) {
+    form.elements[name].disabled = !show;
+    form.elements[name].required = show;
+  }
+  el('schedule-location-fields').disabled = state.busy || !state.loaded || !!state.pending;
+  el('schedule-location-loading').hidden = !state.busy;
+  el('schedule-location-loading').textContent = state.pending ? 'Checking home location…' : 'Loading home location…';
+  form.querySelector('[data-save-schedule-location]').hidden = !state.loaded || !!state.pending;
+  form.querySelector('[data-check-schedule-location]').hidden = state.busy || (state.loaded && !state.pending);
+  for (const button of el('schedule-location').querySelectorAll('[data-close-schedule-location]')) button.disabled = state.busy && !!state.pending;
+}
+
+function openScheduleLocation(launcher) {
+  if (!owner() || mutation || scheduleLocationDialog) return;
+  const form = el('schedule-location-form');
+  form.reset();
+  text('schedule-location-error');
+  scheduleLocationDialog = {launcher, origin:location.hash, loaded:false, busy:false, pending:null};
+  el('schedule-location').showModal();
+  el('schedule-location-title').focus();
+  void updateScheduleLocation();
+}
+
+function closeScheduleLocation(restore = true) {
+  const state = scheduleLocationDialog;
+  scheduleLocationDialog = null;
+  el('schedule-location').close();
+  el('schedule-location-form').reset();
+  if (restore && state?.origin === location.hash) {
+    (state.launcher.isConnected ? state.launcher : view.querySelector('[data-open-schedule-location]'))?.focus();
+  }
+}
+
+async function updateScheduleLocation(body) {
+  const state = scheduleLocationDialog, form = el('schedule-location-form');
+  if (!state || state.busy || !owner() || (body && (!state.loaded || state.pending || mutation))) return;
+  const turn = generation, current = () => turn === generation && scheduleLocationDialog === state;
+  const expected = body ?? state.pending;
+  if (body) {
+    state.pending = body;
+    mutation = state;
+    controlRevision++;
+  }
+  state.busy = true;
+  text('schedule-location-error');
+  updateScheduleLocationDialog();
+  let saved = false;
+  try {
+    if (body) await api(scheduleLocationPath, 'PUT', body);
+    if (!current()) return;
+    const preview = await readScheduleLocation();
+    if (!current()) return;
+    scheduleLocation = preview;
+    if (expected) {
+      if (!preview.location || !Object.entries(expected).every(([key, value]) => preview.location[key] === value)) {
+        throw new Error('The saved home location did not match the requested change.');
+      }
+      saved = true;
+    } else {
+      for (const key of ['name', 'latitude', 'longitude', 'time_zone']) form.elements[key].value = preview.location?.[key] ?? '';
+      form.elements.include_location.checked = !!preview.location?.name;
+      state.loaded = true;
+    }
+  } catch (e) {
+    if (!current()) return;
+    if (e.status === 401) return refresh(true);
+    const rejected = body && e.hasServerError && [400, 403, 422].includes(e.status);
+    if (rejected) state.pending = null;
+    text('schedule-location-error', expected && !rejected ? `Could not confirm the home location change. ${message(e)}` : message(e));
+  } finally {
+    if (turn === generation && mutation === state) mutation = null;
+    if (current()) {
+      state.busy = false;
+      if (saved) {
+        if (scheduleEditor !== null) scheduleError = '';
+        render();
+        closeScheduleLocation();
+      } else {
+        updateScheduleLocationDialog();
+        if (!state.loaded || state.pending) form.querySelector('[data-check-schedule-location]').focus();
+        else if (document.activeElement === el('schedule-location-title')) form.elements.time_zone.focus();
+      }
+    } else if (turn === generation && body) render();
+  }
+}
+
+function chooseScheduleTrigger(menu, trigger) {
+  if (!scheduleDraft || mutation || schedulePending) return;
+  const key = menu.dataset.schedulePicker, [r, t] = key.split(':');
+  scheduleDraft.rules[r].triggers[t] = trigger;
+  menu.hidePopover();
+  renderScheduleRules();
+  focusScheduleButton('scheduleTrigger', key);
+}
+
+function applyScheduleTime(menu) {
+  const input = menu.querySelector('[data-schedule-time]');
+  if (!validClockTime(input.value) || !input.validity.valid) {
+    input.setAttribute('aria-invalid', 'true');
+    menu.querySelector('.schedule-time-editor .error').hidden = false;
+    input.focus();
+    return;
+  }
+  chooseScheduleTrigger(menu, clockTrigger(input.value));
 }
 
 function filterAutomationDevices() {
@@ -706,6 +1103,19 @@ function updateAutomationEditor() {
 function editAutomation(rule) {
   if (!owner() || mutation || automationPending || automationLoading || homeLoading || !automations || !devices) return;
   navigate({page:'automations', editor:rule?.id ?? ''}, {parent:location.hash});
+}
+
+function openAutomationChooser() {
+  if (!owner() || mutation || automationPending || (!automations && !schedules) || !devices || page !== 'automations') return;
+  const chooser = el('automation-chooser');
+  updateAutomationChooser();
+  chooser.showModal();
+}
+
+function updateAutomationChooser() {
+  const chooser = el('automation-chooser');
+  chooser.querySelector('[data-choose-schedule]').disabled = !schedules || schedulesLoading || !!schedulePending;
+  chooser.querySelector('[data-choose-sync]').disabled = !automations || automationLoading || !!automationPending;
 }
 
 function makeAutomationDraft(rule) {
@@ -1235,8 +1645,9 @@ el('scan-zigbee').addEventListener('click', scanZigbee);
 
 function render(focus = false) {
   if (!profile) return;
+  if (el('automation-chooser').open) updateAutomationChooser();
   const previous = document.activeElement;
-  const keys = ['power', 'refreshDevice', 'manageDevice', 'deviceRoom', 'deviceDetail', 'backDevice', 'editDevice', 'retryHistory', 'tab', 'open', 'retryHome', 'toggleAutomation', 'newAutomation', 'editAutomation', 'retryAutomations'];
+  const keys = ['power', 'refreshDevice', 'manageDevice', 'deviceRoom', 'deviceDetail', 'backDevice', 'editDevice', 'retryHistory', 'tab', 'open', 'retryHome', 'toggleAutomation', 'newAutomation', 'editAutomation', 'retryAutomations', 'toggleSchedule', 'editSchedule', 'retrySchedules'];
   const active = view.contains(previous) && keys.find(key => Object.hasOwn(previous.dataset, key));
   const activeValue = active && previous.dataset[active];
   const activeOn = active === 'power' ? previous.dataset.on : undefined;
@@ -1282,6 +1693,14 @@ function render(focus = false) {
       <section class="panel version-panel" aria-labelledby="current-version"><h2 id="current-version">Current version</h2><span class="muted">${escape(buildVersion)}</span></section>
       <div class="settings-tabs" role="group" aria-label="Settings sections">${Object.entries({integrations:'Integrations', ...(owner() && {zigbee:'Zigbee'}), household:'Household', ...(owner() && proxySettingsSupported && {access:'Access'}), ...(owner() && logsSupported && {logs:'Logs'})}).map(([name, label]) => `<button type="button" class="ghost" data-tab="${name}" aria-pressed="${tab === name}">${label}</button>`).join('')}</div>${tab === 'integrations' ? `<section class="panel"><div class="sidehead"><h2>Integrations</h2>${addButton()}</div><div class="settingsbody">${connections()}</div></section>` : ''}
     </div>`;
+  if (page === 'settings' && tab === 'integrations' && owner()) {
+    const header = view.querySelector('.settings-tabs + .panel > .sidehead');
+    const actions = document.createElement('div');
+    actions.className = 'automation-actions';
+    actions.innerHTML = '<button class="soft" type="button" data-open-schedule-location>Home location</button>';
+    actions.append(header.querySelector('[data-open]'));
+    header.append(actions);
+  }
   document.title = `${view.querySelector('h1').textContent} · Roost`;
   if (household) loadAccounts();
   if (enteringAccess) changeUrls();
@@ -2080,6 +2499,11 @@ function readRoute() {
   if (section === undefined && pages.includes(page)) return {page};
   if (page === 'settings' && item === undefined && ['integrations', 'zigbee', 'household', 'access', 'logs'].includes(section)) return {page, tab:section};
   if (page === 'automations' && section === 'new' && item === undefined) return {page, editor:''};
+  if (page === 'automations' && section === 'schedule' && item === undefined) return {page, schedule:''};
+  if (page === 'automations' && section === 'schedule' && item && !extra.length) {
+    try { return {page, schedule:decodeURIComponent(item)}; }
+    catch { return {page}; }
+  }
   if (page === 'automations' && section === 'edit' && item && !extra.length) {
     try { return {page, editor:decodeURIComponent(item)}; }
     catch { return {page}; }
@@ -2093,8 +2517,9 @@ function readRoute() {
   return {page:'home'};
 }
 
-function routeHash({page, tab, id, editor}) {
+function routeHash({page, tab, id, editor, schedule}) {
   if (id) return `#/${page === 'home' ? 'home/devices' : 'devices'}/${encodeURIComponent(id)}`;
+  if (schedule !== undefined) return schedule ? `#/automations/schedule/${encodeURIComponent(schedule)}` : '#/automations/schedule';
   if (editor !== undefined) return editor ? `#/automations/edit/${encodeURIComponent(editor)}` : '#/automations/new';
   if (page === 'home') return '';
   return `#/${page}${tab && tab !== 'integrations' ? `/${tab}` : ''}`;
@@ -2119,8 +2544,11 @@ function applyRoute(route, focus = true, initial = false) {
   const unavailableTab = (route.tab === 'access' && (!owner() || !proxySettingsSupported)) || (route.tab === 'logs' && (!owner() || !logsSupported)) || (route.tab === 'zigbee' && !owner());
   const nextTab = unavailableTab ? 'integrations' : route.tab ?? 'integrations';
   const nextEditor = owner() ? route.editor ?? null : null;
-  const previousPage = page, previousId = deviceDetail?.id, previousEditor = automationEditor;
-  if (!initial && page === route.page && tab === nextTab && previousId === route.id && previousEditor === nextEditor) return;
+  const nextSchedule = owner() ? route.schedule ?? null : null;
+  const previousPage = page, previousId = deviceDetail?.id, previousEditor = automationEditor, previousSchedule = scheduleEditor;
+  if (!initial && page === route.page && tab === nextTab && previousId === route.id && previousEditor === nextEditor && previousSchedule === nextSchedule) return;
+  el('automation-chooser').close();
+  if (scheduleLocationDialog) closeScheduleLocation(false);
   if (wizard.open && !flowLocked()) closeWizard(false);
   if (deviceDialog.open && mutation !== deviceAction && !deviceAction?.retry) closeDeviceDialog(false);
   if (previousEditor !== nextEditor && !automationPending) {
@@ -2130,12 +2558,19 @@ function applyRoute(route, focus = true, initial = false) {
   page = route.page;
   tab = nextTab;
   automationEditor = nextEditor;
+  scheduleEditor = nextSchedule;
+  if (previousSchedule !== nextSchedule) {
+    scheduleDraft = null;
+    if (!schedulePending) scheduleError = '';
+    if (el('schedule-form')) view.replaceChildren();
+  }
   if (previousEditor !== nextEditor && el('automation-form')) view.replaceChildren();
   deviceDetail = route.id ? {id:route.id, days:1, history:null, error:'', pending:false, request:0} : null;
   text('home-status'); text('home-error');
   if (initial) return loadHome(focus);
+  if (page === 'automations' && (!schedules || previousPage !== page) && !homeLoading) loadSchedules();
   if (page === 'automations' && (!automations || previousPage !== page) && !homeLoading && !automationLoading && !automationPending && !mutation && !automationDraft) return loadAutomations(focus);
-  render(focus && (previousPage !== page || previousId !== route.id || previousEditor !== nextEditor));
+  render(focus && (previousPage !== page || previousId !== route.id || previousEditor !== nextEditor || previousSchedule !== nextSchedule));
   if (deviceDetail && hasDeviceDetail(devices?.find(row => row.id === deviceDetail.id))) loadDeviceHistory();
   if (previousPage === page && previousId && !deviceDetail) {
     [...view.querySelectorAll('[data-device-detail]')].find(button => button.dataset.deviceDetail === previousId)?.focus();
@@ -2143,6 +2578,11 @@ function applyRoute(route, focus = true, initial = false) {
   if (page === 'automations' && previousEditor !== null && nextEditor === null) {
     [...view.querySelectorAll('[data-new-automation], [data-edit-automation]')].find(button => previousEditor ?
       button.dataset.editAutomation === previousEditor : button.hasAttribute('data-new-automation'))?.focus();
+  }
+  if (page === 'automations' && previousSchedule !== null && nextSchedule === null) {
+    const previous = scheduleReturnId || previousSchedule;
+    scheduleReturnId = null;
+    (previous ? [...view.querySelectorAll('[data-edit-schedule]')].find(button => button.dataset.editSchedule === previous) : view.querySelector('[data-new-automation]'))?.focus();
   }
 }
 
@@ -2259,7 +2699,108 @@ view.addEventListener('change', ({target}) => {
 view.addEventListener('keydown', event => {
   if (event.target.id === 'device-filter' && event.key === 'Enter' && !event.isComposing) event.preventDefault();
 });
+view.addEventListener('beforetoggle', event => {
+  const menu = event.target;
+  if (!menu.matches('[data-schedule-picker]')) return;
+  const input = menu.querySelector('[data-schedule-time]');
+  input.disabled = event.newState !== 'open';
+  if (input.disabled) return;
+  for (const group of menu.querySelectorAll('details')) group.open = false;
+  input.value = input.defaultValue;
+  input.removeAttribute('aria-invalid');
+  menu.querySelector('.schedule-time-editor .error').hidden = true;
+  menu.scrollTop = 0;
+  positionSchedulePicker(menu);
+}, true);
+view.addEventListener('toggle', event => {
+  if (event.newState === 'open' && event.target.matches('[data-schedule-picker]')) positionSchedulePicker(event.target, true);
+  if (event.target.matches('[data-schedule-sun][open]')) {
+    const group = event.target, turn = generation;
+    renderSolarPreview(group);
+    // Use the server's home day, even when the browser was left open overnight.
+    readScheduleLocation().then(preview => {
+      if (turn !== generation || !group.isConnected || !group.open) return;
+      scheduleLocation = preview;
+      renderSolarPreview(group);
+    }).catch(e => { if (turn === generation && group.isConnected && e.status === 401) refresh(true); });
+  }
+}, true);
+window.addEventListener('resize', () => view.querySelectorAll('.schedule-picker:popover-open').forEach(menu => positionSchedulePicker(menu)));
+document.addEventListener('scroll', event => {
+  view.querySelectorAll('.schedule-picker:popover-open').forEach(menu => { if (!menu.contains(event.target)) positionSchedulePicker(menu); });
+}, true);
+view.addEventListener('input', ({target}) => {
+  if (!target.matches('[data-schedule-time]')) return;
+  target.removeAttribute('aria-invalid');
+  target.closest('.schedule-time-editor').querySelector('.error').hidden = true;
+});
+view.addEventListener('change', ({target}) => {
+  if (scheduleDraft && !mutation && !schedulePending && target.matches('[data-schedule-action]')) {
+    scheduleDraft.rules[target.dataset.scheduleAction].on = target.value === 'true';
+  }
+});
+view.addEventListener('keydown', event => {
+  if (event.isComposing) return;
+  const menu = event.target.closest('.schedule-picker:popover-open');
+  if (!menu) return;
+  if (event.key === 'Escape') {
+    event.preventDefault();
+    menu.hidePopover();
+    menu.previousElementSibling.focus({preventScroll:true});
+  } else if (event.key === 'Enter' && event.target.matches('[data-schedule-time]')) {
+    event.preventDefault();
+    applyScheduleTime(menu);
+  }
+});
+el('automation-chooser').addEventListener('cancel', event => {
+  event.preventDefault();
+  el('automation-chooser').close();
+  view.querySelector('[data-new-automation]')?.focus();
+});
+el('schedule-location').addEventListener('cancel', event => {
+  event.preventDefault();
+  if (!(scheduleLocationDialog?.busy && scheduleLocationDialog.pending)) closeScheduleLocation();
+});
+el('schedule-location-form').addEventListener('change', ({target}) => {
+  if (scheduleLocationDialog && target.name === 'include_location') updateScheduleLocationDialog();
+});
+el('schedule-location-form').addEventListener('submit', event => {
+  event.preventDefault();
+  const fields = event.currentTarget.elements, solar = fields.include_location.checked;
+  const time_zone = fields.time_zone.value.trim();
+  if (!validScheduleZone(time_zone)) {
+    text('schedule-location-error', 'Enter a named time zone, such as America/Los_Angeles.');
+    fields.time_zone.focus();
+    return;
+  }
+  const name = solar ? fields.name.value.trim() : null;
+  if (solar && !name) {
+    text('schedule-location-error', 'Enter a name for your home location.');
+    fields.name.focus();
+    return;
+  }
+  updateScheduleLocation({name, latitude:solar ? fields.latitude.valueAsNumber : null, longitude:solar ? fields.longitude.valueAsNumber : null, time_zone});
+});
 view.addEventListener('submit', event => {
+  if (event.target.id === 'schedule-form') {
+    event.preventDefault();
+    if (!scheduleDraft || scheduleEditor === null || mutation || schedulePending || !owner()) return;
+    const fields = event.target.elements, name = fields.name.value.trim();
+    if (!name) {
+      text('schedule-error', 'Enter a name for this automation.');
+      fields.name.focus();
+      return;
+    }
+    if (!devices?.some(device => device.id === fields.device_id.value && eligibleScheduleDevice(device))) return;
+    if (scheduleDraft.enabled && (!homeZone() || (!scheduleLocation?.location?.name && scheduleDraft.rules.some(rule => rule.triggers.some(trigger => trigger.kind !== 'time'))))) {
+      text('schedule-error', homeZone() ? 'Set your home location to use sun events.' : 'Set your home time zone before saving an automation.');
+      view.querySelector('[data-open-schedule-location]').focus();
+      return;
+    }
+    saveSchedule({id:scheduleEditor || null, draft:scheduleDraft,
+      body:scheduleBody({...scheduleDraft, name, device_id:fields.device_id.value, repeat:fields.repeat.value})});
+    return;
+  }
   if (event.target.id !== 'automation-form') return;
   event.preventDefault();
   const draft = automationDraft;
@@ -2281,7 +2822,57 @@ document.addEventListener('click', event => {
   else if (has('tab')) navigate({page:'settings', tab:dataset.tab});
   else if (has('retryHome')) loadHome();
   else if (has('retryAutomations')) loadAutomations();
-  else if (has('newAutomation')) editAutomation();
+  else if (has('newAutomation')) openAutomationChooser();
+  else if (has('closeAutomationChooser')) {
+    el('automation-chooser').close();
+    view.querySelector('[data-new-automation]')?.focus();
+  }
+  else if (has('chooseSync') || has('chooseSchedule')) {
+    el('automation-chooser').close();
+    if (has('chooseSync')) editAutomation();
+    else editSchedule();
+  }
+  else if (has('retrySchedules')) loadSchedules();
+  else if (has('editSchedule')) editSchedule(dataset.editSchedule);
+  else if (has('toggleSchedule')) {
+    const row = schedules?.find(item => item.id === dataset.toggleSchedule);
+    if (row) saveSchedule({id:row.id, body:scheduleBody({...row, enabled:!row.enabled})});
+  }
+  else if (has('checkSchedule')) saveSchedule();
+  else if (has('dismissSchedule') && !mutation && schedulePending) {
+    schedulePending = null;
+    scheduleError = '';
+    if (scheduleEditor !== null) returnTo({page:'automations'});
+    loadSchedules();
+  }
+  else if (has('backSchedule') && !mutation && !schedulePending) returnTo({page:'automations'});
+  else if (has('openScheduleLocation')) openScheduleLocation(button);
+  else if (has('closeScheduleLocation')) closeScheduleLocation();
+  else if (has('checkScheduleLocation')) updateScheduleLocation();
+  else if (has('applyScheduleTime')) applyScheduleTime(button.closest('[data-schedule-picker]'));
+  else if (has('scheduleSolar')) chooseScheduleTrigger(button.closest('[data-schedule-picker]'), {kind:dataset.scheduleSolar});
+  else if (scheduleDraft && !mutation && !schedulePending && has('addScheduleRule')) {
+    const r = scheduleDraft.rules.push(newScheduleRule()) - 1;
+    renderScheduleRules();
+    focusScheduleButton('scheduleTrigger', `${r}:0`);
+  }
+  else if (scheduleDraft && !mutation && !schedulePending && has('removeScheduleRule') && scheduleDraft.rules.length > 1) {
+    scheduleDraft.rules.splice(Number(dataset.removeScheduleRule), 1);
+    renderScheduleRules();
+    view.querySelector('[data-add-schedule-rule]').focus();
+  }
+  else if (scheduleDraft && !mutation && !schedulePending && has('addScheduleTrigger')) {
+    const r = dataset.addScheduleTrigger, t = scheduleDraft.rules[r].triggers.push(clockTrigger()) - 1;
+    renderScheduleRules();
+    focusScheduleButton('scheduleTrigger', `${r}:${t}`);
+  }
+  else if (scheduleDraft && !mutation && !schedulePending && has('removeScheduleTrigger')) {
+    const [r, t] = dataset.removeScheduleTrigger.split(':'), triggers = scheduleDraft.rules[r].triggers;
+    if (triggers.length <= 1) return;
+    triggers.splice(Number(t), 1);
+    renderScheduleRules();
+    focusScheduleButton('addScheduleTrigger', r);
+  }
   else if (has('editAutomation')) {
     const rule = automations?.find(row => row.id === dataset.editAutomation);
     if (rule) editAutomation(rule);

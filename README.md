@@ -81,13 +81,21 @@ The menu on a virtual synchronized device lets you rename it, open its sync grou
 
 ## Synchronize on/off devices
 
-As the owner, open **Automations → New automation** and select at least two enrolled Kasa devices. Search by device name, room, type, or integration; checked devices stay selected when filtered out. A physical device can belong to only one group. To give household members one control for the group on **Home** and **Devices**, enable **Create virtual synchronized device** and give it a name. You can edit or pause the group from **Automations**. Unchecking the virtual option removes the group control, not the physical devices or the automation.
+As the owner, open **Automations → New automation → Sync devices** and select at least two enrolled Kasa devices. Search by device name, room, type, or integration; checked devices stay selected when filtered out. A physical device can belong to only one group. To give household members one control for the group on **Home** and **Devices**, enable **Create virtual synchronized device** and give it a name. You can edit or pause the group from **Automations**. Unchecking the virtual option removes the group control, not the physical devices or the automation.
 
 Saving or resuming does not change device power. Roost takes an initial reading, then checks the group about every five seconds and mirrors confirmed changes without needing an open browser. After a missed reading, Roost takes a new baseline rather than replaying old changes. If devices report conflicting changes in the same round, Roost does not choose a winner.
 
 Group power commands are not atomic: an unreachable member can leave the group partly changed. Roost confirms each write separately and reports group power only when its members agree. Use synchronization for non-critical loads, not for safety equipment.
 
 **Upgrading from the SmartThings pilot:** Back up your database before upgrading. On first start, Roost removes previously enrolled SmartThings devices, their history and dashboard pins, and their membership in sync groups. A group remains only if it still has at least two members. This does not send commands or change anything in Samsung's app or account.
+
+## Schedule on/off actions
+
+As the owner, open **Automations → New automation → Scheduled actions**. Choose an enrolled Kasa on/off device, a repeat pattern, and one or more rules. A rule can have multiple triggers; each one runs its action independently. For example, put **Sunset** and **8:00 PM** in a “Turn on” rule and **Sunrise** and **6:00 AM** in a “Turn off” rule. Pause the whole schedule from the Automations list.
+
+Set the home time zone in the editor or under **Settings → Integrations → Home location** before enabling a schedule. For solar events, also supply a home label and latitude/longitude. **Sun Events** shows estimated events for the current day at that location; an event with no crossing is not scheduled. **Time** is a fixed wall-clock time in the home zone. Solar midnight is not the same as a fixed **12:00 AM** trigger. No browser or phone needs to stay open.
+
+Saving or resuming does not operate the device. Roost does not replay events missed while stopped or in maintenance, skips clock times that do not exist during a daylight-saving transition, and runs a repeated clock time once on its local date. The Automations list distinguishes confirmed results, unconfirmed results, and schedules that have not run. A scheduled command uses the same identity-checked, read-back power path as manual control, including an enabled sync group if the device is one of its members. Use schedules only for non-critical loads.
 
 ## Local accounts
 
@@ -172,6 +180,9 @@ Requests with a JSON body use `Content-Type: application/json`. Successful mutat
 | `POST` | `/api/v1/devices/{id}/refresh` | Recheck a physical switch's power state |
 | `GET` | `/api/v1/automations` | List synchronization groups for the household |
 | `POST`, `PUT` | `/api/v1/automations`, `/api/v1/automations/{id}` | Owner only; create or replace a group with `{device_ids, enabled, virtual_device_name}`. Use `null` for no virtual device. Returns the saved group with `id` and `virtual_device_id` (or `null`) |
+| `GET`, `HEAD` | `/api/v1/schedules`, `/api/v1/schedules/{id}` | List or read a household schedule, including nullable `next` and `last` events |
+| `POST`, `PUT` | `/api/v1/schedules`, `/api/v1/schedules/{id}` | Owner only; create or replace a schedule with `{name, device_id, enabled, repeat, rules}`. `repeat` is `daily`, `weekdays`, or `weekends`; each rule has `on` and `triggers`. A clock trigger is `{kind:"time", time:"HH:MM"}` and a solar trigger is `{kind:solar_event}` |
+| `GET`, `HEAD`, `PUT` | `/api/v1/settings/schedule-location` | Owner only; read or replace the home scheduling location with `{name, latitude, longitude, time_zone}`. For clock-only schedules use `null` for name and coordinates. Readback includes `location`, the current home calendar `day`, and today's `events` |
 | `GET`, `PUT` | `/api/v1/dashboard` | Read or replace the ordered dashboard |
 | `GET` | `/api/v1/scenes` | List scenes |
 | `PUT` | `/api/v1/scenes/{id}` | Create or replace a scene |

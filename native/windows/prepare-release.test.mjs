@@ -62,6 +62,7 @@ function payload() {
     ['backend/node_modules/better-auth/package.json', '{"name":"better-auth","version":"1.0.0"}'],
     ['backend/node_modules/better-auth/dist/index.mjs', 'export {};'],
     ['backend/web/accounts.html', `<meta name="roost-version" content="${version}">`],
+    ['backend/schedule-home.js', 'fixture'], ['backend/schedule-solar.js', 'fixture'],
   ];
 }
 

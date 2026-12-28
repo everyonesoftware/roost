@@ -15,6 +15,7 @@ import { deviceHistory, retireSmartThings, routeDeviceManagement, routeHome } fr
 import { createKasaAdapter, type KasaAdapter } from './kasa.js';
 import { kasaHome } from './kasa-home.js';
 import { automationHome } from './automation-home.js';
+import { scheduleHome } from './schedule-home.js';
 import { createMysaAdapter, type MysaAdapter } from './mysa.js';
 import { mysaHome } from './mysa-home.js';
 import { createDaikinAdapter, type DaikinAdapter } from './daikin.js';
@@ -90,7 +91,7 @@ async function send(out:ServerResponse, method:string|undefined, response:Respon
 export async function startServer({dbPath,port,origins=[],kasaAdapter=createKasaAdapter(),mysaAdapter=createMysaAdapter(),mysaPollMs,daikinAdapter=createDaikinAdapter(),daikinPollMs,zigbeeDiscovery=createZigbeeDiscovery(),zigbeeTest=testZigbeeConnection,windowsServiceOwnerSetup=false,maintenance}: {
   dbPath:string;port:number;origins?:readonly URL[];kasaAdapter?:KasaAdapter;mysaAdapter?:MysaAdapter;mysaPollMs?:number;
   daikinAdapter?:DaikinAdapter;daikinPollMs?:number;zigbeeDiscovery?:ZigbeeDiscovery;zigbeeTest?:ZigbeeTest;windowsServiceOwnerSetup?:boolean;maintenance?:()=>boolean
-}) {
+}, scheduleClock: {now?:()=>number;pollMs?:number} = {}) {
   const configured=new Map(origins.map(origin=>[origin.host,origin]));
   let byHost=(host: string)=>configured.get(host);
   const files=assets();
@@ -106,6 +107,7 @@ export async function startServer({dbPath,port,origins=[],kasaAdapter=createKasa
     if (blocked && !held) {
       zigbeeTargets.clear();
       automations?.invalidate();
+      schedules?.suspend();
       kasa?.suspend();
       mysa?.suspend();
       daikin?.suspend();
@@ -120,6 +122,7 @@ export async function startServer({dbPath,port,origins=[],kasaAdapter=createKasa
   let mysa:ReturnType<typeof mysaHome>|undefined;
   let daikin:ReturnType<typeof daikinHome>|undefined;
   let automations:ReturnType<typeof automationHome>|undefined;
+  let schedules:ReturnType<typeof scheduleHome>|undefined;
   let historySweep:NodeJS.Timeout|undefined;
   let recordLog:RecordOperationalLog|undefined;
   let actualPort=0;
@@ -157,11 +160,13 @@ export async function startServer({dbPath,port,origins=[],kasaAdapter=createKasa
   server.setTimeout(10_000, socket=>socket.destroy());
   const shutdown=async()=>{
     clearInterval(historySweep);
+    const endingSchedules=schedules?.stop();
     const endingMysa=mysa?.stop();
     const endingDaikin=daikin?.stop();
     const ending=automations?.stop();
     await kasa?.stop();
     await ending;
+    await endingSchedules;
     await endingMysa;
     await endingDaikin;
     if(server.listening) await new Promise<void>((done,reject)=>server.close(e=>e?reject(e):done()));
@@ -218,6 +223,10 @@ export async function startServer({dbPath,port,origins=[],kasaAdapter=createKasa
       recordLog:logs.record,
       blocked:maintenanceActive,
       operate:(device,on,guard,expected) => localKasa.operate(device.id,on,guard,expected),
+    });
+    const localSchedules=schedules=scheduleHome(db,{
+      eligible:localAutomations.isScheduleTarget,operate:localAutomations.scheduledPower,
+      blocked:maintenanceActive,recordLog:logs.record,...scheduleClock,
     });
     handle=async(req,peer,extendMysaDeadline)=>{
       const path=new URL(req.url).pathname, read=req.method==='GET'||req.method==='HEAD';
@@ -276,6 +285,8 @@ export async function startServer({dbPath,port,origins=[],kasaAdapter=createKasa
         } finally { zigbeeBusy=false; }
       }
       const recheck=()=>auth.session(req);
+      const scheduleResponse=await localSchedules.route(req,path,session,recheck);
+      if(scheduleResponse)return scheduleResponse;
       const mysaResponse=await localMysa.route(req,path,session,recheck,extendMysaDeadline);
       if(mysaResponse)return mysaResponse;
       const daikinResponse=await localDaikin.route(req,path,session,recheck);

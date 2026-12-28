@@ -9,6 +9,7 @@ const catalog = {
   'kasa-read-failed': {level:'warning', source:'Kasa', message:'Device read failed'},
   'kasa-read-recovered': {level:'info', source:'Kasa', message:'Device read recovered'},
   'automation-poll': {level:'error', source:'Automations', message:'Could not check synchronization groups'},
+  'schedule-poll': {level:'error', source:'Automations', message:'Could not check scheduled actions'},
   'mysa-scan': {level:'warning', source:'Mysa', message:'Could not scan for thermostats'},
   'mysa-pairing': {level:'warning', source:'Mysa', message:'Pairing could not finish'},
   'mysa-pairing-trace': {level:'info', source:'Mysa', message:'Pairing trace'},
