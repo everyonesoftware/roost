@@ -25,6 +25,7 @@ import { allowedUrls, allowedUrlsPath, configuredOrigins } from './origins.js';
 import { logsPath, operationalLogs, type RecordOperationalLog } from './operational-logs.js';
 import { createZigbeeDiscovery, testZigbeeConnection, zigbeeCoordinatorsPath, zigbeeNetworkPath, zigbeeTestPath, zigbeeTestReport, type ZigbeeDiscovery, type ZigbeeTarget, type ZigbeeTest } from './zigbee.js';
 import { Problem, json, jsonBody } from './http.js';
+import { stateAutomationHome, type StateObservation } from './state-automation-home.js';
 
 const maxBody = 64 * 1024;
 const csp = "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; form-action 'none'; frame-ancestors 'none'; base-uri 'none'";
@@ -108,6 +109,7 @@ export async function startServer({dbPath,port,origins=[],kasaAdapter=createKasa
       zigbeeTargets.clear();
       automations?.invalidate();
       schedules?.suspend();
+      stateAutomations?.suspend();
       kasa?.suspend();
       mysa?.suspend();
       daikin?.suspend();
@@ -123,6 +125,7 @@ export async function startServer({dbPath,port,origins=[],kasaAdapter=createKasa
   let daikin:ReturnType<typeof daikinHome>|undefined;
   let automations:ReturnType<typeof automationHome>|undefined;
   let schedules:ReturnType<typeof scheduleHome>|undefined;
+  let stateAutomations:ReturnType<typeof stateAutomationHome>|undefined;
   let historySweep:NodeJS.Timeout|undefined;
   let recordLog:RecordOperationalLog|undefined;
   let actualPort=0;
@@ -160,6 +163,7 @@ export async function startServer({dbPath,port,origins=[],kasaAdapter=createKasa
   server.setTimeout(10_000, socket=>socket.destroy());
   const shutdown=async()=>{
     clearInterval(historySweep);
+    const endingState=stateAutomations?.stop();
     const endingSchedules=schedules?.stop();
     const endingMysa=mysa?.stop();
     const endingDaikin=daikin?.stop();
@@ -169,6 +173,7 @@ export async function startServer({dbPath,port,origins=[],kasaAdapter=createKasa
     await endingSchedules;
     await endingMysa;
     await endingDaikin;
+    await endingState;
     if(server.listening) await new Promise<void>((done,reject)=>server.close(e=>e?reject(e):done()));
     if(authDb?.isOpen)authDb.close();
     if(db.isOpen)db.close();
@@ -216,9 +221,13 @@ export async function startServer({dbPath,port,origins=[],kasaAdapter=createKasa
     const access=allowedUrls(db,origins.length ? origins : [localOrigin,new URL(`http://localhost:${actualPort}`)],!auth.needsOwnerSetup());
     byHost=access.byHost;
     const unavailable=(id: string)=>automations?.invalidate(id);
-    const localKasa=kasa=kasaHome(db,kasaAdapter,history,maintenance ? maintenanceActive : undefined,unavailable,logs.record);
-    const localMysa=mysa=mysaHome(db,mysaAdapter,{blocked:maintenanceActive,localOrigin:localOrigin.origin,pollMs:mysaPollMs,recordLog:logs.record});
-    const localDaikin=daikin=daikinHome(db,daikinAdapter,maintenanceActive,daikinPollMs,logs.record);
+    const observe: StateObservation=(...args)=>{
+      try { stateAutomations?.observe(...args); }
+      catch { stateAutomations?.remove(args[0]);console.error('Roost could not process a state automation observation'); }
+    };
+    const localKasa=kasa=kasaHome(db,kasaAdapter,history,maintenance ? maintenanceActive : undefined,unavailable,logs.record,observe);
+    const localMysa=mysa=mysaHome(db,mysaAdapter,{blocked:maintenanceActive,localOrigin:localOrigin.origin,pollMs:mysaPollMs,recordLog:logs.record,observe});
+    const localDaikin=daikin=daikinHome(db,daikinAdapter,maintenanceActive,daikinPollMs,logs.record,observe);
     const localAutomations=automations=automationHome(db, {
       recordLog:logs.record,
       blocked:maintenanceActive,
@@ -227,6 +236,9 @@ export async function startServer({dbPath,port,origins=[],kasaAdapter=createKasa
     const localSchedules=schedules=scheduleHome(db,{
       eligible:localAutomations.isScheduleTarget,operate:localAutomations.scheduledPower,
       blocked:maintenanceActive,recordLog:logs.record,...scheduleClock,
+    });
+    const localStateAutomations=stateAutomations=stateAutomationHome(db,{
+      eligible:localAutomations.isScheduleTarget,operate:localAutomations.scheduledPower,blocked:maintenanceActive,
     });
     handle=async(req,peer,extendMysaDeadline)=>{
       const path=new URL(req.url).pathname, read=req.method==='GET'||req.method==='HEAD';
@@ -285,6 +297,8 @@ export async function startServer({dbPath,port,origins=[],kasaAdapter=createKasa
         } finally { zigbeeBusy=false; }
       }
       const recheck=()=>auth.session(req);
+      const stateResponse=await localStateAutomations.route(req,path,session,recheck);
+      if(stateResponse)return stateResponse;
       const scheduleResponse=await localSchedules.route(req,path,session,recheck);
       if(scheduleResponse)return scheduleResponse;
       const mysaResponse=await localMysa.route(req,path,session,recheck,extendMysaDeadline);
@@ -292,7 +306,10 @@ export async function startServer({dbPath,port,origins=[],kasaAdapter=createKasa
       const daikinResponse=await localDaikin.route(req,path,session,recheck);
       if(daikinResponse)return daikinResponse;
       const managementResponse=await routeDeviceManagement(db,req,path,session,{
-        recheck, blocked:maintenanceActive, pruneAutomation:localAutomations.pruneDevice,
+        recheck, blocked:maintenanceActive, pruneAutomation:id=>{
+          const cleanup=localAutomations.pruneDevice(id);
+          return ()=>{cleanup();localStateAutomations.remove(id);};
+        },
         changeVirtualDevice:localAutomations.changeVirtualDevice,
         prepareRemoval:(id,provider)=>provider==='daikin' ? localDaikin.prepareRemoval(id) : localKasa.prepareRemoval(id), history,
       });

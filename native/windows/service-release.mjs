@@ -17,6 +17,7 @@ const required = new Set([
   'RoostService.exe', 'RoostTray.exe', 'SERVICE.md', 'service-install.ps1',
   'runtime/node.exe', 'runtime/LICENSE',
   'backend/schedule-home.js', 'backend/schedule-solar.js',
+  'backend/state-automation-home.js', 'backend/state-automation-rules.js',
   'backend/service.mjs', 'backend/package.json', 'backend/package-lock.json',
   'backend/main.js', 'backend/automation-home.js', 'backend/daikin-home.js', 'backend/daikin.js', 'backend/home.js', 'backend/http.js', 'backend/kasa-home.js', 'backend/kasa.js',
   'backend/local-auth.js', 'backend/mysa.js', 'backend/mysa-home.js', 'backend/operational-logs.js', 'backend/origins.js', 'backend/port.js', 'backend/storage.js', 'backend/zigbee.js',

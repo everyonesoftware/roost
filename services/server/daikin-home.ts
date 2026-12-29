@@ -4,6 +4,7 @@ import { DaikinNetworkSelection, DaikinReadFailure, type DaikinAdapter, type Dai
 import { json, jsonBody, Problem } from './http.js';
 import { isKasaAddress, maxKasaNetworks } from './kasa.js';
 import { deviceReadLog, type RecordOperationalLog } from './operational-logs.js';
+import type { StateObservation } from './state-automation-home.js';
 
 const prefix = '/api/v1/integrations/daikin/';
 const physicalId = /^daikin\.[a-f0-9]{32}$/;
@@ -40,7 +41,7 @@ function observation(live: DaikinReading) {
     reachable:true,last_seen_at:new Date().toISOString()};
 }
 
-export function daikinHome(db: DatabaseSync, adapter: DaikinAdapter, blocked: () => boolean, pollMs = 60_000, recordLog?: RecordOperationalLog) {
+export function daikinHome(db: DatabaseSync, adapter: DaikinAdapter, blocked: () => boolean, pollMs = 60_000, recordLog?: RecordOperationalLog, observe?: StateObservation) {
   const readLog = deviceReadLog('daikin',recordLog);
   const bindings = db.prepare("SELECT id,body FROM records WHERE kind='daikin-binding' ORDER BY id");
   const binding = db.prepare("SELECT body FROM records WHERE kind='daikin-binding' AND id=?");
@@ -101,6 +102,7 @@ export function daikinHome(db: DatabaseSync, adapter: DaikinAdapter, blocked: ()
         if (next || current.reachable) update.run(encode({...current,...(next ?? {reachable:false})}),id);
         if (next) readLog.confirmed(id);
         else readLog.failed(id,reason);
+        observe?.(id,'daikin',next,{known:current});
       }
     }
     await Promise.allSettled(Array.from({length:4},worker)).then(results=>{

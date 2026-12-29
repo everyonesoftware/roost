@@ -42,6 +42,13 @@ let scheduleLocation = null;
 let scheduleReadZone = null;
 let scheduleLocationDialog = null;
 let scheduleReturnId = null;
+let stateCatalog = null;
+let stateLoading = false;
+let stateEditor = null;
+let stateDraft = null;
+let statePending = null;
+let stateError = '';
+let stateReturnId = null;
 let accountListLoaded = false;
 let accountLoading = false;
 let urlsBusy = false;
@@ -123,6 +130,9 @@ function resetView() {
   schedules = scheduleEditor = scheduleDraft = schedulePending = scheduleLocation = scheduleReadZone = scheduleLocationDialog = scheduleReturnId = null;
   schedulesLoading = false;
   scheduleError = '';
+  stateCatalog = stateEditor = stateDraft = statePending = stateReturnId = null;
+  stateLoading = false;
+  stateError = '';
   el('automation-chooser').close();
   el('schedule-location').close();
   el('schedule-location-form').reset();
@@ -406,6 +416,7 @@ async function loadHome(focus = false) {
   if (deviceDetail && hasDeviceDetail(devices?.find(row => row.id === deviceDetail.id))) loadDeviceHistory();
   if (page === 'automations' && !automations) loadAutomations();
   if (page === 'automations' && !schedules) loadSchedules();
+  if (page === 'automations' && !stateCatalog) loadStateAutomations();
 }
 
 const virtualIsPaused = (device, rules = automations) => rules?.some(rule => rule.virtual_device_id === device.id && !rule.enabled) ?? false;
@@ -651,6 +662,7 @@ const automationNotice = '<div class="automation-notice"><p id="automation-statu
 
 function renderAutomations() {
   if (scheduleEditor !== null) return renderScheduleEditor();
+  if (stateEditor !== null) return renderStateEditor();
   if (automationEditor !== null && !automationDraft && !automationLoading && !homeLoading && !mutation && !automationPending && automations && devices) {
     const rule = automations.find(row => row.id === automationEditor);
     if (rule || automationEditor === '') automationDraft = makeAutomationDraft(rule);
@@ -663,15 +675,16 @@ function renderAutomations() {
         !devices ? `<p class="muted">Could not load devices.</p>${retryHome}` :
         !automationPending ? '<p class="muted">This automation is unavailable.</p>' : ''}${automationNotice}`;
   } else if (automationEditor === null) {
-    const locked = (!automations && !schedules) || !devices || homeLoading || !!automationPending || !!mutation;
-    const rows = `${scheduleRows()}${automations ? automationRows() : ''}`;
+    const locked = automationChooserLocked();
+    const rows = `${scheduleRows()}${automations ? automationRows() : ''}${stateAutomationRows()}`;
     view.innerHTML = `<section class="automations"><div class="pagehead"><div><h1 tabindex="-1">Automations</h1><p>Set up what Roost should do when something changes.</p></div>${owner() ? `<button class="primary" type="button" data-new-automation aria-disabled="${locked}">${icon('plus')}New automation</button>` : ''}</div>${
       rows ? `<div class="panel automation-list">${rows}</div>` :
-      schedules && automations ? `<div class="panel blank"><h2>No automations yet</h2></div>` : ''
+      schedules && automations && !stateLoading ? '<div class="panel blank"><h2>No automations yet</h2></div>' : ''
     }${automationLoading ? '<p class="muted" role="status">Loading sync automations…</p>' : !automations ? '<button class="soft" type="button" data-retry-automations>Retry sync automations</button>' : ''}${
       schedulesLoading ? '<p class="muted" role="status">Loading scheduled actions…</p>' : !schedules ? '<button class="soft" type="button" data-retry-schedules>Retry scheduled actions</button>' : ''
-    }${automationNotice}${scheduleNotice}</section>`;
+    }${stateLoading ? '<p class="muted" role="status">Loading device state automations…</p>' : !stateCatalog ? '<button class="soft" type="button" data-retry-state>Retry device state automations</button>' : ''}${automationNotice}${scheduleNotice}${stateNotice}</section>`;
     renderScheduleNotice();
+    renderStateNotice();
   } else {
     if (!el('automation-form')) {
       const draft = automationDraft;
@@ -692,6 +705,361 @@ function renderAutomations() {
   text('automation-error', automationError);
   view.querySelector('[data-check-automation]').hidden = !automationPending?.ack || !!mutation;
   view.querySelector('[data-dismiss-automation]').hidden = !automationPending || !!mutation;
+}
+
+const statePath = 'state-automations';
+const stateRuleLimit = 16;
+const stateProperties = {
+  temperature_c:{label:'Temperature', type:'temperature'},
+  outdoor_temperature_c:{label:'Outdoor temperature', type:'temperature'},
+  humidity_percent:{label:'Humidity', type:'percent'},
+  on:{label:'Power', type:'boolean'},
+  power_on:{label:'Power', type:'boolean'},
+  setpoint_c:{label:'Setpoint', type:'temperature'},
+};
+const stateOperators = {
+  less_than:['Less than', 'Runs on every fresh reading below the value, even if the reading hasn’t changed.'],
+  goes_below:['Goes below', 'Runs on the first reading below the value. It can’t run again until a reading goes strictly above the value. A reading exactly at the value doesn’t reset it.'],
+  greater_than:['Greater than', 'Runs on every fresh reading above the value, even if the reading hasn’t changed.'],
+  goes_above:['Goes above', 'Runs on the first reading above the value. It can’t run again until a reading goes strictly below the value. A reading exactly at the value doesn’t reset it.'],
+  equal:['Equal to', 'The new reading matches the value exactly and the previous reading didn’t.'],
+  not_equal:['Not equal to', 'The previous reading matched the value exactly and the new reading doesn’t.'],
+  any_change:['Any change', 'The new reading differs from the previous one. No comparison value needed.'],
+};
+const stateActions = {on:'Turn on', off:'Turn off'};
+const stateResult = {confirmed:'Confirmed', unconfirmed:'Unconfirmed', conflict:'Conflict'};
+const stateOperatorKeys = property => !Object.hasOwn(stateProperties, property) ? [] : stateProperties[property].type === 'boolean' ?
+  ['equal', 'not_equal', 'any_change'] : Object.keys(stateOperators);
+const validStateRule = rule => rule && validKey(rule.source_id) && validKey(rule.target_id) && rule.source_id !== rule.target_id &&
+  stateOperatorKeys(rule.property).includes(rule.operator) && typeof rule.on === 'boolean' && (rule.operator === 'any_change' ?
+    rule.value === null : stateProperties[rule.property].type === 'boolean' ? typeof rule.value === 'boolean' : Number.isFinite(rule.value));
+const validStateRecord = row => row && validKey(row.id) && Number.isSafeInteger(row.revision) && row.revision > 0 &&
+  validKey(row.name) && typeof row.enabled === 'boolean' && Array.isArray(row.rules) && row.rules.length && row.rules.every(validStateRule) &&
+  (row.last === null || (row.last && validInstant(row.last.at) && Object.hasOwn(stateResult, row.last.outcome) &&
+    Number.isSafeInteger(row.last.rule) && row.last.rule >= 0 && row.last.rule < row.rules.length && typeof row.last.on === 'boolean'));
+const uniqueStateIds = rows => new Set(rows.map(row => row.id)).size === rows.length;
+const validStateDevice = device => device && validKey(device.id) && validKey(device.name) &&
+  (device.room === null || typeof device.room === 'string') && Array.isArray(device.properties) &&
+  device.properties.every(property => typeof property === 'string') && Array.isArray(device.actions) &&
+  device.actions.every(action => typeof action === 'string');
+const stateDevice = id => stateCatalog?.devices.find(device => device.id === id);
+const stateDeviceLabel = device => `${device.name}${device.room ? ` · ${device.room}` : ''}`;
+const stateSources = () => stateCatalog.devices.filter(device => device.properties.some(property => Object.hasOwn(stateProperties, property)));
+const stateTargets = source => stateCatalog.devices.filter(device => device.id !== source && device.actions.some(action => Object.hasOwn(stateActions, action)));
+const stateRuleBody = ({source_id, property, operator, value, target_id, on}) => ({source_id, property, operator, value, target_id, on});
+const stateBody = ({name, enabled, rules}) => ({name, enabled, rules:rules.map(stateRuleBody)});
+function stateDecimalRatio(entry) {
+  const [mantissa, exponent = '0'] = entry.toLowerCase().split('e');
+  const places = (mantissa.split('.')[1]?.length ?? 0) - Number(exponent);
+  const digits = BigInt(mantissa.replace('.', ''));
+  return places > 0 ? [digits, 10n ** BigInt(places)] : [digits * 10n ** BigInt(-places), 1n];
+}
+
+function stateRoundedRatio(numerator, denominator) {
+  // Every binary64 rounding midpoint lies on the 10^-1075 decimal grid.
+  // Keep one sticky digit beyond that grid to distinguish a tie from just above it.
+  const magnitude = numerator < 0n ? -numerator : numerator;
+  const scaled = magnitude * 10n ** 1075n;
+  const digits = scaled / denominator;
+  const sticky = scaled % denominator === 0n ? '0' : '1';
+  return Number(`${numerator < 0n ? '-' : ''}${digits}${sticky}e-1076`);
+}
+
+function stateCelsius(entry, number, units) {
+  if (units !== 'F' || !Number.isFinite(number)) return number;
+  if (number === 0) return -160 / 9; // Includes entries tiny enough to underflow as Fahrenheit.
+  const [digits, scale] = stateDecimalRatio(entry);
+  return stateRoundedRatio(5n * digits - 160n * scale, 9n * scale);
+}
+function stateDegrees(value, units) {
+  if (units !== 'F' || !Number.isFinite(value)) return value;
+  const [digits, scale] = stateDecimalRatio(String(value));
+  // C × 9/5 + 32 terminates in decimal. Prefer the shorter number spelling
+  // only if re-entering it would reproduce the stored Celsius threshold.
+  const numerator = 18n * digits + 320n * scale;
+  const places = String(scale).length;
+  const magnitude = String(numerator < 0n ? -numerator : numerator).padStart(places + 1, '0');
+  const fraction = magnitude.slice(-places).replace(/0+$/, '');
+  const exact = `${numerator < 0n ? '-' : ''}${magnitude.slice(0, -places)}${fraction ? `.${fraction}` : ''}`;
+  const number = Number(exact), shorter = String(number);
+  return shorter.length < exact.length && stateCelsius(shorter, number, 'F') === value ? shorter : exact;
+}
+const stateEntry = (value, property, units) => value === null ? '' : typeof value === 'boolean' ? (value ? 'on' : 'off') :
+  String(stateProperties[property]?.type === 'temperature' ? stateDegrees(value, units) : value);
+const newStateRule = (rule = {source_id:'', property:'', operator:'', value:null, target_id:'', on:null}) =>
+  ({...stateRuleBody(rule), units:'F', entry:stateEntry(rule.value, rule.property, 'F')});
+const hasStatePair = () => stateSources().some(device => stateTargets(device.id).length);
+const stateIsLocked = () => !!(mutation || statePending || stateLoading);
+const stateRuleSupported = rule => stateDevice(rule.source_id)?.properties.includes(rule.property) &&
+  stateDevice(rule.target_id)?.actions.includes(rule.on ? 'on' : 'off');
+const stateNotice = `<div class="automation-notice"><p id="state-status" class="muted" role="status"></p><p id="state-error" class="error" role="alert"></p>
+  <div class="automation-actions"><button class="soft" type="button" data-check-state hidden>Check again</button><button class="soft" type="button" data-dismiss-state hidden>Close without confirmation</button></div></div>`;
+
+function stateAutomationRows() {
+  return (stateCatalog?.automations ?? []).map(row => {
+    const toggle = row.enabled ? 'Pause' : 'Resume';
+    const rules = row.rules.map(rule => {
+      const source = stateDevice(rule.source_id)?.name ?? 'Unavailable device';
+      const target = stateDevice(rule.target_id)?.name ?? 'Unavailable device';
+      const property = stateProperties[rule.property];
+      const value = rule.value === null ? '' : typeof rule.value === 'boolean' ? (rule.value ? ' On' : ' Off') :
+        property.type === 'temperature' ? ` ${stateDegrees(rule.value, 'F')} °F (${rule.value} °C)` : ` ${rule.value}%`;
+      return `<small>When ${escape(source)} · ${property.label} · ${stateOperators[rule.operator][0]}${escape(value)} → ${stateActions[rule.on ? 'on' : 'off']} ${escape(target)}</small>`;
+    }).join('');
+    const last = row.last;
+    const result = last ? `${stateResult[last.outcome]} · Rule ${last.rule + 1} · ${stateActions[last.on ? 'on' : 'off']} · <time datetime="${escape(last.at)}">${escape(new Date(last.at).toLocaleString())}</time>` : 'No runs yet';
+    const canToggle = !stateIsLocked() && (row.enabled || row.rules.every(stateRuleSupported));
+    return `<div class="item schedule-item state-item"><span class="symbol">${icon('state')}</span><div class="itemtext"><div class="automation-name"><strong>${escape(row.name)}</strong><small class="automation-status${row.enabled ? ' enabled' : ''}">${row.enabled ? 'Enabled' : 'Paused'}</small></div><small>Device state</small><div class="state-summaries">${rules}</div><small>Last result: ${result}</small></div>${owner() ?
+      `<div class="automation-actions"><button class="soft" type="button" data-toggle-state="${escape(row.id)}" aria-label="${toggle} ${escape(row.name)}" aria-disabled="${!canToggle}"${!canToggle && !stateIsLocked() ? ' title="Edit unavailable rules before resuming"' : ''}>${toggle}</button><button class="soft" type="button" data-edit-state="${escape(row.id)}" aria-label="Edit ${escape(row.name)}" aria-disabled="${stateIsLocked()}">Edit</button></div>` : ''}</div>`;
+  }).join('');
+}
+
+function renderStateNotice() {
+  text('state-error', stateError);
+  text('state-status', statePending && mutation === statePending ? 'Checking the automation change…' : '');
+  view.querySelector('[data-check-state]').hidden = !statePending || !!mutation;
+  view.querySelector('[data-dismiss-state]').hidden = !statePending || !!mutation;
+}
+
+function stateOptions(entries, selected, placeholder = '') {
+  const missing = selected && !entries.some(([id]) => id === selected);
+  return `<option value="" disabled${!selected || missing ? ' selected' : ''}>${missing && placeholder ? 'Saved choice unavailable' : placeholder}</option>${
+    entries.map(([id, label]) => `<option value="${escape(id)}"${id === selected ? ' selected' : ''}>${escape(label)}</option>`).join('')}`;
+}
+
+function stateSelect(name, label, entries, value, placeholder = '', enabled = true) {
+  return `<label class="schedule-field"><span>${label}</span><select name="${name}" required${enabled ? '' : ' disabled'}>${stateOptions(entries, value, placeholder)}</select></label>`;
+}
+
+function stateRuleMarkup(rule, index) {
+  const sources = stateSources().map(device => [device.id, stateDeviceLabel(device)]);
+  const source = stateDevice(rule.source_id);
+  const props = [...new Set(source?.properties)].filter(key => Object.hasOwn(stateProperties, key)).map(key => [key, stateProperties[key].label]);
+  const operators = props.some(([key]) => key === rule.property) ? stateOperatorKeys(rule.property).map(key => [key, stateOperators[key][0]]) : [];
+  const targets = stateTargets(rule.source_id).map(device => [device.id, stateDeviceLabel(device)]);
+  const target = targets.some(([id]) => id === rule.target_id) && stateDevice(rule.target_id);
+  const actions = [...new Set(target?.actions)].filter(key => Object.hasOwn(stateActions, key)).map(key => [key, stateActions[key]]);
+  const type = stateProperties[rule.property]?.type;
+  const showValue = rule.operator !== 'any_change' && operators.some(([key]) => key === rule.operator);
+  const temperature = type === 'temperature';
+  const value = type === 'boolean' ? stateSelect('value', 'Value', [['on', 'On'], ['off', 'Off']], rule.entry, 'Choose value') :
+    `<div class="state-value"><label class="schedule-field"><span>Value${temperature ? '' : ' (%)'}</span><input name="value" type="number" inputmode="decimal" step="any"${temperature ? '' : ' min="0" max="100"'} required value="${escape(rule.entry)}"></label>${temperature ?
+      stateSelect('units', 'Units', [['F', '°F'], ['C', '°C']], rule.units) : ''}</div>`;
+  return `<section class="state-rule" data-state-rule="${index}" aria-labelledby="state-rule-title-${index}"><header class="state-rulehead"><h3 id="state-rule-title-${index}">Rule ${index + 1}</h3>${
+    stateDraft.rules.length > 1 ? `<button type="button" class="ghost icon" data-remove-state-rule="${index}" aria-label="Remove rule ${index + 1}">${icon('close')}</button>` : ''}</header><div class="state-line state-when"><h4>When</h4>${
+    stateSelect('source_id', 'Source device', sources, rule.source_id, 'Choose device')}${
+    stateSelect('property', 'Property', props, rule.property, 'Choose property', !!props.length)}${
+    stateSelect('operator', 'Changes how?', operators, rule.operator, '', !!operators.length)}${showValue ? value : ''}</div><div class="state-line state-then"><h4>Then</h4>${
+    stateSelect('target_id', 'Target device', targets, rule.target_id, 'Choose device', !!source && !!targets.length)}${
+    stateSelect('on', 'Action', actions, rule.on === null ? '' : rule.on ? 'on' : 'off', 'Choose action', !!actions.length)}</div></section>`;
+}
+
+function renderStateRules(index) {
+  const container = el('state-rule-list');
+  container.innerHTML = stateDraft.rules.map(stateRuleMarkup).join('');
+  view.querySelector('[data-add-state-rule]').disabled = stateDraft.rules.length >= stateRuleLimit;
+  container.children[index]?.querySelector('[name="source_id"]')?.focus();
+}
+
+function renderStateEditor() {
+  const heading = stateEditor ? 'Edit device state automation' : 'Device state automation';
+  const back = `<button class="link automation-back" type="button" data-back-state>${icon('arrow')}Automations</button>`;
+  const row = stateCatalog?.automations.find(row => row.id === stateEditor);
+  if (!stateDraft && !stateLoading && stateCatalog && (!stateEditor || row)) {
+    stateDraft = {name:row?.name ?? '', enabled:row?.enabled ?? false, revision:row?.revision, rules:row ? row.rules.map(newStateRule) : [newStateRule()]};
+  }
+  if (!stateDraft) {
+    view.innerHTML = `<section class="automations state-editor">${back}<div class="pagehead"><h1 tabindex="-1">${heading}</h1></div>${stateLoading ?
+      '<p class="muted" role="status">Loading device state automations…</p>' : !stateCatalog ? '<button class="soft" type="button" data-retry-state>Retry device state automations</button>' :
+      '<p class="muted">This automation is unavailable.</p>'}${stateNotice}</section>`;
+  } else if (!el('state-automation-form')) {
+    view.innerHTML = `<section class="automations state-editor">${back}<div class="pagehead"><div><h1 tabindex="-1">${heading}</h1><p>When a property changes on one device, run an action on another.</p></div></div>
+      <form class="panel" id="state-automation-form" method="post"><div class="state-body"><fieldset id="state-fields">
+        <label class="schedule-field"><span>Name</span><input id="state-name" name="name" value="${escape(stateDraft.name)}" maxlength="64" placeholder="Automation name" required></label>
+        ${hasStatePair() ? '' : '<p class="muted">A device state rule needs a readable source and a different device that supports on or off.</p>'}
+        <div class="state-ruleintro"><h2>Rules</h2><details id="state-rules-help"><summary>How triggers work</summary><div class="state-guide"><dl>${
+          Object.values(stateOperators).map(([label, note]) => `<dt>${label}</dt><dd>${note}</dd>`).join('')}</dl><p class="muted">Roost withholds commands when rules request opposite states for the same device or sync group.</p><p class="muted">Temperature comparisons use the unrounded reading. For example, a reading displayed as 32°F could be 32.4°F, which won’t trigger <strong>Equal to 32°F</strong>.</p></div></details></div>
+        <div id="state-rule-list"></div><div><button class="soft" type="button" data-add-state-rule>${icon('plus')}Add rule</button></div></fieldset>${stateNotice}</div>
+        <footer class="automation-footer"><button type="button" class="soft" data-back-state>Cancel</button><button type="submit" class="primary" data-save-state>${stateEditor ? 'Save changes' : 'Save automation'}</button></footer></form></section>`;
+    renderStateRules();
+  }
+  if (stateDraft) {
+    el('state-fields').disabled = stateIsLocked();
+    view.querySelector('[data-save-state]').disabled = stateIsLocked() || !hasStatePair() || !!stateDraft.stale;
+  }
+  view.querySelectorAll('[data-back-state]').forEach(button => { button.disabled = !!(mutation || statePending); });
+  renderStateNotice();
+}
+
+async function readStateCatalog() {
+  const result = await api(statePath);
+  if (!Array.isArray(result?.automations) || !result.automations.every(validStateRecord) || !uniqueStateIds(result.automations) ||
+      !Array.isArray(result.devices) || !result.devices.every(validStateDevice) || !uniqueStateIds(result.devices)) {
+    throw new Error('The server returned an invalid device state automation list.');
+  }
+  return result;
+}
+
+async function loadStateAutomations() {
+  if (!profile || stateIsLocked()) return;
+  const turn = generation;
+  stateLoading = true;
+  stateError = '';
+  if (page === 'automations') render();
+  try {
+    const result = await readStateCatalog();
+    if (turn === generation) stateCatalog = result;
+  } catch (e) {
+    if (turn !== generation) return;
+    if (e.status === 401) return refresh(true);
+    stateError = 'Could not load device state automations.';
+  } finally {
+    if (turn === generation) {
+      stateLoading = false;
+      if (page === 'automations') render();
+    }
+  }
+}
+
+function editStateAutomation(id = '') {
+  if (!owner() || stateIsLocked() || !stateCatalog || (id && !stateCatalog.automations.some(row => row.id === id))) return;
+  navigate({page:'automations', state:id}, {parent:location.hash});
+}
+
+async function saveStateAutomation(write) {
+  if (!owner() || page !== 'automations' || mutation || stateLoading || (write ? statePending : !statePending)) return;
+  const operation = write ?? statePending, turn = generation;
+  const matches = row => validStateRecord(row) && (operation.id ? row.id === operation.id : !stateCatalog?.automations.some(item => item.id === row.id)) &&
+    JSON.stringify(stateBody(row)) === JSON.stringify(stateBody(operation.body)) &&
+    row.revision === (operation.revision ?? (operation.body.revision ?? 0) + 1);
+  statePending = mutation = operation;
+  stateError = '';
+  controlRevision++;
+  render();
+  let verified = false;
+  try {
+    if (write) {
+      const row = await api(write.id ? `${statePath}/${encodeURIComponent(write.id)}` : statePath, write.id ? 'PUT' : 'POST', write.body);
+      if (turn !== generation) return;
+      if (!matches(row)) throw new Error('Unexpected acknowledgement.');
+      operation.id = row.id;
+      operation.revision = row.revision;
+    }
+    const result = await readStateCatalog();
+    if (turn !== generation) return;
+    if (!operation.id) {
+      stateCatalog = result;
+      throw new Error('The server did not identify the new automation.');
+    }
+    const row = result.automations.find(item => item.id === operation.id);
+    if (!matches(row)) throw new Error('The saved automation did not match the requested change.');
+    stateCatalog = result;
+    statePending = null;
+    verified = true;
+  } catch (e) {
+    if (turn !== generation) return;
+    if (e.status === 401) return refresh(true);
+    const rejected = write && operation.revision === undefined && e.hasServerError && [400, 403, 404, 409, 422].includes(e.status);
+    if (rejected) {
+      statePending = null;
+      if (e.status === 409) {
+        if (operation.draft) operation.draft.stale = true;
+        stateError = operation.draft ? 'This automation changed elsewhere. Return to Automations and reopen it before saving.' :
+          'This automation changed elsewhere. Review its current settings before trying again.';
+        try {
+          const result = await readStateCatalog();
+          if (turn === generation) stateCatalog = result;
+        } catch (failure) {
+          if (turn === generation && failure.status === 401) return refresh(true);
+        }
+      } else stateError = message(e);
+    } else {
+      stateError = operation.id ? 'Could not confirm the device state automation change. Check again to read it without repeating the write.' :
+        'Could not confirm which automation was created. Check the automation list before creating it again.';
+    }
+  } finally {
+    if (turn === generation) {
+      mutation = null;
+      if (verified && operation.draft === stateDraft && stateEditor !== null && page === 'automations') {
+        stateReturnId = operation.id;
+        returnTo({page:'automations'});
+      } else {
+        render();
+        if (page === 'automations' && el('state-error') && (stateEditor === null || operation.draft === stateDraft)) {
+          if (statePending) view.querySelector('[data-check-state]')?.focus();
+          else if (!operation.draft) focusStateButton('toggleState', operation.id);
+        }
+      }
+    }
+  }
+}
+
+function focusStateButton(key, id) {
+  [...view.querySelectorAll('[data-new-automation], [data-edit-state], [data-toggle-state]')].find(button => button.dataset[key] === id)?.focus();
+}
+
+function changeStateRule(target) {
+  const card = target.closest('[data-state-rule]');
+  if (!card || !stateDraft || stateIsLocked()) return;
+  const index = Number(card.dataset.stateRule), rule = stateDraft.rules[index];
+  const {name, value} = target;
+  if (name === 'value') {
+    rule.entry = value;
+    const type = stateProperties[rule.property].type;
+    const number = target.valueAsNumber;
+    rule.value = !value ? null : type === 'boolean' ? value === 'on' : type === 'temperature' ? stateCelsius(value, number, rule.units) : number;
+    return;
+  }
+  if (name === 'units') {
+    rule.units = value;
+    rule.entry = stateEntry(rule.value, rule.property, value);
+  } else if (name === 'source_id') {
+    rule.source_id = value;
+    if (!stateDevice(value)?.properties.includes(rule.property)) {
+      rule.property = rule.operator = rule.entry = '';
+      rule.value = null;
+    }
+    if (rule.target_id === value) { rule.target_id = ''; rule.on = null; }
+  } else if (name === 'property') {
+    if (rule.property !== value) { rule.value = null; rule.entry = ''; }
+    rule.property = value;
+    if (!stateOperatorKeys(value).includes(rule.operator)) rule.operator = '';
+  } else if (name === 'operator') {
+    rule.operator = value;
+    if (value === 'any_change') { rule.value = null; rule.entry = ''; }
+  } else if (name === 'target_id') {
+    rule.target_id = value;
+    if (!stateDevice(value)?.actions.includes(rule.on ? 'on' : 'off')) rule.on = null;
+  } else if (name === 'on') {
+    rule.on = value === '' ? null : value === 'on';
+    return;
+  } else return;
+  card.outerHTML = stateRuleMarkup(rule, index);
+  el('state-rule-list').children[index]?.querySelector(`[name="${name}"]`)?.focus({preventScroll:true});
+}
+
+function submitStateAutomation(form) {
+  if (!owner() || !stateDraft || stateEditor === null || stateIsLocked() || stateDraft.stale) return;
+  const name = form.elements.name.value.trim();
+  if (!name) {
+    text('state-error', 'Enter a name for this automation.');
+    form.elements.name.focus();
+    return;
+  }
+  if (new TextEncoder().encode(name).length > 120) {
+    text('state-error', 'Enter a shorter name for this automation.');
+    form.elements.name.focus();
+    return;
+  }
+  const body = stateBody({...stateDraft, name});
+  const incomplete = body.rules.findIndex(rule => !validStateRule(rule) || !stateRuleSupported(rule));
+  if (incomplete !== -1) {
+    text('state-error', `Complete the source, condition and action for rule ${incomplete + 1}.`);
+    el('state-rule-list').children[incomplete]?.querySelector('[name="source_id"]')?.focus();
+    return;
+  }
+  if (stateEditor) body.revision = stateDraft.revision;
+  saveStateAutomation({id:stateEditor || null, draft:stateDraft, body});
 }
 
 const scheduleRepeats = {daily:'Every day', weekdays:'Weekdays', weekends:'Weekends'};
@@ -1105,8 +1473,14 @@ function editAutomation(rule) {
   navigate({page:'automations', editor:rule?.id ?? ''}, {parent:location.hash});
 }
 
+function automationChooserLocked() {
+  const existingReady = !!(automations || schedules) && !!devices && !homeLoading;
+  const stateReady = !!stateCatalog && !stateLoading;
+  return !!(mutation || automationPending) || (!existingReady && !stateReady);
+}
+
 function openAutomationChooser() {
-  if (!owner() || mutation || automationPending || (!automations && !schedules) || !devices || page !== 'automations') return;
+  if (!owner() || automationChooserLocked() || page !== 'automations') return;
   const chooser = el('automation-chooser');
   updateAutomationChooser();
   chooser.showModal();
@@ -1114,8 +1488,9 @@ function openAutomationChooser() {
 
 function updateAutomationChooser() {
   const chooser = el('automation-chooser');
-  chooser.querySelector('[data-choose-schedule]').disabled = !schedules || schedulesLoading || !!schedulePending;
-  chooser.querySelector('[data-choose-sync]').disabled = !automations || automationLoading || !!automationPending;
+  chooser.querySelector('[data-choose-schedule]').disabled = !schedules || schedulesLoading || !!schedulePending || !devices || homeLoading;
+  chooser.querySelector('[data-choose-sync]').disabled = !automations || automationLoading || !!automationPending || !devices || homeLoading;
+  chooser.querySelector('[data-choose-state]').disabled = !stateCatalog || stateLoading || !!statePending;
 }
 
 function makeAutomationDraft(rule) {
@@ -1647,7 +2022,7 @@ function render(focus = false) {
   if (!profile) return;
   if (el('automation-chooser').open) updateAutomationChooser();
   const previous = document.activeElement;
-  const keys = ['power', 'refreshDevice', 'manageDevice', 'deviceRoom', 'deviceDetail', 'backDevice', 'editDevice', 'retryHistory', 'tab', 'open', 'retryHome', 'toggleAutomation', 'newAutomation', 'editAutomation', 'retryAutomations', 'toggleSchedule', 'editSchedule', 'retrySchedules'];
+  const keys = ['power', 'refreshDevice', 'manageDevice', 'deviceRoom', 'deviceDetail', 'backDevice', 'editDevice', 'retryHistory', 'tab', 'open', 'retryHome', 'toggleAutomation', 'newAutomation', 'editAutomation', 'retryAutomations', 'toggleSchedule', 'editSchedule', 'retrySchedules', 'toggleState', 'editState', 'retryState', 'checkState', 'dismissState'];
   const active = view.contains(previous) && keys.find(key => Object.hasOwn(previous.dataset, key));
   const activeValue = active && previous.dataset[active];
   const activeOn = active === 'power' ? previous.dataset.on : undefined;
@@ -2499,6 +2874,10 @@ function readRoute() {
   if (section === undefined && pages.includes(page)) return {page};
   if (page === 'settings' && item === undefined && ['integrations', 'zigbee', 'household', 'access', 'logs'].includes(section)) return {page, tab:section};
   if (page === 'automations' && section === 'new' && item === undefined) return {page, editor:''};
+  if (page === 'automations' && section === 'state' && !extra.length) {
+    try { return {page, state:item === undefined ? '' : decodeURIComponent(item)}; }
+    catch { return {page}; }
+  }
   if (page === 'automations' && section === 'schedule' && item === undefined) return {page, schedule:''};
   if (page === 'automations' && section === 'schedule' && item && !extra.length) {
     try { return {page, schedule:decodeURIComponent(item)}; }
@@ -2517,8 +2896,9 @@ function readRoute() {
   return {page:'home'};
 }
 
-function routeHash({page, tab, id, editor, schedule}) {
+function routeHash({page, tab, id, editor, schedule, state}) {
   if (id) return `#/${page === 'home' ? 'home/devices' : 'devices'}/${encodeURIComponent(id)}`;
+  if (state !== undefined) return state ? `#/automations/state/${encodeURIComponent(state)}` : '#/automations/state';
   if (schedule !== undefined) return schedule ? `#/automations/schedule/${encodeURIComponent(schedule)}` : '#/automations/schedule';
   if (editor !== undefined) return editor ? `#/automations/edit/${encodeURIComponent(editor)}` : '#/automations/new';
   if (page === 'home') return '';
@@ -2545,8 +2925,10 @@ function applyRoute(route, focus = true, initial = false) {
   const nextTab = unavailableTab ? 'integrations' : route.tab ?? 'integrations';
   const nextEditor = owner() ? route.editor ?? null : null;
   const nextSchedule = owner() ? route.schedule ?? null : null;
+  const nextState = owner() ? route.state ?? null : null;
   const previousPage = page, previousId = deviceDetail?.id, previousEditor = automationEditor, previousSchedule = scheduleEditor;
-  if (!initial && page === route.page && tab === nextTab && previousId === route.id && previousEditor === nextEditor && previousSchedule === nextSchedule) return;
+  const previousState = stateEditor, refreshState = stateDraft?.stale;
+  if (!initial && page === route.page && tab === nextTab && previousId === route.id && previousEditor === nextEditor && previousSchedule === nextSchedule && previousState === nextState) return;
   el('automation-chooser').close();
   if (scheduleLocationDialog) closeScheduleLocation(false);
   if (wizard.open && !flowLocked()) closeWizard(false);
@@ -2559,6 +2941,12 @@ function applyRoute(route, focus = true, initial = false) {
   tab = nextTab;
   automationEditor = nextEditor;
   scheduleEditor = nextSchedule;
+  stateEditor = nextState;
+  if (previousState !== nextState) {
+    stateDraft = null;
+    if (!statePending) stateError = '';
+    if (el('state-automation-form')) view.replaceChildren();
+  }
   if (previousSchedule !== nextSchedule) {
     scheduleDraft = null;
     if (!schedulePending) scheduleError = '';
@@ -2568,9 +2956,10 @@ function applyRoute(route, focus = true, initial = false) {
   deviceDetail = route.id ? {id:route.id, days:1, history:null, error:'', pending:false, request:0} : null;
   text('home-status'); text('home-error');
   if (initial) return loadHome(focus);
+  if (page === 'automations' && (!stateCatalog || previousPage !== page || refreshState)) loadStateAutomations();
   if (page === 'automations' && (!schedules || previousPage !== page) && !homeLoading) loadSchedules();
   if (page === 'automations' && (!automations || previousPage !== page) && !homeLoading && !automationLoading && !automationPending && !mutation && !automationDraft) return loadAutomations(focus);
-  render(focus && (previousPage !== page || previousId !== route.id || previousEditor !== nextEditor || previousSchedule !== nextSchedule));
+  render(focus && (previousPage !== page || previousId !== route.id || previousEditor !== nextEditor || previousSchedule !== nextSchedule || previousState !== nextState));
   if (deviceDetail && hasDeviceDetail(devices?.find(row => row.id === deviceDetail.id))) loadDeviceHistory();
   if (previousPage === page && previousId && !deviceDetail) {
     [...view.querySelectorAll('[data-device-detail]')].find(button => button.dataset.deviceDetail === previousId)?.focus();
@@ -2583,6 +2972,11 @@ function applyRoute(route, focus = true, initial = false) {
     const previous = scheduleReturnId || previousSchedule;
     scheduleReturnId = null;
     (previous ? [...view.querySelectorAll('[data-edit-schedule]')].find(button => button.dataset.editSchedule === previous) : view.querySelector('[data-new-automation]'))?.focus();
+  }
+  if (page === 'automations' && previousState !== null && nextState === null && nextSchedule === null && nextEditor === null) {
+    const previous = stateReturnId || previousState;
+    stateReturnId = null;
+    focusStateButton(previous ? 'editState' : 'newAutomation', previous);
   }
 }
 
@@ -2730,17 +3124,24 @@ document.addEventListener('scroll', event => {
   view.querySelectorAll('.schedule-picker:popover-open').forEach(menu => { if (!menu.contains(event.target)) positionSchedulePicker(menu); });
 }, true);
 view.addEventListener('input', ({target}) => {
+  if (target.matches('#state-rule-list input[name="value"]')) changeStateRule(target);
   if (!target.matches('[data-schedule-time]')) return;
   target.removeAttribute('aria-invalid');
   target.closest('.schedule-time-editor').querySelector('.error').hidden = true;
 });
 view.addEventListener('change', ({target}) => {
+  if (target.matches('#state-rule-list select')) changeStateRule(target);
   if (scheduleDraft && !mutation && !schedulePending && target.matches('[data-schedule-action]')) {
     scheduleDraft.rules[target.dataset.scheduleAction].on = target.value === 'true';
   }
 });
 view.addEventListener('keydown', event => {
   if (event.isComposing) return;
+  if (event.key === 'Escape' && stateEditor !== null && !event.defaultPrevented && !mutation && !statePending) {
+    event.preventDefault();
+    returnTo({page:'automations'});
+    return;
+  }
   const menu = event.target.closest('.schedule-picker:popover-open');
   if (!menu) return;
   if (event.key === 'Escape') {
@@ -2782,6 +3183,11 @@ el('schedule-location-form').addEventListener('submit', event => {
   updateScheduleLocation({name, latitude:solar ? fields.latitude.valueAsNumber : null, longitude:solar ? fields.longitude.valueAsNumber : null, time_zone});
 });
 view.addEventListener('submit', event => {
+  if (event.target.id === 'state-automation-form') {
+    event.preventDefault();
+    submitStateAutomation(event.target);
+    return;
+  }
   if (event.target.id === 'schedule-form') {
     event.preventDefault();
     if (!scheduleDraft || scheduleEditor === null || mutation || schedulePending || !owner()) return;
@@ -2827,10 +3233,33 @@ document.addEventListener('click', event => {
     el('automation-chooser').close();
     view.querySelector('[data-new-automation]')?.focus();
   }
-  else if (has('chooseSync') || has('chooseSchedule')) {
+  else if (has('chooseSync') || has('chooseSchedule') || has('chooseState')) {
     el('automation-chooser').close();
     if (has('chooseSync')) editAutomation();
+    else if (has('chooseState')) editStateAutomation();
     else editSchedule();
+  }
+  else if (has('retryState')) loadStateAutomations();
+  else if (has('editState')) editStateAutomation(dataset.editState);
+  else if (has('toggleState')) {
+    const row = stateCatalog?.automations.find(row => row.id === dataset.toggleState);
+    if (row && !stateIsLocked() && (row.enabled || row.rules.every(stateRuleSupported))) saveStateAutomation({id:row.id, body:{...stateBody({...row, enabled:!row.enabled}), revision:row.revision}});
+  }
+  else if (has('checkState')) saveStateAutomation();
+  else if (has('dismissState') && !mutation && statePending) {
+    statePending = null;
+    stateError = '';
+    if (stateEditor !== null) returnTo({page:'automations'});
+    loadStateAutomations();
+  }
+  else if (has('backState') && !mutation && !statePending) returnTo({page:'automations'});
+  else if (stateDraft && !stateIsLocked() && has('addStateRule') && stateDraft.rules.length < stateRuleLimit) {
+    renderStateRules(stateDraft.rules.push(newStateRule()) - 1);
+  }
+  else if (stateDraft && !stateIsLocked() && has('removeStateRule') && stateDraft.rules.length > 1) {
+    const index = Number(dataset.removeStateRule);
+    stateDraft.rules.splice(index, 1);
+    renderStateRules(Math.min(index, stateDraft.rules.length - 1));
   }
   else if (has('retrySchedules')) loadSchedules();
   else if (has('editSchedule')) editSchedule(dataset.editSchedule);

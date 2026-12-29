@@ -4,6 +4,7 @@ import { json, jsonBody, Problem } from './http.js';
 import { forgetMysaDevice } from './home.js';
 import { MysaPairingFailure, type MysaAdapter, type MysaCandidate, type MysaEndpoint, type MysaPairing, type MysaReading } from './mysa.js';
 import { deviceReadLog, type RecordOperationalLog } from './operational-logs.js';
+import type { StateObservation } from './state-automation-home.js';
 
 const prefix = '/api/v1/integrations/mysa/';
 const physical = /^mysa\.[a-f0-9]{32}$/;
@@ -43,8 +44,8 @@ type Scan = {id: string; session: string; expires: number; candidates: Map<strin
 const unpack = (body: unknown) => JSON.parse(body instanceof Uint8Array ? Buffer.from(body).toString() : String(body));
 const privateSession = (req:Request) => createHash('sha256').update([req.headers.get('authorization'), req.headers.get('x-roost-session-context'), req.headers.get('cookie')].join('\n')).digest('hex');
 
-export function mysaHome(db: DatabaseSync, adapter: MysaAdapter, { blocked, localOrigin, pollMs = 60_000, recordLog }: {
-  blocked: () => boolean; localOrigin: string; pollMs?: number; recordLog: RecordOperationalLog;
+export function mysaHome(db: DatabaseSync, adapter: MysaAdapter, { blocked, localOrigin, pollMs = 60_000, recordLog, observe }: {
+  blocked: () => boolean; localOrigin: string; pollMs?: number; recordLog: RecordOperationalLog; observe?: StateObservation;
 }) {
   const readLog = deviceReadLog('mysa',recordLog);
   const logPairing = (stage:string,outcome:string) => {
@@ -93,6 +94,7 @@ export function mysaHome(db: DatabaseSync, adapter: MysaAdapter, { blocked, loca
     const receipt = savedAttempt.get(id);
     if (receipt?.phase === 'unpaired') {
       forgetMysaDevice(db,id);
+      observe?.(id,'mysa');
       retryUnpair.delete(id);
       for (const [owner,scan] of scans) if (scan.candidates.has(id)) scans.delete(owner);
     } else if (receipt?.phase === 'paired') {
@@ -133,12 +135,15 @@ export function mysaHome(db: DatabaseSync, adapter: MysaAdapter, { blocked, loca
         (reading.humidityPercent !== null &&
           (!Number.isFinite(reading.humidityPercent) || reading.humidityPercent < 0 || reading.humidityPercent > 100))) {
       if (markUnconfirmed(id)) readLog.failed(id,reading ? 'mysa-sensor' : 'unconfirmed');
+      observe?.(id,'mysa');
       return;
     }
     const device = getDevice(id);
     if (device) {
-      updateDevice.run(JSON.stringify({...device,...observation(reading)}),id);
+      const next = observation(reading);
+      updateDevice.run(JSON.stringify({...device,...next}),id);
       readLog.confirmed(id);
+      observe?.(id,'mysa',next,{known:device});
     }
   }
   function pollNow() {
@@ -222,6 +227,7 @@ export function mysaHome(db: DatabaseSync, adapter: MysaAdapter, { blocked, loca
       if (action === 'forget') {
         epoch++;
         forgetMysaDevice(db,id);
+        observe?.(id,'mysa');
         for (const [owner,scan] of scans) if (scan.candidates.has(id)) scans.delete(owner);
         return json({status:'forgotten'});
       }
@@ -256,6 +262,7 @@ export function mysaHome(db: DatabaseSync, adapter: MysaAdapter, { blocked, loca
         if (phase !== 'unpaired') {
           journal(id,'unpairing');
           markUnconfirmed(id);
+          observe?.(id,'mysa');
           const confirm = () => journal(id,'unpaired');
           try { await adapter.unpair(saved.endpoint,saved.pairing,confirm); confirm(); }
           catch {

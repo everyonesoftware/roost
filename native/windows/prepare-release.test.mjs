@@ -63,6 +63,7 @@ function payload() {
     ['backend/node_modules/better-auth/dist/index.mjs', 'export {};'],
     ['backend/web/accounts.html', `<meta name="roost-version" content="${version}">`],
     ['backend/schedule-home.js', 'fixture'], ['backend/schedule-solar.js', 'fixture'],
+    ['backend/state-automation-home.js', 'fixture'], ['backend/state-automation-rules.js', 'fixture'],
   ];
 }
 
@@ -225,6 +226,7 @@ for (const [title, change, error] of [
   ['missing installer', files => files.filter(([name]) => name !== 'service-install.ps1'), /missing.*service-install/i],
   ['missing runtime', files => files.filter(([name]) => name !== 'runtime/node.exe'), /missing.*node\.exe/i],
   ['missing backend', files => files.filter(([name]) => name !== 'backend/service.mjs'), /missing.*service\.mjs/i],
+  ['missing state automation evaluator', files => files.filter(([name]) => name !== 'backend/state-automation-rules.js'), /missing.*state-automation-rules\.js/i],
   ['missing bundled dependency', files => files.filter(([name]) => name !== 'backend/node_modules/better-auth/dist/index.mjs'), /missing.*better-auth/i],
   ['retired SmartThings connector', files => [...files, ['backend/smartthings.js', 'retired module']], /unexpected service ZIP entry/i],
   ['wrong version', files => files.map(([name, data]) => [name, name.endsWith('accounts.html') ? data.replace(version, '0.1.18') : data]), /embedded release version/],

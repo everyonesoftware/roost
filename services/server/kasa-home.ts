@@ -5,6 +5,7 @@ import type { DeviceHistory } from './home.js';
 import { json, jsonBody, Problem } from './http.js';
 import { deviceReadLog, type RecordOperationalLog } from './operational-logs.js';
 import { isKasaAddress, KasaNetworkSelection, KasaTcpCapacity, maxKasaNetworks, type KasaAdapter, type KasaCandidate } from './kasa.js';
+import type { StateObservation } from './state-automation-home.js';
 
 const lifetime = 120_000;
 const selectionLimit = 16;
@@ -25,7 +26,7 @@ type Binding = { key: string; address: string };
 type Connection = { id: string; name: string; model: string; kind: 'switch'; provider: 'kasa'; room: string; simulated: false; on: boolean; last_seen_at: string; outlet?: number; reachable?: boolean };
 type Session = { id: number; role: string };
 
-export function kasaHome(db: DatabaseSync, adapter: KasaAdapter, history: DeviceHistory, maintenanceActive?: () => boolean, unavailable?: (id: string) => void, recordLog?: RecordOperationalLog) {
+export function kasaHome(db: DatabaseSync, adapter: KasaAdapter, history: DeviceHistory, maintenanceActive?: () => boolean, unavailable?: (id: string) => void, recordLog?: RecordOperationalLog, observe?: StateObservation) {
   const readLog = deviceReadLog('kasa',recordLog);
   const binding = db.prepare("SELECT body FROM records WHERE kind='kasa-binding' AND id=?");
   const bindings = db.prepare("SELECT id,body FROM records WHERE kind='kasa-binding'");
@@ -118,12 +119,14 @@ export function kasaHome(db: DatabaseSync, adapter: KasaAdapter, history: Device
           if (verified) {
             history.update({...device, on: verified.on, reachable: true, last_seen_at: new Date(at).toISOString()}, verified.on, at);
             readLog.confirmed(target.id);
+            observe?.(target.id,'kasa',{on:verified.on});
           } else {
             if (device.reachable !== false) {
               history.update({...device, reachable: false}, null, at);
               unavailable?.(target.id);
             }
             readLog.failed(target.id,live?.length ? 'identity' : 'unconfirmed');
+            observe?.(target.id,'kasa');
           }
         }
       }
@@ -282,6 +285,7 @@ export function kasaHome(db: DatabaseSync, adapter: KasaAdapter, history: Device
       const row = homeDevice.get(id);
       if (row) history.update({...parse<Connection>(row.body), reachable:false}, null);
       unavailable?.(id);
+      observe?.(id,'kasa');
     }
     try {
       let live: KasaCandidate;
@@ -311,6 +315,8 @@ export function kasaHome(db: DatabaseSync, adapter: KasaAdapter, history: Device
       const at = Date.now();
       const confirmed = { ...parse<Connection>(row.body), on: live.on, reachable: true, last_seen_at: new Date(at).toISOString() };
       history.update(confirmed, live.on, at);
+      // Only reads create triggers; power readback confirms the originating command.
+      observe?.(id,'kasa',{on:live.on},{commandReadback:on !== undefined});
       if (typeof on === 'boolean' && live.on !== on) throw new Problem(503, 'The device did not report the requested power state.');
       return confirmed;
     } finally { pending.delete(target.address); }

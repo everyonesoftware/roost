@@ -97,6 +97,14 @@ Set the home time zone in the editor or under **Settings → Integrations → Ho
 
 Saving or resuming does not operate the device. Roost does not replay events missed while stopped or in maintenance, skips clock times that do not exist during a daylight-saving transition, and runs a repeated clock time once on its local date. The Automations list distinguishes confirmed results, unconfirmed results, and schedules that have not run. A scheduled command uses the same identity-checked, read-back power path as manual control, including an enabled sync group if the device is one of its members. Use schedules only for non-critical loads.
 
+## Automate from device state
+
+As the owner, open **Automations → New automation → Device state**. Each rule watches one property on an enrolled device and turns a different enrolled Kasa plug or switch on or off. Roost offers only properties reported by supported integrations, such as a Daikin system’s outdoor temperature, a thermostat’s room temperature, or a Kasa switch’s power state. Add multiple rules to the same automation for separate on and off thresholds. New automations start paused; resume one from the Automations list when ready.
+
+**Less than** and **Greater than** run on each fresh matching reading, even if the value is unchanged. **Goes below** and **Goes above** run once on the matching side, then wait for a reading strictly on the opposite side before they can run again. Equality does not reset them. Expand **How triggers work** for the other comparisons. Temperatures are compared before display rounding.
+
+Roost evaluates readings on the server; the dashboard can be closed. It does not act from a stale reading or when you save, pause, or resume a rule. It withholds conflicting commands to the same device or sync group and distinguishes conflicts from confirmed or unconfirmed commands. A sensor outage does not turn a load off. Do not use Roost automations as a heater’s thermostat or over-temperature protection.
+
 ## Local accounts
 
 ### Docker on Linux (existing images or local builds)
@@ -182,6 +190,9 @@ Requests with a JSON body use `Content-Type: application/json`. Successful mutat
 | `POST`, `PUT` | `/api/v1/automations`, `/api/v1/automations/{id}` | Owner only; create or replace a group with `{device_ids, enabled, virtual_device_name}`. Use `null` for no virtual device. Returns the saved group with `id` and `virtual_device_id` (or `null`) |
 | `GET`, `HEAD` | `/api/v1/schedules`, `/api/v1/schedules/{id}` | List or read a household schedule, including nullable `next` and `last` events |
 | `POST`, `PUT` | `/api/v1/schedules`, `/api/v1/schedules/{id}` | Owner only; create or replace a schedule with `{name, device_id, enabled, repeat, rules}`. `repeat` is `daily`, `weekdays`, or `weekends`; each rule has `on` and `triggers`. A clock trigger is `{kind:"time", time:"HH:MM"}` and a solar trigger is `{kind:solar_event}` |
+| `GET`, `HEAD` | `/api/v1/state-automations`, `/api/v1/state-automations/{id}` | List household device-state automations and eligible device capabilities, or read one automation by ID |
+| `POST`, `PUT` | `/api/v1/state-automations`, `/api/v1/state-automations/{id}` | Owner only; create or replace `{name, enabled, rules}`. Updates require the saved `revision`. A rule is `{source_id, property, operator, value, target_id, on}`; API temperature values use Celsius. `any_change` uses `value: null`. |
+| `DELETE` | `/api/v1/state-automations/{id}?revision={revision}` | Owner only; delete the specified revision without operating a device |
 | `GET`, `HEAD`, `PUT` | `/api/v1/settings/schedule-location` | Owner only; read or replace the home scheduling location with `{name, latitude, longitude, time_zone}`. For clock-only schedules use `null` for name and coordinates. Readback includes `location`, the current home calendar `day`, and today's `events` |
 | `GET`, `PUT` | `/api/v1/dashboard` | Read or replace the ordered dashboard |
 | `GET` | `/api/v1/scenes` | List scenes |
