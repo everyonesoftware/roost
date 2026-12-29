@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
 import { existsSync } from 'node:fs';
-import { mkdtemp, readFile, rm } from 'node:fs/promises';
+import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
@@ -137,6 +137,31 @@ test('Device state editor saves paused, reads back the exact ID, and edits only 
     await fill(field('value'), '68.18');
     await fill(field('target_id'), 'plug');
     await fill(field('on'), 'on');
+    for (const [width,scale,mobile] of [[1128,2,false],[1280,1,false],[1024,1,false],[768,1,false],[360,1,true],[320,1,true]]) {
+      await send('Emulation.setDeviceMetricsOverride', {width,height:700,deviceScaleFactor:scale,mobile});
+      const layout = await evalUI(`(() => {
+        const form = document.querySelector('#state-automation-form');
+        const rule = form.querySelector('.state-rule');
+        const rect = rule.getBoundingClientRect();
+        const controls = [...rule.querySelectorAll('label :is(input,select)')].map(el=>({name:el.name, box:el.getBoundingClientRect()}));
+        const overflow = controls.filter(({box})=>box.left<rect.left+2 || box.right>rect.right-2).map(({name})=>name);
+        const overlap = controls.flatMap(({name,box},i)=>controls.slice(i+1).filter(({box:b})=>
+          Math.min(box.right,b.right)-Math.max(box.left,b.left)>1 && Math.min(box.bottom,b.bottom)-Math.max(box.top,b.top)>1
+        ).map(other=>name+'/'+other.name));
+        return {form:form.offsetWidth,overflow,overlap,deviceWidths:controls.filter(({name})=>name.endsWith('_id')).map(({box})=>box.width)};
+      })()`);
+      assert.deepEqual(layout.overflow, [], `${width}px editor overflow: ${JSON.stringify(layout)}`);
+      assert.deepEqual(layout.overlap, [], `${width}px controls overlap`);
+      assert.ok(layout.deviceWidths.length === 2 && layout.deviceWidths.every(w=>w >= 130), `${width}px device labels are squeezed`);
+      if (width >= 1024) assert.ok(layout.form >= 650, `${width}px editor is constrained to ${layout.form}px`);
+      if (process.env.ROOST_STATE_LAYOUT_SCREENSHOTS && [1128,360].includes(width)) {
+        await send('Runtime.evaluate', {expression:'new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve)))',awaitPromise:true});
+        const shot = await send('Page.captureScreenshot');
+        assert.ok(shot.result?.data, JSON.stringify(shot.error));
+        await writeFile(join(process.env.ROOST_STATE_LAYOUT_SCREENSHOTS, `roost-state-editor-${width}.png`), Buffer.from(shot.result.data,'base64'));
+      }
+    }
+    await send('Emulation.setDeviceMetricsOverride', {width:360,height:700,deviceScaleFactor:1,mobile:true});
     await click('[data-add-state-rule]');
     await fill(field('source_id', 1), 'plug');
     await fill(field('property', 1), 'on');

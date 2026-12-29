@@ -200,6 +200,7 @@ input[type=checkbox] { accent-color: var(--accent); width: 19px; height: 19px; f
 .schedule-field > span { font-size: .85rem; }
 .schedule-field select { width: 100%; min-width: 0; min-height: 44px; padding: 6px 10px; border: 1px solid var(--border); border-radius: 7px; background: #191c19; color: var(--ink); font: inherit; }
 .state-editor { max-width: 1000px; }
+#state-automation-form { max-width: none; container: state-form / inline-size; }
 .state-body { padding: clamp(12px, 2.5vw, 20px); }
 #state-fields { border: 0; padding: 0; margin: 0; min-width: 0; display: grid; gap: 14px; }
 #state-name { max-width: 440px; }
@@ -214,24 +215,27 @@ input[type=checkbox] { accent-color: var(--accent); width: 19px; height: 19px; f
 .state-guide dd { margin: 0; color: var(--muted); }
 .state-guide p { margin: 12px 0 0; }
 #state-rule-list { display: grid; gap: 10px; }
-.state-rule { min-width: 0; display: grid; gap: 10px; padding: 12px; border: 1px solid var(--border); border-radius: 8px; }
+.state-rule { min-width: 0; display: grid; border: 1px solid var(--border); border-radius: 10px; background: #1b1f1b; }
+.state-rulehead, .state-line { padding: 10px 12px; }
+.state-rulehead, .state-when { border-bottom: 1px solid var(--border); }
+.state-rulehead .icon { min-height: 36px; width: 36px; }
 .state-rulehead h3 { font-size: .95rem; }
-.state-line { display: grid; gap: 8px 12px; align-items: end; }
-.state-line h4 { align-self: center; font-size: .85rem; }
-.state-when { grid-template-columns: 44px minmax(0, 1fr) minmax(0, 1fr) minmax(145px, 1fr) minmax(0, 1fr); }
-.state-then { grid-template-columns: 44px minmax(0, 2fr) minmax(120px, 1fr) minmax(0, 1fr); }
+.state-line { min-width: 0; display: grid; grid-template-columns: minmax(0, 1fr); gap: 8px 12px; align-items: end; }
+.state-line h4 { grid-column: 1 / -1; align-self: center; font-size: .9rem; color: var(--accent); }
 .state-line .schedule-field { min-width: 0; margin: 0; }
-.state-value { display: grid; grid-template-columns: minmax(0, 1fr) 62px; gap: 6px; }
+.state-value { min-width: 0; display: grid; grid-template-columns: minmax(0, 1fr) 62px; gap: 6px; }
 .state-value:not(:has(select)) { grid-template-columns: minmax(0, 1fr); }
 .state-value select { padding-inline: 6px; }
 .state-summaries { display: grid; gap: 4px; overflow-wrap: anywhere; }
-@media (max-width: 1100px) {
-  .state-when { grid-template-columns: minmax(0,1fr) minmax(0,1fr); }
-  .state-then { grid-template-columns: minmax(0,1fr) minmax(0,1fr); }
-  .state-line h4 { grid-column: 1 / -1; }
+@container state-form (min-width: 470px) {
+  .state-line { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 }
-@media (max-width: 570px) {
-  .state-when, .state-then { grid-template-columns: minmax(0,1fr); }
+@container state-form (min-width: 760px) {
+  .state-when { grid-template-columns: 46px minmax(170px, 1.35fr) minmax(140px, 1fr) minmax(145px, 1fr) minmax(140px, .85fr); }
+  .state-then { grid-template-columns: 46px minmax(200px, 1.5fr) minmax(145px, 1fr) minmax(0, 1fr); }
+  .state-line h4 { grid-column: auto; }
+}
+@container state-form (max-width: 469px) {
   .state-guide dl { grid-template-columns: minmax(0,1fr); gap: 4px; }
   .state-guide dd + dt { margin-top: 6px; }
 }
