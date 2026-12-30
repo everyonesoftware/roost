@@ -23,8 +23,10 @@ import { daikinHome } from './daikin-home.js';
 import { listenerPort } from './port.js';
 import { allowedUrls, allowedUrlsPath, configuredOrigins } from './origins.js';
 import { logsPath, operationalLogs, type RecordOperationalLog } from './operational-logs.js';
-import { createZigbeeDiscovery, testZigbeeConnection, zigbeeCoordinatorsPath, zigbeeNetworkPath, zigbeeTestPath, zigbeeTestReport, type ZigbeeDiscovery, type ZigbeeTarget, type ZigbeeTest } from './zigbee.js';
+import { createZigbeeDiscovery, runPetSafeZigbee, testZigbeeConnection, zigbeeCoordinatorsPath, zigbeeCreatePath, zigbeeNetworkPath, zigbeeTestPath, zigbeeTestReport, type ZigbeeDiscovery, type ZigbeeTarget, type ZigbeeTest } from './zigbee.js';
 import { Problem, json, jsonBody } from './http.js';
+import { petSafePaths, petSafeSettings, type PetSafeTransport } from './petsafe-zigbee.js';
+import { startHerdsmanCandidate, type HerdsmanCandidate } from './zigbee-herdsman.js';
 import { stateAutomationHome, type StateObservation } from './state-automation-home.js';
 
 const maxBody = 64 * 1024;
@@ -89,9 +91,9 @@ async function send(out:ServerResponse, method:string|undefined, response:Respon
   out.end(method==='HEAD'?undefined:body);
 }
 
-export async function startServer({dbPath,port,origins=[],kasaAdapter=createKasaAdapter(),mysaAdapter=createMysaAdapter(),mysaPollMs,daikinAdapter=createDaikinAdapter(),daikinPollMs,zigbeeDiscovery=createZigbeeDiscovery(),zigbeeTest=testZigbeeConnection,windowsServiceOwnerSetup=false,maintenance}: {
+export async function startServer({dbPath,port,origins=[],kasaAdapter=createKasaAdapter(),mysaAdapter=createMysaAdapter(),mysaPollMs,daikinAdapter=createDaikinAdapter(),daikinPollMs,zigbeeDiscovery=createZigbeeDiscovery(),zigbeeTest=testZigbeeConnection,petSafeTransport,zigbeeHerdsman,windowsServiceOwnerSetup=false,maintenance}: {
   dbPath:string;port:number;origins?:readonly URL[];kasaAdapter?:KasaAdapter;mysaAdapter?:MysaAdapter;mysaPollMs?:number;
-  daikinAdapter?:DaikinAdapter;daikinPollMs?:number;zigbeeDiscovery?:ZigbeeDiscovery;zigbeeTest?:ZigbeeTest;windowsServiceOwnerSetup?:boolean;maintenance?:()=>boolean
+  daikinAdapter?:DaikinAdapter;daikinPollMs?:number;zigbeeDiscovery?:ZigbeeDiscovery;zigbeeTest?:ZigbeeTest;petSafeTransport?:PetSafeTransport;zigbeeHerdsman?:HerdsmanCandidate;windowsServiceOwnerSetup?:boolean;maintenance?:()=>boolean
 }, scheduleClock: {now?:()=>number;pollMs?:number} = {}) {
   const configured=new Map(origins.map(origin=>[origin.host,origin]));
   let byHost=(host: string)=>configured.get(host);
@@ -102,11 +104,13 @@ export async function startServer({dbPath,port,origins=[],kasaAdapter=createKasa
   let zigbeeBusy=false;
   let zigbeeScannedAt=-Infinity;
   const zigbeeTargets=new Map<string,ZigbeeTarget>();
+  const zigbeePairSelections=new Set<string>();
   const maintenanceActive=()=>{
     let blocked=true; // An indeterminate hold must not admit traffic or polling.
     try { blocked=maintenance?.() ?? false; } catch {}
     if (blocked && !held) {
       zigbeeTargets.clear();
+      zigbeePairSelections.clear();
       automations?.invalidate();
       schedules?.suspend();
       stateAutomations?.suspend();
@@ -129,7 +133,7 @@ export async function startServer({dbPath,port,origins=[],kasaAdapter=createKasa
   let historySweep:NodeJS.Timeout|undefined;
   let recordLog:RecordOperationalLog|undefined;
   let actualPort=0;
-  let handle:((req:Request,peer:string,extendMysaDeadline:()=>void)=>Promise<Response>)|undefined;
+  let handle:((req:Request,peer:string,extendDeviceDeadline:(milliseconds?:number)=>void)=>Promise<Response>)|undefined;
   const options={maxHeaderSize:16*1024,headersTimeout:3000,requestTimeout:10000,keepAliveTimeout:5000};
   const server=createServer(options);
   const path=prepareDatabase(dbPath);
@@ -148,7 +152,7 @@ export async function startServer({dbPath,port,origins=[],kasaAdapter=createKasa
         const req=await httpRequest(incoming,actualPort,byHost,!origins.length);
         // A hold could have been placed while the request body was arriving.
         if(requiresGate && maintenanceActive()) throw new Problem(503,'Roost is in maintenance');
-        response=handle?await handle(req,peer,()=>out.setTimeout(25_000)):json({error:'Roost is starting'},503);
+        response=handle?await handle(req,peer,(milliseconds=25_000)=>out.setTimeout(milliseconds)):json({error:'Roost is starting'},503);
       } catch(error) {
         if (!(error instanceof Problem)) {
           recordLog?.('request-failure');
@@ -161,6 +165,7 @@ export async function startServer({dbPath,port,origins=[],kasaAdapter=createKasa
     })();
   });
   server.setTimeout(10_000, socket=>socket.destroy());
+  let herdsman: Awaited<ReturnType<typeof startHerdsmanCandidate>> | undefined;
   const shutdown=async()=>{
     clearInterval(historySweep);
     const endingState=stateAutomations?.stop();
@@ -175,6 +180,7 @@ export async function startServer({dbPath,port,origins=[],kasaAdapter=createKasa
     await endingDaikin;
     await endingState;
     if(server.listening) await new Promise<void>((done,reject)=>server.close(e=>e?reject(e):done()));
+    await herdsman?.close();
     if(authDb?.isOpen)authDb.close();
     if(db.isOpen)db.close();
   };
@@ -228,6 +234,23 @@ export async function startServer({dbPath,port,origins=[],kasaAdapter=createKasa
     const localKasa=kasa=kasaHome(db,kasaAdapter,history,maintenance ? maintenanceActive : undefined,unavailable,logs.record,observe);
     const localMysa=mysa=mysaHome(db,mysaAdapter,{blocked:maintenanceActive,localOrigin:localOrigin.origin,pollMs:mysaPollMs,recordLog:logs.record,observe});
     const localDaikin=daikin=daikinHome(db,daikinAdapter,maintenanceActive,daikinPollMs,logs.record,observe);
+    const petSafe=petSafeSettings(db,petSafeTransport ?? (async (target,command,authorize)=>{
+      if (herdsman) return herdsman.operate(target,command,authorize);
+      if (command.kind === 'configure_reporting') return {stage:'unsupported'};
+      const result=await runPetSafeZigbee(target,command,authorize);
+      const stage=result.stage==='read_verified' ? 'read' : result.stage==='command_verified' ? 'controlled' :
+        result.stage==='command_unconfirmed' ? 'control_unconfirmed' : result.stage;
+      return {...result,stage};
+    }),Date.now,zigbeeHerdsman?.target,async (ieee,authorize)=>herdsman?.verifyExistingDoor(ieee,authorize));
+    if (zigbeeHerdsman) {
+      if (petSafeTransport) throw new Error('Select one Zigbee transport');
+      const {databasePath,databaseBackupPath,backupPath} = zigbeeHerdsman.options;
+      if (databasePath !== join(dirname(path),'zigbee-devices.db') || databaseBackupPath !== join(dirname(path),'zigbee-devices.bak') ||
+          backupPath !== join(dirname(path),'zigbee-coordinator.json')) throw new Error('Keep the candidate Zigbee files inside the private Roost directory');
+      herdsman = await startHerdsmanCandidate(zigbeeHerdsman,report=>{
+        if (!maintenanceActive()) petSafe.receiveReport(report);
+      });
+    }
     const localAutomations=automations=automationHome(db, {
       recordLog:logs.record,
       blocked:maintenanceActive,
@@ -240,7 +263,7 @@ export async function startServer({dbPath,port,origins=[],kasaAdapter=createKasa
     const localStateAutomations=stateAutomations=stateAutomationHome(db,{
       eligible:localAutomations.isScheduleTarget,operate:localAutomations.scheduledPower,blocked:maintenanceActive,
     });
-    handle=async(req,peer,extendMysaDeadline)=>{
+    handle=async(req,peer,extendDeviceDeadline)=>{
       const path=new URL(req.url).pathname, read=req.method==='GET'||req.method==='HEAD';
       if(path==='/healthz'&&read){db.prepare('SELECT 1').get();return json({status:'ok'});}
       const asset=files.get(path);
@@ -258,12 +281,12 @@ export async function startServer({dbPath,port,origins=[],kasaAdapter=createKasa
         if(!read) return Response.json({error:'Method not allowed'},{status:405,headers:{Allow:'GET, HEAD','Cache-Control':'no-store'}});
         return Response.json({entries:logs.list()},{headers:{'Cache-Control':'no-store'}});
       }
-      if(path===zigbeeCoordinatorsPath || path===zigbeeTestPath || path===zigbeeNetworkPath) {
+      if(path===zigbeeCoordinatorsPath || path===zigbeeTestPath || path===zigbeeNetworkPath || path===zigbeeCreatePath || petSafePaths.includes(path)) {
         const scan=path===zigbeeCoordinatorsPath;
-        const checkNetwork=path===zigbeeNetworkPath;
+        const createNetwork=path===zigbeeCreatePath;
+        const checkNetwork=path===zigbeeNetworkPath || createNetwork;
         const allowed=scan ? 'GET' : 'POST';
         if(session.role!=='owner') throw new Problem(403,'Only the owner can scan or test Zigbee coordinators');
-        if(req.method!==allowed) return Response.json({error:'Method not allowed'},{status:405,headers:{Allow:allowed}});
         const guard=async()=>{
           if((await auth.session(req)).role!=='owner') throw new Problem(403,'Only the owner can scan or test Zigbee coordinators');
           if(maintenanceActive()) throw new Problem(503,'Roost is in maintenance');
@@ -271,8 +294,16 @@ export async function startServer({dbPath,port,origins=[],kasaAdapter=createKasa
         if(zigbeeBusy) throw new Problem(429,'A Zigbee coordinator scan or test is already running');
         zigbeeBusy=true;
         try {
+          if(petSafePaths.includes(path)) {
+            if(herdsman && req.method==='POST' && path===`${petSafePaths[0]}/pair`) throw new Problem(409,'The Ember candidate cannot pair a door');
+            if(req.method==='POST') extendDeviceDeadline(path===`${petSafePaths[0]}/pair` ? 120_000 : 39_000);
+            return await petSafe.route(req,path,guard,id=>performance.now()-zigbeeScannedAt<=5*60_000 && zigbeePairSelections.delete(id) ? zigbeeTargets.get(id) : undefined);
+          }
+          if(req.method!==allowed) return Response.json({error:'Method not allowed'},{status:405,headers:{Allow:allowed}});
+          if (herdsman) throw new Problem(409,'The Ember candidate owns the Zigbee coordinator');
           if(scan) {
             zigbeeTargets.clear();
+            zigbeePairSelections.clear();
             const {supported,coordinators}=await zigbeeDiscovery().catch(()=>{throw new Problem(503,'Could not scan for Zigbee coordinators');});
             await guard();
             zigbeeScannedAt=performance.now();
@@ -283,17 +314,31 @@ export async function startServer({dbPath,port,origins=[],kasaAdapter=createKasa
               return {model,port,test_id};
             })});
           }
-          const {test_id}=await jsonBody(req,['test_id']);
+          const {test_id,confirm,replace}=await jsonBody(req,createNetwork ? ['test_id','confirm','replace'] : ['test_id']);
+          if(replace!==undefined && typeof replace!=='boolean') throw new Problem(422,'Confirm whether to replace the saved network');
           if(typeof test_id!=='string'|| !/^[0-9a-f-]{36}$/.test(test_id)) throw new Problem(422,'Select a Zigbee coordinator from a scan');
+          if(createNetwork && confirm!==true) throw new Problem(422,'Confirm that you want to create a Zigbee network');
           await guard();
           const target=zigbeeTargets.get(test_id);
           if(!target || performance.now()-zigbeeScannedAt>5*60_000) throw new Problem(409,'Scan for coordinators again before testing');
-          const result=await zigbeeTest(target,checkNetwork).catch(()=>{throw new Problem(503,'Could not complete the Zigbee coordinator test');});
+          if(createNetwork) {
+            zigbeeTargets.delete(test_id);
+            zigbeePairSelections.delete(test_id);
+            extendDeviceDeadline();
+          }
+          const result=await zigbeeTest(target,checkNetwork,createNetwork,createNetwork ? guard : undefined,replace===true).catch(()=>{throw new Problem(503,'Could not complete the Zigbee coordinator test');});
+          const network = result.network_identity ?? (result as typeof result & {network?:string}).network;
+          if(createNetwork && result.stage==='formation_verified' && result.ezsp_version===4) petSafe.recordNetwork(target,network,replace===true);
           const report=zigbeeTestReport(target.port,result,checkNetwork);
           if(report.outcome==='changed') zigbeeTargets.delete(test_id);
           await guard();
           if(!report.outcome) return json({error:'Could not complete the Zigbee coordinator test',port:report.port,details:report.details},503);
-          return json(report);
+          if(path!==zigbeeNetworkPath) return json(report);
+          const commissioning=result.stage==='network_checked' && result.network_state==='saved' && petSafe.canPair(target,network);
+          if(commissioning) zigbeePairSelections.add(test_id);
+          else zigbeePairSelections.delete(test_id);
+          const commissioning_status=commissioning ? 'ready' : 'not_ready';
+          return json({...report,commissioning,commissioning_status});
         } finally { zigbeeBusy=false; }
       }
       const recheck=()=>auth.session(req);
@@ -301,7 +346,7 @@ export async function startServer({dbPath,port,origins=[],kasaAdapter=createKasa
       if(stateResponse)return stateResponse;
       const scheduleResponse=await localSchedules.route(req,path,session,recheck);
       if(scheduleResponse)return scheduleResponse;
-      const mysaResponse=await localMysa.route(req,path,session,recheck,extendMysaDeadline);
+      const mysaResponse=await localMysa.route(req,path,session,recheck,extendDeviceDeadline);
       if(mysaResponse)return mysaResponse;
       const daikinResponse=await localDaikin.route(req,path,session,recheck);
       if(daikinResponse)return daikinResponse;

@@ -106,11 +106,57 @@
           <p id="zigbee-status" class="muted" role="status"></p>
           <p id="zigbee-error" class="error" role="alert"></p>
           <ul id="zigbee-results" class="account-list" aria-label="Detected Zigbee coordinators" hidden></ul>
+          <dialog id="zigbee-create-dialog" aria-labelledby="zigbee-create-title">
+            <form method="dialog">
+              <div class="sidehead"><h2 id="zigbee-create-title">Create Zigbee network?</h2></div>
+              <div class="settingsbody"><p id="zigbee-create-note"></p></div>
+              <div class="dlgfoot">
+                <button value="cancel" type="submit" class="soft" autofocus>Cancel</button>
+                <button id="zigbee-create-confirm" value="create" type="submit">Create network</button>
+              </div>
+            </form>
+          </dialog>
           <details id="zigbee-diagnostics" hidden>
             <summary>Connection details</summary>
             <textarea id="zigbee-report" aria-label="Zigbee diagnostic report" rows="10" readonly spellcheck="false"></textarea>
           </details>
         </div>
+      </section>
+      <section id="petsafe" class="panel narrow" aria-labelledby="petsafe-title" hidden>
+        <div class="sidehead"><h2 id="petsafe-title">PetSafe door</h2></div>
+        <div class="settingsbody">
+          <p id="petsafe-migration" class="muted">To pair the door, scan for coordinators, create or check the Roost network, then choose Pair PetSafe.</p>
+          <p id="petsafe-saved" class="muted" role="status"></p>
+          <p id="petsafe-report" hidden>Last reported <time id="petsafe-seen"></time><br>Battery: <span id="petsafe-battery"></span><br>Lock: <span id="petsafe-lock-state"></span></p>
+          <p id="petsafe-operation" role="status"></p>
+          <p id="petsafe-error" class="error" role="alert"></p>
+          <button id="petsafe-reload" type="button" class="soft" hidden>Check saved PetSafe door</button>
+          <form id="petsafe-existing" hidden>
+            <p class="muted">Verify a door already on this Zigbee network. This does not open joining.</p>
+            <label>Zigbee IEEE address <input id="petsafe-ieee" type="text" required maxlength="23" spellcheck="false" autocomplete="off"></label>
+            <button id="petsafe-verify" type="submit" class="soft">Verify and add existing door</button>
+          </form>
+          <div id="petsafe-actions" hidden>
+            <p class="muted">Read the door before each manual command. Verify the door in person if a read or command isn’t confirmed.</p>
+            <button id="petsafe-read" type="button" class="soft">Read PetSafe door</button>
+            <button id="petsafe-configure-reporting" type="button" class="soft" hidden>Configure reporting</button>
+            <button id="petsafe-lock" type="button" class="soft" disabled>Lock…</button>
+            <button id="petsafe-unlock" type="button" class="soft" disabled>Unlock…</button>
+          </div>
+        </div>
+        <dialog id="petsafe-dialog" aria-labelledby="petsafe-dialog-title" aria-describedby="petsafe-dialog-note">
+          <form method="dialog">
+            <div class="sidehead"><h2 id="petsafe-dialog-title"></h2></div>
+            <div class="settingsbody">
+              <p id="petsafe-dialog-note"></p>
+              <label id="petsafe-safety-label" class="virtual-option" hidden><input type="checkbox" id="petsafe-safety"> The door is closed and pets are clear of the opening.</label>
+            </div>
+            <div class="dlgfoot">
+              <button type="submit" value="cancel" class="soft" autofocus>Cancel</button>
+              <button id="petsafe-confirm" type="submit" value="confirm"></button>
+            </div>
+          </form>
+        </dialog>
       </section>
       <section id="household" class="panel narrow" hidden>
         <div class="sidehead"><h2>Household accounts</h2><button id="sign-out" class="soft" type="button">Sign out</button></div>

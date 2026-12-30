@@ -37,6 +37,7 @@ test('Zigbee coordinator scan in Settings shows the host port and handles rescan
   let server, scans = 0, release, releaseTest;
   const tested = [];
   const networksChecked = [];
+  const created = [];
   const instanceId = 'USB\\VID_10C4&PID_8A2A&MI_01\\private-ui-fixture';
   try {
     server = await startServer({dbPath:join(scratch, 'private', 'roost.sqlite'), port:0, async zigbeeDiscovery() {
@@ -48,11 +49,17 @@ test('Zigbee coordinator scan in Settings shows the host port and handles rescan
         case 3: return {supported:true, coordinators:[]};
         default: return {supported:false, coordinators:[]};
       }
-    }, async zigbeeTest(target, checkNetwork) {
+    }, async zigbeeTest(target, checkNetwork, createNetwork) {
+      if (createNetwork) {
+        created.push(target);
+        return {stage:'formation_verified',elapsed_ms:1400,ezsp_version:4,network_state:'saved'};
+      }
       if (checkNetwork) {
         networksChecked.push(target);
-        if (networksChecked.length === 3) return {stage:'network_unconfirmed',elapsed_ms:2700,ezsp_version:4,network_bytes_read:0};
-        return {stage:'network_checked',elapsed_ms:1300,ezsp_version:4,network_state:networksChecked.length === 1 ? 'saved' : 'none',network_bytes_read:8};
+        if (networksChecked.length === 2) return {stage:'network_unconfirmed',elapsed_ms:2700,ezsp_version:4,network_bytes_read:0};
+        return {stage:'network_checked',elapsed_ms:1300,ezsp_version:4,network_state:networksChecked.length === 1 ? 'saved' : 'none',network_bytes_read:8,
+          security:{state:{status:'verified',trust_center:'centralized',link_key_present:true,hashed_link_key:true},
+            trust_center_policy:{status:'verified',decision:'reject_unsecured_joins_and_rejoins'}, network_key:'private-fixture-key'}};
       }
       tested.push(target);
       if (tested.length === 1) {
@@ -120,14 +127,33 @@ test('Zigbee coordinator scan in Settings shows the host port and handles rescan
       await evaluate(`document.querySelector('${network}').focus()`);
       await key('Enter', 13);
       await until('Saved network found', () => evaluate('document.querySelector("#zigbee-status").textContent.includes("Saved Zigbee network found on COM7")'));
+      const securityReport = await evaluate('document.querySelector("#zigbee-report").value');
+      assert.match(securityReport, /Security state: centralized.*hashed link-key flag set/);
+      assert.match(securityReport, /Trust Center policy: Reject unsecured joins and rejoins \(not a pairing-window check\)/);
+      assert.doesNotMatch(securityReport, /private-fixture-key/);
+      assert.equal(await evaluate('document.querySelector("[data-pair-petsafe]") === null'), true);
       assert.equal(await evaluate(`document.activeElement.matches('${network}')`), true);
       await key('Enter', 13);
-      await until('No saved network reported', () => evaluate('document.querySelector("#zigbee-status").textContent.includes("reported no saved Zigbee network")'));
-      await key('Enter', 13);
       await until('Missing result does not mean empty', () => evaluate('document.querySelector("#zigbee-error").textContent.includes("couldn’t determine")'));
+      assert.equal(await evaluate('document.querySelector("[data-create-zigbee]") === null'), true);
       assert.match(await evaluate('document.querySelector("#zigbee-report").value'), /Saved network: unknown/);
       assert.match(await evaluate('document.querySelector("#zigbee-report").value'), /Check saved network:.*resume request/);
+      await key('Enter', 13);
+      await until('No saved network reported', () => evaluate('document.querySelector("#zigbee-status").textContent.includes("reported no saved Zigbee network")'));
+      assert.doesNotMatch(await evaluate('document.querySelector("#zigbee-report").value'), /Security state:/);
       assert.deepEqual(networksChecked, Array.from({length:3}, () => ({port:'COM7',instanceId})));
+      const create = '[data-create-zigbee]';
+      await click(create);
+      await until('Creation modal open', () => evaluate('document.querySelector("#zigbee-create-dialog").open'));
+      assert.equal(await evaluate('document.activeElement.value'), 'cancel');
+      await key('Escape', 27);
+      await until('Cancellation restored focus', () => evaluate(`document.activeElement.matches('${create}')`));
+      assert.deepEqual(created,[]);
+      await key('Enter', 13);
+      await click('#zigbee-create-dialog button[value=create]');
+      await until('Confirmed network creation', () => evaluate('document.querySelector("#zigbee-status").textContent.includes("Network created on COM7. Joining is closed")'));
+      assert.deepEqual(created,[{port:'COM7',instanceId}]);
+      assert.equal(await evaluate('document.activeElement.id'), 'scan-zigbee');
       await click('#scan-zigbee');
       await until('Zigbee scan failure', () => evaluate('document.querySelector("#zigbee-error").textContent.includes("Could not scan")'));
       assert.equal(await evaluate('document.querySelector("#zigbee-diagnostics").hidden && document.querySelector("#zigbee-report").value === ""'), true);
@@ -146,7 +172,175 @@ test('Zigbee coordinator scan in Settings shows the host port and handles rescan
     release?.();
     releaseTest?.();
     await server?.close();
-    await rm(scratch, {recursive:true, force:true});
+    await rm(scratch, {recursive:true, force:true, maxRetries:10, retryDelay:100});
+  }
+});
+
+test('PetSafe Settings requires verified commissioning and a fresh manual read', {timeout:40_000}, async () => {
+  const scratch = await mkdtemp(join(tmpdir(), 'roost-petsafe-ui-'));
+  const password = 'disposable PetSafe browser password';
+  const target = {port:'COM7',instanceId:'USB\\VID_10C4&PID_8A2A&MI_01\\private-petsafe-fixture'};
+  const network = '0011223344556677', ieee = 'abcdef1234567890';
+  const calls = [];
+  const radio = [];
+  let server, releaseLock, networkState = 'saved', joinsOpened = true, joinsClosed = false, readFails = false;
+  try {
+    server = await startServer({dbPath:join(scratch, 'private', 'roost.sqlite'), port:0,
+      async zigbeeDiscovery() { return {supported:true,coordinators:[{model:'Nortek HUSBZB-1',...target}]}; },
+      async zigbeeTest(_target, _check, create, authorize) {
+        assert.deepEqual(_target, target);
+        await authorize?.();
+        if (create) networkState = 'saved';
+        return {stage:create ? 'formation_verified' : 'network_checked',elapsed_ms:30,ezsp_version:4,network_state:networkState,network};
+      },
+      async petSafeTransport(actual, command, authorize) {
+        await authorize();
+        assert.deepEqual(actual, target);
+        assert.equal(command.network, network);
+        radio.push(command.kind);
+        const report = {network,ieee,endpoint:12,batteryVolts:5.8,lockState:'not_fully_locked'};
+        if (command.kind === 'pair') return {stage:joinsClosed ? 'paired' : 'join_not_closed', ...report,joinOpened:joinsOpened,joinClosed:joinsClosed};
+        assert.equal(command.ieee, ieee);
+        assert.equal(command.endpoint, 12);
+        if (command.kind === 'read') return readFails ? {stage:'read_unconfirmed'} : {stage:'read',...report};
+        if (command.kind === 'lock') {
+          await new Promise(resolve => { releaseLock = resolve; });
+          return {stage:'control_unconfirmed',network,ieee,endpoint:12,lockState:'unlocked'};
+        }
+        return {stage:'controlled',...report,lockState:'unlocked'};
+      },
+    });
+    await withBrowser(join(scratch, 'browser'), async ({send, onEvent, evaluate, until, waitFor, click, key, text}) => {
+      onEvent('Network.requestWillBeSent', ({request}) => {
+        const path = new URL(request.url).pathname.match(/^\/api\/v1\/settings\/zigbee\/(.+)$/)?.[1];
+        if (path && request.method !== 'OPTIONS') calls.push([request.method,path,request.postData === undefined ? undefined : JSON.parse(request.postData)]);
+      });
+      await send('Network.enable');
+      await send('Emulation.setDeviceMetricsOverride', {width:360,height:700,deviceScaleFactor:1,mobile:false});
+      await send('Page.navigate', {url:server.url});
+      await waitFor('#auth-form');
+      await evaluate(`(() => {const form = document.querySelector('#auth-form'); form.elements.username.value='petsafe-owner'; form.elements.password.value=${JSON.stringify(password)}; form.requestSubmit();})()`);
+      await click('[data-page=settings]');
+      await click('[data-tab=zigbee]');
+      await text('No PetSafe door is paired');
+      assert.deepEqual(calls, [['GET','petsafe',undefined]]);
+      await click('#scan-zigbee');
+      const check = '[data-check-zigbee-network]';
+      const pair = '[data-pair-petsafe]';
+      await waitFor(check);
+      assert.equal(await evaluate(`document.querySelector('${pair}')`), null);
+      await click(check);
+      await text('Saved Zigbee network found on COM7');
+      assert.equal(await evaluate(`document.querySelector('${pair}')`), null);
+      await click('[data-replace-zigbee]');
+      await waitFor('#zigbee-create-dialog[open]');
+      assert.match(await evaluate('document.querySelector("#zigbee-create-note").textContent'), /Erase the network saved on COM7/);
+      assert.equal(await evaluate('document.activeElement.value'), 'cancel');
+      await key('Escape', 27);
+      networkState = 'none';
+      await click(check);
+      await click('[data-create-zigbee]');
+      await click('#zigbee-create-dialog button[value=create]');
+      await text('Network created on COM7');
+      assert.equal(await evaluate(`document.querySelector('${pair}')`), null);
+      await click('#scan-zigbee');
+      await click(check);
+      await click(pair);
+      await waitFor('#petsafe-dialog[open]');
+      await key('Escape', 27);
+      await until('Pair cancellation restored focus', () => evaluate(`document.activeElement.matches('${pair}')`));
+      assert.deepEqual(calls.filter(([,path]) => path.startsWith('petsafe/')), []);
+      const confirm = '#petsafe-confirm';
+      await click(pair);
+      await click(confirm);
+      await text('Pairing wasn’t confirmed');
+      await text('Could not verify that joining closed');
+      assert.equal(await evaluate(`document.querySelector('${pair}')`), null);
+      joinsClosed = true;
+      joinsOpened = false;
+      await click('#scan-zigbee');
+      await click(check);
+      await click(pair);
+      await click(confirm);
+      await text('Roost could not verify that a pairing window opened');
+      await text('No PetSafe door is paired');
+      joinsOpened = true;
+      await click('#scan-zigbee');
+      await click(check);
+      await click(pair);
+      await click(confirm);
+      await text('Pairing confirmed. Joining is closed.');
+      await click('[data-tab=household]');
+      await click('[data-tab=zigbee]');
+      await waitFor('#petsafe-read');
+      assert.equal(await evaluate('document.querySelector("#zigbee-results").hidden'), true);
+      assert.equal(await evaluate('document.querySelector("#petsafe-lock").disabled'), true);
+      await click('#petsafe-read');
+      await text('Door report received');
+      await text('Not fully locked');
+      await text('5.8 V');
+      const seen = await evaluate('document.querySelector("#petsafe time").dateTime');
+      assert.ok(Number.isFinite(Date.parse(seen)));
+      readFails = true;
+      await click('#petsafe-read');
+      await text('Read wasn’t confirmed');
+      assert.equal(await evaluate('document.querySelector("#petsafe time").dateTime'), seen);
+      assert.equal(await evaluate('document.querySelector("#petsafe-lock").disabled'), true);
+      readFails = false;
+      await click('#petsafe-read');
+      await waitFor('#petsafe-lock:enabled');
+      await click('#petsafe-lock');
+      await waitFor('#petsafe-dialog[open]');
+      assert.equal(await evaluate(`document.querySelector('${confirm}').disabled`), true);
+      assert.equal(await evaluate('document.querySelector("#petsafe-dialog").getBoundingClientRect().right <= innerWidth'), true);
+      await key('Escape', 27);
+      await until('Lock cancellation restored focus', () => evaluate('document.activeElement.id === "petsafe-lock"'));
+      assert.deepEqual(calls.filter(([,path]) => path === 'petsafe/control'), []);
+      await click('#petsafe-lock');
+      await click('#petsafe-safety');
+      await click(confirm);
+      await until('Lock transport pending', () => !!releaseLock);
+      assert.equal(await evaluate('["read","lock","unlock"].every(action => document.getElementById("petsafe-" + action).disabled)'), true);
+      releaseLock();
+      await text('Lock wasn’t confirmed');
+      await text('The door reported its actual position below');
+      await text('Unlocked');
+      assert.equal(await evaluate('document.querySelector("#petsafe-unlock").disabled'), true);
+      await click('#petsafe-read');
+      await waitFor('#petsafe-unlock:enabled');
+      await click('#petsafe-unlock');
+      await click('#petsafe-safety');
+      await click(confirm);
+      await text('Unlock confirmed');
+      assert.equal(await evaluate('document.documentElement.scrollWidth <= innerWidth'), true);
+      const selection = calls.filter(([,path]) => path === 'check-network').slice(-3).map(([, ,body]) => body.test_id);
+      assert.equal(new Set(selection).size, 3);
+      assert.deepEqual(calls.filter(([,path]) => path.startsWith('petsafe/')), [
+        ...selection.map(test_id => ['POST','petsafe/pair',{test_id,confirm:true}]),
+        ['POST','petsafe/read',{}], ['POST','petsafe/read',{}], ['POST','petsafe/read',{}],
+        ['POST','petsafe/control',{action:'lock',confirm:true}], ['POST','petsafe/read',{}],
+        ['POST','petsafe/control',{action:'unlock',confirm:true}],
+      ]);
+      assert.deepEqual(radio, ['pair','pair','pair','read','read','read','lock','read','unlock']);
+      await click('[data-tab=household]');
+      await click('#member-details summary');
+      await evaluate(`(() => { const form = document.querySelector('#member-form'); form.elements.username.value='petsafe-member'; form.elements.password.value=${JSON.stringify(password)}; form.requestSubmit(); })()`);
+      await text('petsafe-member · Member');
+      await click('#sign-out');
+      await waitFor('#auth-form');
+      await evaluate(`(() => { const form = document.querySelector('#auth-form'); form.elements.username.value='petsafe-member'; form.elements.password.value=${JSON.stringify(password)}; form.requestSubmit(); })()`);
+      await click('[data-page=settings]');
+      await click('[data-tab=household]');
+      const before = calls.length;
+      await evaluate('location.hash = "#/settings/zigbee"');
+      await waitFor('[data-tab=integrations][aria-pressed=true]');
+      assert.equal(await evaluate('document.querySelector("[data-tab=zigbee]") === null && document.querySelector("#petsafe").hidden'), true);
+      assert.equal(calls.length, before, 'member navigation does not request saved PetSafe data');
+    });
+  } finally {
+    releaseLock?.();
+    await server?.close();
+    await rm(scratch, {recursive:true, force:true, maxRetries:10, retryDelay:100});
   }
 });
 

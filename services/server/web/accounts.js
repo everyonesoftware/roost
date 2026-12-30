@@ -59,6 +59,13 @@ let deviceAction = null;
 let deviceDetail = null;
 let logView = null;
 let zigbeeScan = null;
+let petSafeView = null;
+let petSafeOperation = null;
+let petSafePairNotice = null;
+
+const petSafePath = 'settings/zigbee/petsafe';
+const petSafeLock = {locked:'Locked',unlocked:'Unlocked',not_fully_locked:'Not fully locked'};
+const petSafeReadWindow = 60_000;
 
 const owner = () => profile?.role === 'owner';
 const selectionLimit = 16;
@@ -88,7 +95,7 @@ async function api(path, method = 'GET', body, context = profile?.browser_sessio
   if (!response.ok) throw Object.assign(new Error(data?.error || 'Request failed.'), {
     status:response.status, hasServerError:typeof data?.error === 'string',
     ...(path === 'integrations/mysa/import' && {unconfirmed:data?.unconfirmed}),
-    ...(['settings/zigbee/test-connection','settings/zigbee/check-network'].includes(path) && {zigbeeReport:data}),
+    ...(['settings/zigbee/test-connection','settings/zigbee/check-network','settings/zigbee/create-network'].includes(path) && {zigbeeReport:data}),
   });
   if (!data) throw new Error('The server returned an invalid response.');
   if (!rememberSignIn && ((path === 'auth/setup' && method === 'POST') || path === 'auth/sign-in')) {
@@ -140,6 +147,7 @@ function resetView() {
   page = 'home'; tab = 'integrations';
   deviceDetail = null;
   if (logView) closeLogs();
+  petSafePairNotice = null;
   closeZigbee();
   if (wizard.open) closeWizard(false);
   if (deviceDialog.open) closeDeviceDialog(false);
@@ -1814,6 +1822,15 @@ el('refresh-logs').addEventListener('click', loadLogs);
 
 function closeZigbee() {
   zigbeeScan = null;
+  if (petSafeView) {
+    clearPetSafeRead(petSafeView);
+    clearTimeout(petSafeView.reportTimer);
+  }
+  petSafeView = null;
+  el('petsafe').hidden = true;
+  el('petsafe-dialog').onclose = null;
+  if (el('petsafe-dialog').open) el('petsafe-dialog').close('cancel');
+  if (el('zigbee-create-dialog').open) el('zigbee-create-dialog').close('cancel');
   clearZigbeeReport();
   el('zigbee-coordinators').hidden = true;
   el('zigbee-results').hidden = true;
@@ -1853,16 +1870,20 @@ const zigbeeStages = {
   network_unconfirmed: 'No conclusive saved-network status',
   network_rejected: 'The radio rejected the saved-network command',
   network_ack: 'Could not acknowledge serial data during the saved-network check',
+  formation_blocked: 'Network creation blocked by the fresh coordinator check',
+  formation_unconfirmed: 'Network creation was not confirmed',
+  formation_verified: 'Radio confirmed the new coordinator network and closed joining',
   worker_timeout: 'Windows test process timed out',
   worker_failed: 'Windows test process failed or returned no usable report',
 };
 
-function renderZigbeeReport(port, detail) {
+function renderZigbeeReport(port, detail, createNetwork = false) {
   if (!detail || !Object.hasOwn(zigbeeStages, detail.stage)) return;
   const lines = [
     `Roost: ${buildVersion}`,
     `Coordinator: Nortek HUSBZB-1 (Zigbee only, ${port})`,
     'Requested serial settings: 57600 baud, 8N1, XON/XOFF',
+    createNetwork ? 'Create network: fresh saved-network check, then form only on an explicit empty reply' :
     detail.network_state ? 'Check saved network: ASH reset, EZSP version query, then a saved-network resume request if EZSP v4 is confirmed' :
       'Test connection: ASH reset, then a read-only EZSP version query if the radio responds',
     `Result: ${zigbeeStages[detail.stage]} (${detail.stage})`,
@@ -1877,6 +1898,30 @@ function renderZigbeeReport(port, detail) {
   add('Bytes received while checking EZSP version', detail.version_bytes_read);
   add('Bytes received while checking saved network', detail.network_bytes_read);
   if (['saved','none','unknown'].includes(detail.network_state)) lines.push(`Saved network: ${detail.network_state}`);
+  const security = detail.security;
+  if (security) {
+    const flags = security.state;
+    if (flags?.status === 'verified' && ['centralized','distributed'].includes(flags.trust_center) &&
+        typeof flags.link_key_present === 'boolean' && typeof flags.hashed_link_key === 'boolean') {
+      lines.push(`Security state: ${flags.trust_center}; Trust Center link key ${flags.link_key_present ? 'reported' : 'not reported'}; hashed link-key flag ${flags.hashed_link_key ? 'set' : 'not set'}`);
+    } else lines.push('Security state: unavailable');
+    const policies = {
+      allow_joins:'Allow joins', preconfigured_key_joins:'Preconfigured-key joins', rejoins_only:'Rejoins only',
+      reject_unsecured_joins_and_rejoins:'Reject unsecured joins and rejoins',
+      allow_joins_rejoins_have_link_key:'Allow joins; link key for rejoins', ignore_trust_center_rejoins:'Ignore Trust Center rejoins',
+    };
+    const policy = security.trust_center_policy;
+    const decision = policy?.status === 'verified' && Object.hasOwn(policies, policy.decision) ? policies[policy.decision] :
+      policy?.status === 'unrecognized' ? 'unrecognized' : 'unavailable';
+    lines.push(`Trust Center policy: ${decision} (not a pairing-window check)`);
+  }
+  const formationSteps = {
+    configure_stack: 'Configure Zigbee stack', set_join_policy: 'Set join policy', set_security: 'Set network security',
+    form_network: 'Form network', wait_network_up: 'Wait for network startup', close_joining: 'Close joining',
+    configure_endpoint_behavior: 'Configure endpoint behavior', verify_parameters: 'Verify network parameters', complete: 'Complete',
+    leave_network: 'Erase the old network',
+  };
+  if (Object.hasOwn(formationSteps, detail.formation_step)) lines.push(`Network creation step: ${formationSteps[detail.formation_step]}`);
   add('First byte after read began', detail.first_byte_ms, ' ms');
   add('Rejected or incomplete frame candidates', detail.rejected_frames);
   if (detail.read_limit === 'deadline') lines.push('Read ended at the response deadline.');
@@ -1898,10 +1943,11 @@ function setZigbeeBusy(busy) {
     if (busy || button.dataset.stale === 'true') button.setAttribute('aria-disabled', 'true');
     else button.removeAttribute('aria-disabled');
   }
+  if (petSafeView) paintPetSafe(petSafeView);
 }
 
 async function scanZigbee() {
-  if (zigbeeScan || !owner() || el('zigbee-coordinators').hidden) return;
+  if (zigbeeScan || petSafeOperation || !owner() || el('zigbee-coordinators').hidden) return;
   const scan = zigbeeScan = {};
   setZigbeeBusy(true);
   clearZigbeeReport();
@@ -1957,32 +2003,62 @@ async function scanZigbee() {
   }
 }
 
-async function testZigbee(button, port, test_id, checkNetwork = false) {
-  if (zigbeeScan || !owner() || button.dataset.stale === 'true' || el('zigbee-coordinators').hidden) return;
+async function testZigbee(button, port, test_id, checkNetwork = false, createNetwork = false, replace = false) {
+  if (zigbeeScan || petSafeOperation || !owner() || button.dataset.stale === 'true' || el('zigbee-coordinators').hidden) return;
   const test = zigbeeScan = {};
+  if (petSafeView) clearPetSafeRead(petSafeView);
   setZigbeeBusy(true);
   clearZigbeeReport();
+  for (const action of el('zigbee-results').querySelectorAll('[data-create-zigbee],[data-replace-zigbee],[data-pair-petsafe]')) {
+    if (action === button) action.hidden = true;
+    else action.remove();
+  }
   text('zigbee-error');
-  text('zigbee-status', checkNetwork ? `Checking for a saved Zigbee network on ${port}…` : `Testing the Zigbee radio on ${port}…`);
+  text('zigbee-status', createNetwork ? `Checking ${port} before creating the network…` : checkNetwork ? `Checking for a saved Zigbee network on ${port}…` : `Testing the Zigbee radio on ${port}…`);
   const rescan = () => {
     for (const action of button.parentElement.querySelectorAll('button')) action.dataset.stale = 'true';
     text('zigbee-error', 'That coordinator selection is no longer current. Scan again before testing.');
   };
   try {
-    const result = await api(checkNetwork ? 'settings/zigbee/check-network' : 'settings/zigbee/test-connection', 'POST', {test_id});
+    const result = await api(createNetwork ? 'settings/zigbee/create-network' : checkNetwork ? 'settings/zigbee/check-network' : 'settings/zigbee/test-connection', 'POST',
+      createNetwork ? {test_id,confirm:true,...(replace && {replace})} : {test_id});
     if (test !== zigbeeScan) return;
     text('zigbee-status');
     if (result.port !== port) throw new Error('Unexpected Zigbee port');
+    if (createNetwork && result.outcome !== 'changed') {
+      if (result.outcome === 'responded' && result.details?.stage === 'formation_verified') {
+        text('zigbee-status', `Network created on ${port}. Joining is closed. Rescan and check the saved network to verify it can resume.`);
+      } else if (result.details?.stage === 'formation_blocked' && result.details?.network_state === 'saved') {
+        text('zigbee-error', 'An existing Zigbee network was found and preserved.');
+      } else text('zigbee-error', 'Creation wasn’t confirmed. Rescan and check the saved network before trying again.');
+      renderZigbeeReport(port, result.details, true);
+      return;
+    }
     if (checkNetwork && result.outcome !== 'changed') {
       const state = result.details?.network_state;
-      if (result.outcome === 'responded' && state === 'saved') text('zigbee-status', `Saved Zigbee network found on ${port}. Roost didn’t create or replace a network.`);
-      else if (result.outcome === 'responded' && state === 'none') text('zigbee-status', `The radio on ${port} reported no saved Zigbee network. Network creation and pairing aren’t available yet.`);
+      if (result.outcome === 'responded' && state === 'saved') {
+        text('zigbee-status', `Saved Zigbee network found on ${port}. Roost didn’t create or replace a network.`);
+        if (result.commissioning === true) {
+          const pair = document.createElement('button');
+          pair.type = 'button';
+          pair.className = 'soft';
+          pair.dataset.pairPetsafe = '';
+          pair.textContent = 'Pair PetSafe…';
+          pair.setAttribute('aria-label', `Pair PetSafe on ${port}`);
+          pair.addEventListener('click', () => confirmPetSafe('pair', pair, test_id, port));
+          button.parentElement.append(' ', pair);
+        }
+        button.parentElement.append(' ', networkButton(port, test_id, true));
+      } else if (result.outcome === 'responded' && state === 'none') {
+        text('zigbee-status', `The radio on ${port} reported no saved Zigbee network.`);
+        button.parentElement.append(' ', networkButton(port, test_id, false));
+      }
       else text('zigbee-error', `Roost couldn’t determine whether ${port} has a saved Zigbee network. No network was created.`);
       renderZigbeeReport(port, result.details);
       return;
     }
     switch (result.outcome) {
-      case 'responded': text('zigbee-status', `Two-way communication verified on ${port}. Pairing devices isn’t available yet.`); break;
+      case 'responded': text('zigbee-status', `Two-way communication verified on ${port}. Check for a saved network to continue.`); break;
       case 'port_unavailable': {
         const stage = result.details?.stage;
         text('zigbee-error', stage === 'resolve_interface' ? `Windows didn’t report a unique active serial interface for ${port}.` :
@@ -2009,17 +2085,280 @@ async function testZigbee(button, port, test_id, checkNetwork = false) {
     text('zigbee-status');
     if (error.status === 401) return refresh(true);
     if (error.status === 409) rescan();
-    else text('zigbee-error', error.status === 429 ? 'A scan or test is already running. Try again in a moment.' : 'Roost couldn’t confirm the test result. No test will be retried automatically.');
-    if (error.status === 503 && error.zigbeeReport?.port === port) renderZigbeeReport(port, error.zigbeeReport.details);
+    else text('zigbee-error', error.status === 429 ? 'A scan or test is already running. Try again in a moment.' : createNetwork ?
+      'Creation wasn’t confirmed. Rescan and check the saved network before trying again.' : 'Roost couldn’t confirm the test result. No test will be retried automatically.');
+    if (error.status === 503 && error.zigbeeReport?.port === port) renderZigbeeReport(port, error.zigbeeReport.details, createNetwork);
   } finally {
     if (test === zigbeeScan) {
       zigbeeScan = null;
+      if (createNetwork) {
+        for (const action of button.parentElement.querySelectorAll('button')) action.dataset.stale = 'true';
+        el('scan-zigbee').focus();
+      }
       setZigbeeBusy(false);
     }
   }
 }
 
+function networkButton(port, test_id, replace) {
+  const create = document.createElement('button');
+  create.type = 'button';
+  create.className = 'soft';
+  create.dataset[replace ? 'replaceZigbee' : 'createZigbee'] = '';
+  create.textContent = replace ? 'Replace network…' : 'Create Zigbee network…';
+  create.addEventListener('click', () => {
+    if (zigbeeScan || petSafeOperation || !owner() || create.dataset.stale === 'true') return;
+    const dialog = el('zigbee-create-dialog');
+    text('zigbee-create-title', replace ? 'Replace Zigbee network?' : 'Create Zigbee network?');
+    text('zigbee-create-confirm', replace ? 'Erase and replace' : 'Create network');
+    text('zigbee-create-note', replace ?
+      `Erase the network saved on ${port} and create a new Roost network? Every device on the old network stops working until it is paired again. This can’t be undone.` :
+      `Create a new network on ${port}? Roost will check again before creating it and will leave joining closed.`);
+    dialog.returnValue = 'cancel';
+    dialog.onclose = () => {
+      if (dialog.returnValue === 'create' && create.isConnected) void testZigbee(create, port, test_id, true, true, replace);
+      else if (create.isConnected) create.focus();
+    };
+    dialog.showModal();
+  });
+  return create;
+}
+
 el('scan-zigbee').addEventListener('click', scanZigbee);
+
+function petSafeDevice({device}) {
+  if (device === null) return null;
+  if (!device || typeof device !== 'object' || Array.isArray(device)) throw new Error('Invalid PetSafe device');
+  const {seen_at, battery_volts, lock_state} = device;
+  if ((seen_at !== undefined && (typeof seen_at !== 'string' || !Number.isFinite(Date.parse(seen_at)))) ||
+      (battery_volts !== undefined && (!Number.isFinite(battery_volts) || battery_volts < 0)) ||
+      (lock_state !== undefined && !Object.hasOwn(petSafeLock, lock_state))) throw new Error('Invalid PetSafe report');
+  return {seen_at, battery_volts, lock_state};
+}
+
+function clearPetSafeRead(scope) {
+  clearTimeout(scope.readTimer);
+  scope.readUntil = 0;
+}
+
+function petSafeReady(scope) {
+  return scope && scope === petSafeView && owner() && !scope.loading && !zigbeeScan && !petSafeOperation;
+}
+
+function paintPetSafe(scope) {
+  const {device} = scope;
+  const ready = petSafeReady(scope);
+  const fresh = !!device && scope.readUntil > performance.now();
+  for (const pair of el('zigbee-results').querySelectorAll('[data-pair-petsafe]')) {
+    pair.hidden = device !== null;
+    pair.disabled = !ready;
+  }
+  text('petsafe-saved', device ? 'PetSafe door saved in Roost.' : device === null ? 'No PetSafe door is paired in Roost.' :
+    scope.loadFailed ? 'Saved pairing could not be checked.' : 'Checking for a saved PetSafe door…');
+  el('petsafe-migration').hidden = !!device || !!scope.reports;
+  el('petsafe-existing').hidden = !scope.reports || device !== null;
+  el('petsafe-verify').disabled = !ready;
+  el('petsafe-configure-reporting').hidden = !scope.reports;
+  el('petsafe-configure-reporting').disabled = !ready;
+  el('petsafe-actions').hidden = !device;
+  el('petsafe-reload').hidden = !scope.loadFailed;
+  el('petsafe-reload').disabled = !ready;
+  el('petsafe-read').disabled = !ready;
+  el('petsafe-lock').disabled = el('petsafe-unlock').disabled = !ready || !fresh;
+  const seen = device?.seen_at ? new Date(device.seen_at) : null;
+  el('petsafe-report').hidden = !seen;
+  el('petsafe-seen').dateTime = seen?.toISOString() ?? '';
+  text('petsafe-seen', seen?.toLocaleString() ?? '');
+  text('petsafe-battery', device?.battery_volts !== undefined ? `${device.battery_volts} V` : 'Not reported');
+  text('petsafe-lock-state', petSafeLock[device?.lock_state] ?? 'Not reported');
+  text('petsafe-operation', scope.status);
+  text('petsafe-error', scope.error);
+}
+
+async function loadPetSafe(scope) {
+  if (scope.loading || petSafeOperation) return;
+  scope.loading = true;
+  scope.loadFailed = false;
+  paintPetSafe(scope);
+  try {
+    const result = await api(petSafePath);
+    if (scope !== petSafeView) return;
+    scope.device = petSafeDevice(result);
+    scope.reports = result.reports === true;
+    if (scope.reports) schedulePetSafeReports(scope);
+  } catch (error) {
+    if (scope !== petSafeView) return;
+    if (error.status === 401) return refresh(true);
+    scope.loadFailed = true;
+  } finally {
+    scope.loading = false;
+    if (scope === petSafeView) paintPetSafe(scope);
+  }
+}
+
+async function updateExistingPetSafe(scope, reporting) {
+  if (!petSafeReady(scope) || !scope.reports || (reporting ? !scope.device : scope.device !== null)) return;
+  const body = reporting ? {confirm:true} : {confirm:true,ieee:el('petsafe-ieee').value.trim()};
+  const operation = petSafeOperation = {};
+  clearPetSafeRead(scope);
+  scope.error = '';
+  scope.status = reporting ? 'Configuring reporting…' : 'Verifying the existing door…';
+  paintPetSafe(scope);
+  try {
+    const result = await api(`${petSafePath}/${reporting ? 'reporting' : 'existing'}`,'POST',body);
+    if (scope !== petSafeView) return;
+    scope.status = '';
+    if (reporting && result.outcome === 'configured') scope.status = 'Reporting configured. Waiting for device reports.';
+    else if (!reporting && result.outcome === 'enrolled') {
+      scope.device = petSafeDevice(result);
+      el('petsafe-existing').reset();
+      scope.status = 'Existing door verified and saved.';
+      schedulePetSafeReports(scope);
+    } else scope.error = reporting ? 'Reporting setup wasn’t confirmed.' : 'Could not verify the door and read its lock state.';
+  } catch (error) {
+    if (scope !== petSafeView) return;
+    scope.status = '';
+    scope.error = error.status === 422 ? 'Enter the door’s Zigbee IEEE address.' : 'The PetSafe request could not be completed.';
+    if (error.status === 401) void refresh(true);
+  } finally {
+    if (petSafeOperation === operation) petSafeOperation = null;
+    if (scope === petSafeView) paintPetSafe(scope);
+  }
+}
+
+el('petsafe-existing').addEventListener('submit',event => { event.preventDefault(); void updateExistingPetSafe(petSafeView,false); });
+el('petsafe-configure-reporting').addEventListener('click',() => void updateExistingPetSafe(petSafeView,true));
+
+function schedulePetSafeReports(scope) {
+  clearTimeout(scope.reportTimer);
+  if (!scope.device || scope !== petSafeView) return;
+  scope.reportTimer = setTimeout(async () => {
+    if (scope !== petSafeView || !owner()) return;
+    if (petSafeReady(scope) && !document.hidden) {
+      const previous = scope.device;
+      try {
+        const result = await api(petSafePath); // Reads saved observations, not the radio.
+        if (petSafeReady(scope) && scope.device === previous) {
+          scope.device = petSafeDevice(result);
+          if (scope.device?.lock_state !== previous.lock_state || scope.device?.seen_at !== previous.seen_at) clearPetSafeRead(scope);
+          paintPetSafe(scope);
+        }
+      } catch { /* Leave the last dated report visible. */ }
+    }
+    schedulePetSafeReports(scope);
+  },1000);
+}
+
+function confirmPetSafe(action, button, test_id, port) {
+  const scope = petSafeView;
+  const pair = action === 'pair';
+  const dialog = el('petsafe-dialog');
+  if (dialog.open || !petSafeReady(scope) || (pair ? scope.device !== null || button.hidden : !scope.device || scope.readUntil <= performance.now())) return;
+  const title = {pair:'Pair',lock:'Lock',unlock:'Unlock'}[action];
+  text('petsafe-dialog-title', `${title} PetSafe door?`);
+  text('petsafe-dialog-note', pair ?
+    `Have the door ready, and put it in pairing mode right after you choose Pair. Roost opens joining on ${port} for up to 60 seconds, then tries to verify it closed. The door joins with the public Zigbee key, so someone nearby who is listening during that time could capture your network key.` :
+    `Check the door in person before sending this one-time ${action} command.`);
+  el('petsafe-safety-label').hidden = pair;
+  el('petsafe-safety').checked = false;
+  el('petsafe-confirm').disabled = !pair;
+  text('petsafe-confirm', title);
+  dialog.returnValue = 'cancel';
+  dialog.onclose = () => {
+    if (scope !== petSafeView) return;
+    if (dialog.returnValue === 'confirm' && (pair || el('petsafe-safety').checked)) {
+      void runPetSafe(scope, action, button, test_id);
+    } else if (button.isConnected) button.focus();
+  };
+  dialog.showModal();
+}
+
+async function runPetSafe(scope, action, button, test_id) {
+  const pair = action === 'pair', read = action === 'read';
+  if (!petSafeReady(scope) || (pair ? scope.device !== null || !button.isConnected || button.hidden : !scope.device)) return;
+  if (!pair && !read && scope.readUntil <= performance.now()) {
+    paintPetSafe(scope);
+    el('petsafe-read').focus();
+    return;
+  }
+  clearPetSafeRead(scope);
+  const turn = generation;
+  const operation = petSafeOperation = {};
+  const label = {pair:'Pairing',read:'Read',lock:'Lock',unlock:'Unlock'}[action];
+  const unconfirmed = `${label} wasn’t confirmed.`;
+  const reconcilePair = 'Check the door and coordinator, then rescan and check the saved network before another pairing attempt.';
+  let status = '', error = '';
+  scope.status = pair ? 'Waiting up to 60 seconds for the PetSafe door. Put it in pairing mode now.' : read ? 'Reading the PetSafe door…' : `Sending ${action} and waiting for readback…`;
+  scope.error = '';
+  if (pair) {
+    button.remove();
+    el('scan-zigbee').focus();
+  }
+  setZigbeeBusy(true);
+  try {
+    const result = await api(`${petSafePath}/${pair || read ? action : 'control'}`, 'POST',
+      pair ? {test_id,confirm:true} : read ? {} : {action,confirm:true});
+    if (!['confirmed','unconfirmed'].includes(result.outcome) || typeof result.stage !== 'string' ||
+        (result.join_closed !== undefined && typeof result.join_closed !== 'boolean')) throw new Error('Invalid PetSafe outcome');
+    const device = petSafeDevice(result);
+    const latest = !!device && (!scope.device?.seen_at || (device.seen_at && Date.parse(device.seen_at) >= Date.parse(scope.device.seen_at)));
+    if (scope === petSafeView && latest) scope.device = device;
+    if (pair) {
+      const confirmed = result.outcome === 'confirmed' && !!device;
+      const closed = result.join_closed === true ? 'Joining is closed.' : 'Could not verify that joining closed.';
+      const reason = {
+        network_key_unsupported: 'This network can’t admit the door. Rescan, check the saved network, choose Replace network, then pair.',
+        no_device: 'No device joined in time. Rescan, check the saved network and try again with the door in pairing mode.',
+        identity_mismatch: 'A device that isn’t the PetSafe door joined. Rescan and replace the network to remove its access.',
+        device_unconfirmed: 'A device joined, but Roost couldn’t verify that it is the door. Reset the door before trying again.',
+      }[result.stage];
+      if (confirmed && result.join_closed === true) status = 'Pairing confirmed. Joining is closed.';
+      else if (reason) error = `${reason} ${closed}`;
+      else if (result.pairing?.join_opened === false && result.join_closed === true) {
+        error = 'Pairing wasn’t confirmed. Roost could not verify that a pairing window opened. Joining is closed. No door was enrolled.';
+      }
+      else if (result.pairing?.identity_verified === true && result.pairing.lock_state_read === false) {
+        error = `The door was identified, but its lock state wasn’t read. Roost did not enroll it. ${result.join_closed === true ? 'Joining is closed.' : 'Could not verify that joining closed.'} ${reconcilePair}`;
+      }
+      else error = `${confirmed ? 'Pairing confirmed.' : unconfirmed} ${result.join_closed === true ? 'Joining is closed.' : 'Could not verify that joining closed.'} ${reconcilePair}`;
+    } else if (read && result.outcome === 'confirmed' && latest && device.seen_at) {
+      status = device.lock_state ? 'Door report received.' : 'Door report received, but lock state was not reported.';
+      if (scope === petSafeView && device.lock_state) {
+        scope.readUntil = performance.now() + petSafeReadWindow;
+        scope.readTimer = setTimeout(() => {
+          clearPetSafeRead(scope);
+          if (scope === petSafeView) paintPetSafe(scope);
+        }, petSafeReadWindow);
+      }
+    } else if (!read && result.outcome === 'confirmed' && latest && device.seen_at && device.lock_state === `${action}ed`) {
+      status = `${label} confirmed by door readback.`;
+    } else if (!read && result.readback_verified === true && latest && device.seen_at && device.lock_state) {
+      error = `${unconfirmed} The door reported its actual position below. Read it again before another command.`;
+    } else error = `${unconfirmed} Any displayed values are from the last report. ${read ? 'Check the door in person.' : 'Check the door in person and read it again before another command.'}`;
+  } catch (failure) {
+    if (failure.status === 401 && turn === generation) void refresh(true);
+    if (pair && scope === petSafeView) {
+      scope.device = undefined;
+      scope.loadFailed = true;
+    }
+    error = pair ? `${unconfirmed} Could not verify that joining closed. ${reconcilePair}` :
+      `${unconfirmed} Any displayed values are from the last report. Check the door in person.`;
+  } finally {
+    if (pair && turn === generation) petSafePairNotice = {turn,status,error};
+    if (petSafeOperation === operation) petSafeOperation = null;
+    if (petSafeView && scope !== petSafeView) {
+      if (pair && turn === generation) Object.assign(petSafeView, {status,error});
+      void loadPetSafe(petSafeView);
+    } else if (scope === petSafeView) Object.assign(scope, {status,error});
+    if (petSafeView) setZigbeeBusy(!!zigbeeScan);
+    if (scope === petSafeView && !pair && (document.activeElement === button || document.activeElement === document.body)) el('petsafe-read').focus();
+  }
+}
+
+el('petsafe-safety').addEventListener('change', () => { el('petsafe-confirm').disabled = !el('petsafe-safety').checked; });
+el('petsafe-reload').addEventListener('click', () => { if (petSafeReady(petSafeView)) void loadPetSafe(petSafeView); });
+el('petsafe-read').addEventListener('click', event => runPetSafe(petSafeView, 'read', event.currentTarget));
+for (const action of ['lock','unlock']) el(`petsafe-${action}`).addEventListener('click', event => confirmPetSafe(action, event.currentTarget));
 
 function render(focus = false) {
   if (!profile) return;
@@ -2043,8 +2382,14 @@ function render(focus = false) {
   const enteringAccess = access && el('allowed-urls').hidden;
   el('household').hidden = !household;
   el('allowed-urls').hidden = !access;
-  if (page === 'settings' && tab === 'zigbee' && owner()) el('zigbee-coordinators').hidden = false;
-  else if (!el('zigbee-coordinators').hidden) closeZigbee();
+  if (page === 'settings' && tab === 'zigbee' && owner()) {
+    el('zigbee-coordinators').hidden = el('petsafe').hidden = false;
+    if (!petSafeView) {
+      petSafeView = {readUntil:0, ...(petSafePairNotice?.turn === generation && petSafePairNotice)};
+      setZigbeeBusy(!!petSafeOperation);
+      void loadPetSafe(petSafeView);
+    }
+  } else if (!el('zigbee-coordinators').hidden) closeZigbee();
   if (logs && !logView) {
     el('server-logs').hidden = false;
     logView = {entries:null, pending:false};

@@ -10,6 +10,6 @@
     "start": "node dist/main.js",
     "test": "npm run build && node --test \"dist/*.test.js\" \"services/server/mysa-*.test.mjs\""
   },
-  "dependencies": { "better-auth": "1.7.29", "dns-packet": "5.6.1", "hap-controller": "0.10.2" },
+  "dependencies": { "better-auth": "1.7.29", "dns-packet": "5.6.1", "hap-controller": "0.10.2", "zigbee-herdsman": "11.4.2" },
   "devDependencies": { "@homebridge/hap-nodejs": "2.1.7", "@types/node": "^24.0.0", "typescript": "^5.9.3" }
 }
