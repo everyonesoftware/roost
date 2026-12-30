@@ -23,7 +23,7 @@ const probeOutcomes = {
 } as const;
 type ProbeStage = keyof typeof probeOutcomes;
 const formationSteps = ['configure_stack','set_join_policy','set_security','form_network','wait_network_up',
-  'close_joining','configure_endpoint_behavior','verify_parameters','complete','leave_network'] as const;
+  'close_joining','verify_parameters','complete','leave_network'] as const;
 const trustCenterDecisions = ['allow_joins','preconfigured_key_joins','rejoins_only',
   'reject_unsecured_joins_and_rejoins','allow_joins_rejoins_have_link_key','ignore_trust_center_rejoins'] as const;
 export type ZigbeeSecuritySnapshot = {
@@ -836,8 +836,6 @@ public static class RoostSerialInventory {
     if (!up) return;
     report.formation_step = "close_joining";
     if (!CommandOk(link.Command(0x22, new byte[] {0}, 1))) return;
-    report.formation_step = "configure_endpoint_behavior";
-    if (!CommandOk(link.Command(0xAB, new byte[] {0x07,1,1}, 1))) return;
     report.formation_step = "verify_parameters";
     byte[] actual = link.Command(0x28, new byte[0], 22);
     if (!CommandOk(actual) || actual[1] != 1 || actual[13] != parameters[11]) return;

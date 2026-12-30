@@ -1918,7 +1918,7 @@ function renderZigbeeReport(port, detail, createNetwork = false) {
   const formationSteps = {
     configure_stack: 'Configure Zigbee stack', set_join_policy: 'Set join policy', set_security: 'Set network security',
     form_network: 'Form network', wait_network_up: 'Wait for network startup', close_joining: 'Close joining',
-    configure_endpoint_behavior: 'Configure endpoint behavior', verify_parameters: 'Verify network parameters', complete: 'Complete',
+    verify_parameters: 'Verify network parameters', complete: 'Complete',
     leave_network: 'Erase the old network',
   };
   if (Object.hasOwn(formationSteps, detail.formation_step)) lines.push(`Network creation step: ${formationSteps[detail.formation_step]}`);
