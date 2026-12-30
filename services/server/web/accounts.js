@@ -827,8 +827,8 @@ function stateOptions(entries, selected, placeholder = '') {
     entries.map(([id, label]) => `<option value="${escape(id)}"${id === selected ? ' selected' : ''}>${escape(label)}</option>`).join('')}`;
 }
 
-function stateSelect(name, label, entries, value, placeholder = '', enabled = true) {
-  return `<label class="schedule-field"><span>${label}</span><select name="${name}" required${enabled ? '' : ' disabled'}>${stateOptions(entries, value, placeholder)}</select></label>`;
+function stateSelect(name, label, entries, value, placeholder = '', enabled = true, describedBy = '') {
+  return `<label class="schedule-field"><span>${label}</span><select name="${name}" required${enabled ? '' : ' disabled'}${describedBy ? ` aria-describedby="${describedBy}"` : ''}>${stateOptions(entries, value, placeholder)}</select></label>`;
 }
 
 function stateRuleMarkup(rule, index) {
@@ -840,8 +840,12 @@ function stateRuleMarkup(rule, index) {
   const target = targets.some(([id]) => id === rule.target_id) && stateDevice(rule.target_id);
   const actions = [...new Set(target?.actions)].filter(key => Object.hasOwn(stateActions, key)).map(key => [key, stateActions[key]]);
   const type = stateProperties[rule.property]?.type;
-  const showValue = rule.operator !== 'any_change' && operators.some(([key]) => key === rule.operator);
+  const chosen = operators.some(([key]) => key === rule.operator);
+  const showValue = rule.operator !== 'any_change' && chosen;
   const temperature = type === 'temperature';
+  const hintId = chosen ? `state-hint-${index}` : '';
+  const hint = chosen ? `<p class="state-hint muted" id="${hintId}">${stateOperators[rule.operator][1]}${temperature && ['equal', 'not_equal'].includes(rule.operator) ?
+    ' Temperatures are compared before rounding, so a reading shown as 32°F could be 32.4°F and not match 32°F.' : ''}</p>` : '';
   const value = type === 'boolean' ? stateSelect('value', 'Value', [['on', 'On'], ['off', 'Off']], rule.entry, 'Choose value') :
     `<div class="state-value"><label class="schedule-field"><span>Value${temperature ? '' : ' (%)'}</span><input name="value" type="number" inputmode="decimal" step="any"${temperature ? '' : ' min="0" max="100"'} required value="${escape(rule.entry)}"></label>${temperature ?
       stateSelect('units', 'Units', [['F', '°F'], ['C', '°C']], rule.units) : ''}</div>`;
@@ -849,7 +853,7 @@ function stateRuleMarkup(rule, index) {
     stateDraft.rules.length > 1 ? `<button type="button" class="ghost icon" data-remove-state-rule="${index}" aria-label="Remove rule ${index + 1}">${icon('close')}</button>` : ''}</header><div class="state-line state-when"><h4>When</h4>${
     stateSelect('source_id', 'Source device', sources, rule.source_id, 'Choose device')}${
     stateSelect('property', 'Property', props, rule.property, 'Choose property', !!props.length)}${
-    stateSelect('operator', 'Changes how?', operators, rule.operator, '', !!operators.length)}${showValue ? value : ''}</div><div class="state-line state-then"><h4>Then</h4>${
+    stateSelect('operator', 'Changes how?', operators, rule.operator, '', !!operators.length, hintId)}${showValue ? value : ''}${hint}</div><div class="state-line state-then"><h4>Then</h4>${
     stateSelect('target_id', 'Target device', targets, rule.target_id, 'Choose device', !!source && !!targets.length)}${
     stateSelect('on', 'Action', actions, rule.on === null ? '' : rule.on ? 'on' : 'off', 'Choose action', !!actions.length)}</div></section>`;
 }
@@ -877,8 +881,7 @@ function renderStateEditor() {
       <form class="panel" id="state-automation-form" method="post"><div class="state-body"><fieldset id="state-fields">
         <label class="schedule-field"><span>Name</span><input id="state-name" name="name" value="${escape(stateDraft.name)}" maxlength="64" placeholder="Automation name" required></label>
         ${hasStatePair() ? '' : '<p class="muted">A device state rule needs a readable source and a different device that supports on or off.</p>'}
-        <div class="state-ruleintro"><h2>Rules</h2><details id="state-rules-help"><summary>How triggers work</summary><div class="state-guide"><dl>${
-          Object.values(stateOperators).map(([label, note]) => `<dt>${label}</dt><dd>${note}</dd>`).join('')}</dl><p class="muted">Roost withholds commands when rules request opposite states for the same device or sync group.</p><p class="muted">Temperature comparisons use the unrounded reading. For example, a reading displayed as 32°F could be 32.4°F, which won’t trigger <strong>Equal to 32°F</strong>.</p></div></details></div>
+        <h2>Rules</h2>
         <div id="state-rule-list"></div><div><button class="soft" type="button" data-add-state-rule>${icon('plus')}Add rule</button></div></fieldset>${stateNotice}</div>
         <footer class="automation-footer"><button type="button" class="soft" data-back-state>Cancel</button><button type="submit" class="primary" data-save-state>${stateEditor ? 'Save changes' : 'Save automation'}</button></footer></form></section>`;
     renderStateRules();

@@ -204,16 +204,9 @@ input[type=checkbox] { accent-color: var(--accent); width: 19px; height: 19px; f
 .state-body { padding: clamp(12px, 2.5vw, 20px); }
 #state-fields { border: 0; padding: 0; margin: 0; min-width: 0; display: grid; gap: 14px; }
 #state-name { max-width: 440px; }
-.state-ruleintro, .state-rulehead { display: flex; justify-content: space-between; align-items: center; gap: 10px; flex-wrap: wrap; }
-.state-ruleintro { position: relative; }
-.state-ruleintro h2, .state-rulehead h3, .state-line h4 { margin: 0; }
-#state-rules-help summary { color: var(--muted); cursor: pointer; }
-#state-rules-help[open] { flex: 1 0 100%; }
-.state-guide { margin-top: 8px; padding: 12px; border: 1px solid var(--border); border-radius: 8px; background: var(--panel); }
-.state-guide dl { display: grid; grid-template-columns: auto minmax(0, 1fr); gap: 8px 12px; margin: 0; }
-.state-guide dt { font-weight: 650; }
-.state-guide dd { margin: 0; color: var(--muted); }
-.state-guide p { margin: 12px 0 0; }
+.state-rulehead { display: flex; justify-content: space-between; align-items: center; gap: 10px; flex-wrap: wrap; }
+#state-fields h2, .state-rulehead h3, .state-line h4 { margin: 0; }
+.state-hint { grid-column: 1 / -1; margin: 0; font-size: .85rem; }
 #state-rule-list { display: grid; gap: 10px; }
 .state-rule { min-width: 0; display: grid; border: 1px solid var(--border); border-radius: 10px; background: #1b1f1b; }
 .state-rulehead, .state-line { padding: 10px 12px; }
@@ -234,10 +227,7 @@ input[type=checkbox] { accent-color: var(--accent); width: 19px; height: 19px; f
   .state-when { grid-template-columns: 46px minmax(170px, 1.35fr) minmax(140px, 1fr) minmax(145px, 1fr) minmax(140px, .85fr); }
   .state-then { grid-template-columns: 46px minmax(200px, 1.5fr) minmax(145px, 1fr) minmax(0, 1fr); }
   .state-line h4 { grid-column: auto; }
-}
-@container state-form (max-width: 469px) {
-  .state-guide dl { grid-template-columns: minmax(0,1fr); gap: 4px; }
-  .state-guide dd + dt { margin-top: 6px; }
+  .state-hint { grid-column: 2 / -1; }
 }
 .schedule-ruleintro { display: grid; gap: 3px; }
 .schedule-ruleintro p, .schedule-home-note { font-size: .88rem; }

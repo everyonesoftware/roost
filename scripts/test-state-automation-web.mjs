@@ -171,9 +171,15 @@ test('Device state editor saves paused, reads back the exact ID, and edits only 
     await fill(field('target_id', 1), 'light');
     assert.deepEqual(await options(field('on', 1)), ['', 'off']);
     await fill(field('on', 1), 'off');
-    await click('#state-rules-help summary');
-    await text('strictly above');
-    await text('unrounded reading');
+    const hint = index => evalUI(`document.getElementById(${query(field('operator', index))}.getAttribute('aria-describedby'))?.textContent`);
+    assert.match(await hint(0), /every fresh reading below/);
+    assert.match(await hint(1), /differs from the previous one/);
+    await fill(field('operator'), 'equal');
+    assert.match(await hint(0), /compared before rounding/);
+    await fill(field('operator'), 'goes_below');
+    assert.match(await hint(0), /strictly above/);
+    assert.doesNotMatch(await hint(0), /rounding/);
+    await fill(field('operator'), 'less_than');
     assert.equal(await evalUI('document.documentElement.scrollWidth <= innerWidth'), true);
     assert.equal(await evalUI('document.body.innerText.includes("Test with sample readings")'), false);
     await click('[data-save-state]');
