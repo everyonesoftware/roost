@@ -333,6 +333,13 @@ public static class RoostSerialInventory {
     // The network uses the public joining key, so refuse joins and unsecured
     // rejoins before it starts. The radio keeps running after this process ends.
     if (!CommandOk(link.Command(0x55, new byte[] {0,3}, 1))) { report.stage = "network_unconfirmed"; return; }
+    // The radio rejects stack settings once a saved network is running, so a
+    // request that may form one has to set them before resuming.
+    if (createNetwork && !ConfigureStack(link)) {
+      report.stage = "formation_unconfirmed";
+      report.formation_step = "configure_stack";
+      return;
+    }
     // EZSP v4 networkInitExtended (0x70), zero options: only resume saved
     // settings; no orphan scan, rejoin request, network formation or permit-join.
     byte[] resume = link.Command(0x70, new byte[] {0,0}, 1);
@@ -395,6 +402,12 @@ public static class RoostSerialInventory {
   }
 
   private static bool CommandOk(byte[] reply) { return reply != null && reply[0] == 0; }
+
+  // Stack profile 2 and security level 5 do not survive the radio reset.
+  private static bool ConfigureStack(DeviceLink link) {
+    return CommandOk(link.Command(0x53, new byte[] {0x0C,2,0}, 1)) &&
+      CommandOk(link.Command(0x53, new byte[] {0x0D,5,0}, 1));
+  }
 
   private static string Hex(byte[] data, int offset, int length) {
     return BitConverter.ToString(data, offset, length).Replace("-", "").ToLowerInvariant();
@@ -579,9 +592,7 @@ public static class RoostSerialInventory {
     }
     var link = new DeviceLink(next,write,seq,report,operation == "pair" ? 100000 : 22000);
     report.stage = "endpoint_unavailable";
-    // Stack profile 2 and security level 5 do not survive the radio reset.
-    if (!CommandOk(link.Command(0x53,new byte[] {0x0C,2,0},1)) ||
-        !CommandOk(link.Command(0x53,new byte[] {0x0D,5,0},1))) return;
+    if (!ConfigureStack(link)) return;
     // HA endpoint 1, client clusters Basic, Power Configuration and Door Lock.
     if (!CommandOk(link.Command(0x02,new byte[] {1,4,1,0,0,0,0,3,0,0,1,0,1,1},1))) return;
     report.stage = "network_unconfirmed";
@@ -809,9 +820,6 @@ public static class RoostSerialInventory {
     parameters[17] = 0x80; // Channel 15 in the little-endian channel mask.
     bool securityReady;
     try {
-      report.formation_step = "configure_stack";
-      if (!CommandOk(link.Command(0x53, new byte[] {0x0C,2,0}, 1)) ||
-          !CommandOk(link.Command(0x53, new byte[] {0x0D,5,0}, 1))) return;
       report.formation_step = "set_join_policy";
       if (!CommandOk(link.Command(0x55, new byte[] {0,3}, 1))) return;
       report.formation_step = "set_security";

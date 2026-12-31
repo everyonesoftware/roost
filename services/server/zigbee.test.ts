@@ -295,19 +295,24 @@ test('Windows Zigbee formation only follows an explicit empty reply and verifies
   const boot = [0x1a,0xc1,2,2,0x9b,0x7b,0x7e,...wire(1,[7,0x80,0,4,2,0x11,0x30])];
   const identity = [1,2,3,4,5,6,7,8,0x34,0x12];
   const reply = (index: number, id: number, payload: number[]) => wire(((index & 7) << 4) | ((index+1) & 7),[(7+index)&255,0x80,id,...payload]);
-  const replies = [[0x53,0],[0x53,0],[0x55,0],[0x68,0],[0x1e,0],[0x18,2],[0x22,0]];
-  const resumed = (status: number) => [...boot,...reply(1,0x55,[0]),...reply(2,0x70,[status])];
+  const replies = [[0x55,0],[0x68,0],[0x1e,0],[0x18,2],[0x22,0]];
+  const prefix = [...boot,...reply(1,0x55,[0])];
+  const configured = [...prefix,...reply(2,0x53,[0]),...reply(3,0x53,[0])];
+  const resumed = (status: number) => [...configured,...reply(4,0x70,[status])];
   const run = (status: number, accepted: number, readback = identity) => [
-    ...resumed(status),...replies.slice(0,accepted).flatMap(([id,value],index) => reply(index+3,id,[value])),
+    ...resumed(status),...replies.slice(0,accepted).flatMap(([id,value],index) => reply(index+5,id,[value])),
     ...(accepted === replies.length ? reply(10,0x28,[0,1,...readback,5,15,0,0,0,0,0,0,0,0]) : []),
   ];
-  const replaced = [...resumed(0),...reply(3,0x20,[0]),...reply(4,0x18,[0]),
-    ...replies.flatMap(([id,value],index) => reply(index+5,id,[value])),...reply(12,0x28,[0,1,...identity,5,15,0,0,0,0,0,0,0,0])];
-  const starting = [...run(0x93,5),...reply(8,0x18,[1]),...reply(9,0x18,[0])];
+  const replaced = [...resumed(0),...reply(5,0x20,[0]),...reply(6,0x18,[0]),
+    ...replies.flatMap(([id,value],index) => reply(index+7,id,[value])),...reply(12,0x28,[0,1,...identity,5,15,0,0,0,0,0,0,0,0])];
+  const starting = [...run(0x93,3),...reply(8,0x18,[1]),...reply(9,0x18,[0])];
   const delayed = [...starting,...reply(10,0x18,[2]),...reply(11,0x22,[0]),
     ...reply(12,0x28,[0,1,...identity,5,15,0,0,0,0,0,0,0,0])];
-  const cases = [run(0,0),run(0xbd,0),run(0x93,4),run(0x93,7,[1,2,3,4,5,6,7,9,0x34,0x12]),run(0x93,7),delayed,starting];
-  const body = cases.map(bytes => `(Formation @(${bytes.join(',')}))`).concat(`(Formation @(${cases[4].join(',')}) $false)`,`(Formation @(${replaced.join(',')}) $true $true)`,`(Formation @(${replaced.join(',')}) $false $true)`).join(',');
+  // A radio that refuses a setting keeps its saved network.
+  const refused = [...prefix,...reply(2,0x53,[0x36])];
+  const cases = [run(0,0),run(0xbd,0),run(0x93,2),run(0x93,5,[1,2,3,4,5,6,7,9,0x34,0x12]),run(0x93,5),delayed,starting];
+  const body = cases.map(bytes => `(Formation @(${bytes.join(',')}))`).concat(`(Formation @(${cases[4].join(',')}) $false)`,`(Formation @(${replaced.join(',')}) $true $true)`,`(Formation @(${replaced.join(',')}) $false $true)`,
+    `(Formation @(${refused.join(',')}) $true $true)`).join(',');
   const output = await runWireFixture(zigbeeWindowsSupport + String.raw`
 function Formation([byte[]] $bytes, [bool] $allow = $true, [bool] $replace = $false) {
   $incoming = [System.IO.MemoryStream]::new($bytes)
@@ -321,13 +326,13 @@ ConvertTo-Json -Compress -InputObject @(${body})
 `);
   const rows = JSON.parse(output);
   assert.deepEqual(rows.map((row: {step:string|null}) => row.step),[
-    null,null,'form_network','verify_parameters','complete','complete','wait_network_up',null,'complete',null,
+    null,null,'form_network','verify_parameters','complete','complete','wait_network_up',null,'complete',null,'configure_stack',
   ]);
   assert.deepEqual(rows.map((row: {stage:string;network:string|null}) => [row.stage,row.network]),[
     ['formation_blocked','saved'],['network_unconfirmed','unknown'],['formation_unconfirmed',null],
     ['formation_unconfirmed',null],['formation_verified','saved'],['formation_verified','saved'],
     ['formation_unconfirmed',null],['formation_blocked',null],
-    ['formation_verified','saved'],['formation_blocked','saved'],
+    ['formation_verified','saved'],['formation_blocked','saved'],['formation_unconfirmed',null],
   ]);
   const frameCommands = (encoded: string) => {
     const result: number[][] = [];
@@ -349,20 +354,22 @@ ConvertTo-Json -Compress -InputObject @(${body})
     }
     return result;
   };
-  assert.deepEqual(frameCommands(rows[0].sent),[[0,4],[0x55,0,3],[0x70,0,0]]);
-  assert.deepEqual(frameCommands(rows[1].sent),[[0,4],[0x55,0,3],[0x70,0,0]]);
-  assert.deepEqual(frameCommands(rows[7].sent),[[0,4],[0x55,0,3],[0x70,0,0]]);
+  const untouched = [[0,4],[0x55,0,3],[0x53,0x0c,2,0],[0x53,0x0d,5,0],[0x70,0,0]];
+  assert.deepEqual(frameCommands(rows[0].sent),untouched);
+  assert.deepEqual(frameCommands(rows[1].sent),untouched);
+  assert.deepEqual(frameCommands(rows[7].sent),untouched);
+  assert.deepEqual(frameCommands(rows[10].sent),untouched.slice(0,3));
   assert.equal(frameCommands(rows[5].sent).filter(frame => frame[0] === 0x18).length,3);
   const timedOut = frameCommands(rows[6].sent);
   assert.equal(timedOut.filter(frame => frame[0] === 0x1e).length,1);
   assert.equal(timedOut.some(frame => frame[0] === 0x22),false);
   const formed = frameCommands(rows[4].sent);
-  assert.deepEqual(formed.map(frame => frame[0]),[0,0x55,0x70,0x53,0x53,0x55,0x68,0x1e,0x18,0x22,0x28]);
+  assert.deepEqual(formed.map(frame => frame[0]),[0,0x55,0x53,0x53,0x70,0x55,0x68,0x1e,0x18,0x22,0x28]);
   // The public joining key is the trust center key; the network key stays random.
   assert.deepEqual(formed[6].slice(0,19),[0x68,0x04,0x0b,...Buffer.from('ZigBeeAlliance09')]);
   assert.deepEqual(formed[7].slice(13),[0,0,0,0,0,0x80,0,0]);
   assert.deepEqual(formed[9],[0x22,0]);
-  assert.deepEqual(frameCommands(rows[8].sent).slice(2,5).map(frame => frame[0]),[0x70,0x20,0x18]);
+  assert.deepEqual(frameCommands(rows[8].sent).slice(4,7).map(frame => frame[0]),[0x70,0x20,0x18]);
   assert.equal(frameCommands(rows[9].sent).some(frame => frame[0] === 0x20),false,'an unauthorized replacement keeps the network');
 });
 
