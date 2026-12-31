@@ -180,7 +180,7 @@ public static class RoostSerialInventory {
     public int? win32_error, bytes_read, first_byte_ms, rejected_frames, ash_version, ash_code, ezsp_version, stack_version, version_bytes_read, network_bytes_read;
     public uint? bytes_written;
     public SecuritySnapshot security;
-    public string link_fault, join_trace;
+    public string link_fault, join_trace, child_slots;
     public int? channel;
 
     public void WindowsFailure() { win32_error = Marshal.GetLastWin32Error(); }
@@ -411,6 +411,28 @@ public static class RoostSerialInventory {
       CommandOk(link.Command(0x53, new byte[] {0x0D,5,0}, 1));
   }
 
+  // The coordinator must have room for a battery-powered child and hold messages
+  // until it wakes. These are the values Home Assistant's radio library (bellows)
+  // uses on this stick. The radio reset drops them, and a value it rejects keeps
+  // the firmware default.
+  private static bool ConfigureChildren(DeviceLink link, Report report) {
+    string before = ChildSlots(link);
+    foreach (var setting in new[] {
+        new byte[] {0x11,32,0},       // maximum end device children
+        new byte[] {0x12,0x00,0x1E},  // indirect transmission timeout, 7680 ms
+        new byte[] {0x13,60,0},       // end device poll timeout
+        new byte[] {0x1B,8,0}}) {     // end device poll timeout shift
+      if (link.Command(0x53, setting, 1) == null) return false;
+    }
+    report.child_slots = before + ">" + ChildSlots(link);
+    return true;
+  }
+
+  private static string ChildSlots(DeviceLink link) {
+    byte[] value = link.Command(0x52, new byte[] {0x11}, 3);
+    return CommandOk(value) ? U16(value,1).ToString() : "unknown";
+  }
+
   private static string Hex(byte[] data, int offset, int length) {
     return BitConverter.ToString(data, offset, length).Replace("-", "").ToLowerInvariant();
   }
@@ -441,12 +463,12 @@ public static class RoostSerialInventory {
       // childJoinHandler: a device became a direct child of the coordinator.
       if (f[2] == 0x23 && f.Length > 4 && f[4] == 1) children = Math.Min(children + 1, 999);
     }
-    public string Text(int? channel) {
+    public string Text(int? channel, string childSlots) {
       var joined = new List<string>();
       foreach (var j in joins) joined.Add((j.Key >> 8) + ":" + (j.Key & 255) + "x" + j.Value);
       var seen = new List<string>();
       foreach (var c in callbacks) seen.Add(c.Key.ToString("x2") + "x" + c.Value);
-      return "channel=" + (channel ?? 0) + " window=" + windowMs + "ms fault=" + (fault ?? "none") +
+      return "channel=" + (channel ?? 0) + " child_slots=" + childSlots + " window=" + windowMs + "ms fault=" + (fault ?? "none") +
         " joins=" + (joined.Count == 0 ? "none" : String.Join(",", joined.ToArray())) +
         " children=" + children +
         " callbacks=" + (seen.Count == 0 ? "none" : String.Join(",", seen.ToArray()));
@@ -632,7 +654,7 @@ public static class RoostSerialInventory {
     }
     var link = new DeviceLink(next,write,seq,report,operation == "pair" ? 100000 : 22000);
     report.stage = "endpoint_unavailable";
-    if (!ConfigureStack(link)) return;
+    if (!ConfigureStack(link) || !ConfigureChildren(link,report)) return;
     // HA endpoint 1, client clusters Basic, Power Configuration and Door Lock.
     if (!CommandOk(link.Command(0x02,new byte[] {1,4,1,0,0,0,0,3,0,0,1,0,1,1},1))) return;
     report.stage = "network_unconfirmed";
@@ -830,7 +852,7 @@ public static class RoostSerialInventory {
       else write(new byte[] {0x1A,0xC0,0x38,0xBC,0x7E});
       if (report.joinOpened == true) {
         link.Drain(trace);
-        report.join_trace = trace.Text(report.channel);
+        report.join_trace = trace.Text(report.channel, report.child_slots);
       }
     }
     if (report.joinClosed != true) { report.stage = "join_not_closed"; return; }

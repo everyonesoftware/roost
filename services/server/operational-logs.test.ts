@@ -47,7 +47,7 @@ test('PetSafe pairing logs keep the join trace and drop anything else', () => {
   using db = new DatabaseSync(':memory:');
   db.exec('CREATE TABLE records(kind TEXT NOT NULL,id TEXT NOT NULL,body BLOB NOT NULL,PRIMARY KEY(kind,id)) WITHOUT ROWID');
   const {record,list} = operationalLogs(db);
-  const detail = 'stage=no_device channel=15 window=60012ms fault=none joins=3:2x1 children=1 ' +
+  const detail = 'stage=no_device channel=15 child_slots=6>32 window=60012ms fault=none joins=3:2x1 children=1 ' +
     'callbacks=23x1,24x1';
   record('petsafe-pairing',detail);
   assert.equal(list()[0]?.detail,detail);

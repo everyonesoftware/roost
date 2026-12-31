@@ -45,6 +45,12 @@ function exchange() {
     command(0x00,[4],[4,2,0x10,0x54]);
     command(0x53,[0x0c,2,0],[0]);
     command(0x53,[0x0d,5,0],[0]);
+    command(0x52,[0x11],[0,6,0]);
+    command(0x53,[0x11,32,0],[0]);
+    command(0x53,[0x12,0,0x1e],[0]);
+    command(0x53,[0x13,60,0],[0]);
+    command(0x53,[0x1b,8,0],[1]); // A rejected setting does not stop the operation.
+    command(0x52,[0x11],[0,32,0]);
     command(0x02,[1,4,1,0,0,0,0,3,0,0,1,0,1,1],[0]);
     command(0x55,[0,3],[0]);
     command(0x70,[0,0],[0], () => {
@@ -196,7 +202,7 @@ test('PetSafe pairing opens one window, closes it on the join, then verifies the
   w.packet(0x104,0x101,12,[0x18,0x63,1,0,0,0,0x30,1]);
   w.mapping();
   const {sent,trace,...result} = await fixture(w,true);
-  assert.match(trace,/^channel=15 window=\d+ms fault=none joins=1:0x1 children=0 callbacks=24x1$/);
+  assert.match(trace,/^channel=15 child_slots=6>32 window=\d+ms fault=none joins=1:0x1 children=0 callbacks=24x1$/);
   assert.deepEqual(result,{stage:'paired',network,joinOpened:true,joinClosed:true,ieee,endpoint:12,batteryVolts:5.6,lockState:'locked'});
 });
 
@@ -204,7 +210,7 @@ test('PetSafe pairing closes the window when nothing joins', {skip:process.platf
   const w = exchange();
   w.resume(); w.close(); w.key(); w.open(); w.close();
   const {sent,trace,...result} = await fixture(w,true,network,'pair',0);
-  assert.match(trace,/^channel=15 window=\d+ms fault=none joins=none children=0 callbacks=none$/);
+  assert.match(trace,/^channel=15 child_slots=6>32 window=\d+ms fault=none joins=none children=0 callbacks=none$/);
   assert.deepEqual(result,{stage:'no_device',network,joinOpened:true,joinClosed:true,...nothing});
 });
 
