@@ -46,6 +46,9 @@ var messageBox = windows.NewLazySystemDLL("user32.dll").NewProc("MessageBoxW")
 
 const finishUnavailable = "Roost Service was installed and started. Open Roost from its tray icon."
 
+const openFailed = "Could not open Roost on this desktop. " +
+	"Use the Roost tray icon after signing in again."
+
 func main() { os.Exit(run(os.Args[1:])) }
 
 func run(args []string) int {
@@ -63,7 +66,7 @@ func run(args []string) int {
 	}
 	var progress *setupProgress
 	if !opts.quiet && !opts.check {
-		progress = startSetupProgress("Checking the Roost installer…")
+		progress = startSetupProgress(opts.uninstall)
 		defer func() { progress.close() }()
 	}
 	var pins pathPins
@@ -97,7 +100,7 @@ func run(args []string) int {
 		}
 		// Keep the original image and its path pinned while AppInfo launches
 		// the selected executable and until the elevated child terminates.
-		progress.update("Waiting for Windows approval…")
+		progress.detail("Waiting for Windows approval…")
 		return promptForElevation(image, args, func() { progress.close(); progress = nil })
 	}
 	code, message := setupElevated(z, opts, image, progress)
@@ -106,13 +109,15 @@ func run(args []string) int {
 	} else {
 		fmt.Println("Roost Setup: " + message)
 	}
-	if !opts.quiet && (code != 0 || message == finishUnavailable) {
-		progress.update("Setup finished. See the result dialog.")
-		icon := uintptr(0x40) // MB_ICONINFORMATION
-		if code != 0 {
-			icon = 0x10
+	if !opts.quiet && (code != 0 || message == finishUnavailable || message == openFailed) {
+		if !progress.report(message, code != 0) {
+			icon := uintptr(0x40) // MB_ICONINFORMATION
+			if code != 0 {
+				icon = 0x10
+			}
+			messageBox.Call(0, uintptr(unsafe.Pointer(windows.StringToUTF16Ptr(message))),
+				uintptr(unsafe.Pointer(windows.StringToUTF16Ptr("Roost Service Setup"))), icon)
 		}
-		messageBox.Call(0, uintptr(unsafe.Pointer(windows.StringToUTF16Ptr(message))), uintptr(unsafe.Pointer(windows.StringToUTF16Ptr("Roost Service Setup"))), icon)
 	}
 	return code
 }
@@ -218,7 +223,7 @@ func setupElevated(z *zip.Reader, opts options, image string, progress *setupPro
 		return exitWorkspace, "could not create private setup workspace" + winErrorNumber(err)
 	}
 	defer func() {
-		progress.update("Cleaning up temporary installer files…")
+		progress.detail("Cleaning up temporary installer files…")
 		workPins.close()
 		if err := os.RemoveAll(work); err != nil {
 			if code == 0 {
@@ -245,7 +250,7 @@ func setupElevated(z *zip.Reader, opts options, image string, progress *setupPro
 	if err != nil {
 		return exitWorkspace, "could not open package directory" + winErrorNumber(err)
 	}
-	progress.update("Extracting Roost files…")
+	progress.stage("extract")
 	err = unpack(z, root)
 	closeErr := root.Close()
 	if err != nil {
@@ -262,8 +267,13 @@ func setupElevated(z *zip.Reader, opts options, image string, progress *setupPro
 	if err := writeBootstrap(bootstrap); err != nil {
 		return exitWorkspace, "could not create private PowerShell bootstrap" + winErrorNumber(err)
 	}
-	progress.update("Starting the service installer…")
-	return invokePowerShell(powershell, system, windowsRoot, temp, bootstrap, script, opts, image, progress.update)
+	progress.stage("prepare")
+	var ask func(setupQuestion) bool
+	if progress != nil {
+		ask = progress.ask
+	}
+	return invokePowerShell(powershell, system, windowsRoot, temp, bootstrap, script, opts, image,
+		progress.stage, ask)
 }
 
 func trustedPowerShell(pins *pathPins) (root, system, powershell string, err error) {
@@ -322,7 +332,8 @@ func writeBootstrap(path string) error {
 	return errors.Join(writeErr, f.Close())
 }
 
-func invokePowerShell(powershell, system, windowsRoot, temp, bootstrap, script string, opts options, image string, progress func(string)) (int, string) {
+func invokePowerShell(powershell, system, windowsRoot, temp, bootstrap, script string, opts options, image string,
+	progress func(string), ask func(setupQuestion) bool) (int, string) {
 	modules := filepath.Join(system, "WindowsPowerShell", "v1.0", "Modules")
 	args := []string{"-NoLogo", "-NoProfile", "-NonInteractive", "-STA", "-ExecutionPolicy", "RemoteSigned", "-File", bootstrap, "-Script", script, "-ModulePath", modules}
 	if opts.uninstall {
@@ -369,6 +380,24 @@ func invokePowerShell(powershell, system, windowsRoot, temp, bootstrap, script s
 	}
 	cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true, CreationFlags: windows.CREATE_NO_WINDOW}
 	output := limitedOutput{progress: progress}
+	if ask != nil {
+		stdin, err := cmd.StdinPipe()
+		if err != nil {
+			return exitStart, "could not connect to Windows PowerShell" + winErrorNumber(err)
+		}
+		defer stdin.Close()
+		output.question = func(text string) {
+			answer := "no"
+			if question, ok := parseQuestion(text); ok {
+				answer = question.declineAnswer
+				if ask(question) {
+					answer = question.acceptAnswer
+				}
+			}
+			// A failed write means PowerShell has exited; Run reports that.
+			fmt.Fprintln(stdin, answer)
+		}
+	}
 	cmd.Stdout, cmd.Stderr = &output, &output
 	err := cmd.Run()
 	var failure *exec.ExitError
@@ -385,6 +414,9 @@ func invokePowerShell(powershell, system, windowsRoot, temp, bootstrap, script s
 		}
 		if !opts.uninstall && bytes.Contains(output.data, []byte("Roost was updated and is running.")) {
 			return 0, "Roost Service was updated and is running."
+		}
+		if !opts.uninstall && bytes.Contains(output.data, []byte("Roost could not be opened")) {
+			return 0, openFailed
 		}
 		if !opts.uninstall && bytes.Contains(output.data, []byte("Roost is installed and running.")) {
 			if bytes.Contains(output.data, []byte("Roost finish screen was unavailable.")) {
@@ -456,6 +488,7 @@ func summarizePowerShellFailure(output []byte) string {
 type limitedOutput struct {
 	data     []byte
 	progress func(string)
+	question func(string)
 	parsed   int
 }
 
@@ -471,21 +504,11 @@ func (w *limitedOutput) Write(p []byte) (int, error) {
 				break
 			}
 			w.parsed += len(line) + 1
-			switch string(bytes.TrimSuffix(line, []byte{'\r'})) {
-			case "ROOST_SETUP_STAGE:prepare":
-				w.progress("Checking Windows service settings…")
-			case "ROOST_SETUP_STAGE:install":
-				w.progress("Installing and starting the Roost service…")
-			case "ROOST_SETUP_STAGE:update":
-				w.progress("Preparing the update and protecting household data…")
-			case "ROOST_SETUP_STAGE:apply":
-				w.progress("Updating files and restarting the Roost service…")
-			case "ROOST_SETUP_STAGE:rollback":
-				w.progress("Restoring the previous Roost installation…")
-			case "ROOST_SETUP_STAGE:uninstall":
-				w.progress("Removing the Roost service and keeping household data…")
-			case "ROOST_SETUP_STAGE:finish":
-				w.progress("Roost is running. Finishing setup…")
+			text := string(bytes.TrimSuffix(line, []byte{'\r'}))
+			if stage, ok := strings.CutPrefix(text, "ROOST_SETUP_STAGE:"); ok {
+				w.progress(stage)
+			} else if text, ok := strings.CutPrefix(text, "ROOST_SETUP_ASK:"); ok && w.question != nil {
+				w.question(text)
 			}
 		}
 	}

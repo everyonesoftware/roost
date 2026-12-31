@@ -137,23 +137,27 @@ test('service installer parses in Windows PowerShell and refuses unelevated muta
   }
 });
 
-test('interactive upgrade confirmation names both installed and candidate versions', { skip: !windows }, () => {
+test('the upgrade question names both versions and only "yes" accepts it', { skip: !windows }, () => {
   const result = run(`$ErrorActionPreference = 'Stop';
     $installer = [Management.Automation.Language.Parser]::ParseFile(${quote(script('service-install'))}, [ref]$null, [ref]$null);
     $upgrade = $installer.Find({ param($node)
       $node -is [Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq 'Update-Roost'
     }, $true);
     $prompt = @($upgrade.Body.FindAll({ param($node)
-      $node -is [Management.Automation.Language.InvokeMemberExpressionAst] -and
-      $node.Expression.Extent.Text -eq '[Windows.Forms.MessageBox]' -and $node.Member.Value -eq 'Show'
+      $node -is [Management.Automation.Language.IfStatementAst] -and
+      $node.Clauses[0].Item1.Extent.Text -match 'Read-RoostSetupAnswer'
     }, $true));
-    if ($prompt.Count -ne 1) { throw 'Expected one upgrade confirmation dialog' }
+    if ($prompt.Count -ne 1) { throw 'Expected one upgrade question' }
     $installed = [version]'0.1.41';
     $candidate = [version]'0.1.42';
-    # Render the actual dialog argument without opening Setup or touching SCM.
-    & ([scriptblock]::Create($prompt[0].Arguments[0].Extent.Text));`);
+    function Read-RoostSetupAnswer($Question) { Write-Host $Question; return $answer }
+    # Run the actual question without opening Setup or touching SCM.
+    foreach ($answer in 'yes', 'no', $null) {
+      & ([scriptblock]::Create($prompt[0].Extent.Text + "; Write-Host accepted"));
+    }`);
   assert.equal(result.status, 0, result.stdout + result.stderr);
-  assert.equal(result.stdout.trim(), 'Update Roost from 0.1.41 to 0.1.42? The service will restart briefly. Your household data and settings will be kept.');
+  const question = 'update:0.1.41:0.1.42';
+  assert.deepEqual(result.stdout.trim().split(/\r?\n/), [question, 'accepted', question, question]);
 });
 
 test('snapshot validation rejects sidecars and non-SQLite contents without modifying the source', { skip: !windows }, () => {

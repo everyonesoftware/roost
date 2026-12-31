@@ -8,6 +8,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -116,6 +117,14 @@ if ($Uninstall -and -not $Install -and $Port -eq 0) {
     Write-Host 'Roost is not installed. Data was retained.'
     exit 0
 }
+if ($Port -eq 9976) {
+    [Console]::WriteLine('ROOST_SETUP_ASK:update:0.1.41:0.1.42')
+    if ([Console]::In.ReadLine() -cne 'yes') { Write-Host 'Roost update was canceled.'; exit 0 }
+    [Console]::WriteLine('ROOST_SETUP_ASK:finish:updated')
+    if ([Console]::In.ReadLine() -ceq 'open') { Write-Host 'Roost could not be opened.'; exit 0 }
+    Write-Host 'Roost was updated and is running.'
+    exit 0
+}
 if ($Port -eq 9972) { Write-Host 'output containing TEST_PRIVATE_VALUE'; exit 17 }
 if ($Port -eq 9975) { [Console]::Error.WriteLine('ROOST_START_STATUS:1:1307:0'); Write-Host 'TEST_PRIVATE_VALUE'; exit 1 }
 exit 0
@@ -137,16 +146,37 @@ exit 0
 		{options{}, exitWait, "without confirming"},
 	} {
 		var stages []string
-		code, report := invokePowerShell(ps, system, root, dir, bootstrap, script, item.opts, image, func(stage string) { stages = append(stages, stage) })
+		code, report := invokePowerShell(ps, system, root, dir, bootstrap, script, item.opts, image, func(stage string) { stages = append(stages, stage) }, nil)
 		if code != item.want || !strings.Contains(report, item.message) || strings.Contains(report, "TEST_PRIVATE_VALUE") {
 			t.Errorf("invokePowerShell(%+v) = %d, %q; want %d and %q", item.opts, code, report, item.want, item.message)
 		}
 		if item.opts.port == "9971" {
-			if len(stages) != 1 || !strings.Contains(stages[0], "starting the Roost service") {
+			if !slices.Equal(stages, []string{"install", "TEST_PRIVATE_VALUE"}) {
 				t.Errorf("unexpected interactive install stages: %q", stages)
 			}
 		} else if len(stages) != 0 {
 			t.Errorf("unexpected progress for fixture %+v: %q", item.opts, stages)
+		}
+	}
+	// The installer's questions are answered through its standard input.
+	for _, item := range []struct {
+		accept  []bool
+		asked   int
+		message string
+	}{
+		{[]bool{false}, 1, "update was canceled"},
+		{[]bool{true, false}, 2, "was updated and is running"},
+		{[]bool{true, true}, 2, openFailed},
+	} {
+		asked := 0
+		ask := func(setupQuestion) bool {
+			asked++
+			return item.accept[asked-1]
+		}
+		code, report := invokePowerShell(ps, system, root, dir, bootstrap, script,
+			options{port: "9976"}, image, func(string) {}, ask)
+		if code != 0 || !strings.Contains(report, item.message) || asked != item.asked {
+			t.Errorf("answers %v = %d, %q after %d questions", item.accept, code, report, asked)
 		}
 	}
 }
@@ -167,13 +197,13 @@ func testInteractiveProgress(t *testing.T, dpi uintptr) {
 	}
 	find := progressUser32.NewProc("FindWindowExW")
 	visible := progressUser32.NewProc("IsWindowVisible")
-	initial := windows.StringToUTF16Ptr("Checking the progress fixture…")
-	updated := windows.StringToUTF16Ptr("Restoring the progress fixture…")
+	initial := windows.StringToUTF16Ptr("Waiting in the progress fixture…")
+	updated := windows.StringToUTF16Ptr(markActive + "Extract files")
 	title := windows.StringToUTF16Ptr("Roost Service Setup")
 	parent, _, _ := find.Call(0, 0, 0, uintptr(unsafe.Pointer(title)))
-	p := &setupProgress{make(chan string), make(chan struct{}), make(chan struct{})}
+	p := newSetupProgress(false)
 	ready := make(chan struct{})
-	go p.runAtScale(windows.UTF16PtrToString(initial), ready, dpi)
+	go p.runAtScale(p.view(windows.UTF16PtrToString(initial)), ready, dpi)
 	<-ready
 	closed := false
 	defer func() {
@@ -208,7 +238,7 @@ func testInteractiveProgress(t *testing.T, dpi uintptr) {
 	if findStage(heading) == 0 {
 		t.Fatal("the dialog lacks a separate action heading")
 	}
-	p.update(windows.UTF16PtrToString(updated))
+	p.stage("extract")
 	deadline := time.Now().Add(2 * time.Second)
 	for findStage(updated) == 0 {
 		if time.Now().After(deadline) {
@@ -219,23 +249,106 @@ func testInteractiveProgress(t *testing.T, dpi uintptr) {
 	var frame progressRect
 	progressClient.Call(window, uintptr(unsafe.Pointer(&frame)))
 	track := progressTrack(window)
-	if frame.right < int32(430*dpi/96) || track.bottom >= frame.bottom || track.top <= int32(100*dpi/96) {
+	if frame.right < int32(470*dpi/96) || track.bottom >= frame.bottom || track.top <= int32(100*dpi/96) {
 		t.Fatalf("progress content does not fit at %d DPI: client %+v, track %+v", dpi, frame, track)
 	}
-	p.update("Restoring the previous Roost installation…")
-	rollback := windows.StringToUTF16Ptr("Restoring the previous version")
-	deadline = time.Now().Add(2 * time.Second)
-	for findStage(rollback) == 0 {
-		if time.Now().After(deadline) {
-			t.Fatal("the same window did not show the rollback heading")
+	// waitFor polls until the same window shows a child with this text.
+	waitFor := func(text string) uintptr {
+		t.Helper()
+		label := windows.StringToUTF16Ptr(text)
+		deadline := time.Now().Add(2 * time.Second)
+		for {
+			if child := findStage(label); child != 0 {
+				if shown, _, _ := visible.Call(child); shown != 0 {
+					return child
+				}
+			}
+			if time.Now().After(deadline) {
+				t.Fatalf("the window did not show %q", text)
+			}
+			time.Sleep(10 * time.Millisecond)
 		}
-		time.Sleep(10 * time.Millisecond)
 	}
-	if capture := os.Getenv("ROOST_PROGRESS_CAPTURE_SCRIPT"); capture != "" {
-		if output, err := exec.Command("powershell.exe", "-NoProfile", "-File", capture, fmt.Sprint(window), fmt.Sprint(dpi)).CombinedOutput(); err != nil {
-			t.Fatalf("capture dialog: %v: %s", err, output)
+	waitHidden := func(text string) {
+		t.Helper()
+		child := findStage(windows.StringToUTF16Ptr(text))
+		deadline := time.Now().Add(2 * time.Second)
+		for child != 0 {
+			if shown, _, _ := visible.Call(child); shown == 0 {
+				return
+			}
+			if time.Now().After(deadline) {
+				t.Fatalf("the window did not hide %q", text)
+			}
+			time.Sleep(10 * time.Millisecond)
 		}
 	}
+	capture := func(name string) {
+		if script := os.Getenv("ROOST_PROGRESS_CAPTURE_SCRIPT"); script != "" {
+			time.Sleep(200 * time.Millisecond)
+			output, err := exec.Command("powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass",
+				"-File", script, fmt.Sprint(window), fmt.Sprint(dpi), name).CombinedOutput()
+			if err != nil {
+				t.Fatalf("capture dialog: %v: %s", err, output)
+			}
+		}
+	}
+	send := progressUser32.NewProc("PostMessageW")
+	// Closing while work is running is ignored.
+	send.Call(window, 0x0010, 0, 0)
+
+	answers := make(chan bool)
+	question, _ := parseQuestion("update:0.1.78:0.1.81")
+	for _, item := range []struct {
+		message, wParam, lParam uintptr
+		want                    bool
+	}{
+		{0x0111, acceptButton, 0, true},
+		{0x0111, declineButton, 0, false},
+		{0x0010, 0, 0, false}, // closing the window declines
+	} {
+		go func() { answers <- p.ask(question) }()
+		waitFor(question.heading)
+		waitFor("Update")
+		waitFor("Cancel")
+		capture("confirm")
+		send.Call(window, item.message, item.wParam, item.lParam)
+		select {
+		case got := <-answers:
+			if got != item.want {
+				t.Fatalf("message %#x/%d answered %v", item.message, item.wParam, got)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatalf("message %#x/%d did not answer the question", item.message, item.wParam)
+		}
+		// Do not let the next round find this question's buttons before they are hidden.
+		waitHidden("Cancel")
+	}
+	for _, stage := range []string{"update", "stop", "backup"} {
+		p.stage(stage)
+	}
+	waitFor(markActive + "Back up household data")
+	capture("working")
+	p.stage("rollback")
+	waitFor("Restoring the previous version")
+
+	reported := make(chan bool)
+	go func() { reported <- p.report("The fixture update failed and was rolled back.", true) }()
+	waitFor("Setup didn't finish")
+	waitFor("Close")
+	capture("failed")
+	send.Call(window, 0x0111, declineButton, 0)
+	if !<-reported {
+		t.Fatal("the failure was not shown in the window")
+	}
+
+	finish, _ := parseQuestion("finish:updated")
+	go func() { answers <- p.ask(finish) }()
+	waitFor("Open Roost")
+	capture("finish")
+	send.Call(window, 0x0111, declineButton, 0)
+	<-answers
+
 	p.close()
 	closed = true
 	if exists, _, _ := progressUser32.NewProc("IsWindow").Call(window); exists != 0 {

@@ -18,6 +18,13 @@ function Write-RoostSetupStage([string] $Stage) {
     if ($ShowProgress) { [Console]::WriteLine('ROOST_SETUP_STAGE:' + $Stage) }
 }
 
+# Setup's own window shows the question and writes the answer to standard input.
+# A missing answer reads as null, which declines.
+function Read-RoostSetupAnswer([string] $Question) {
+    [Console]::WriteLine('ROOST_SETUP_ASK:' + $Question)
+    return [Console]::In.ReadLine()
+}
+
 function Assert-RoostAdministrator {
     $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
     try {
@@ -1074,8 +1081,7 @@ function Update-Roost($Layout, $Registration, [string] $Package, [string] $Sourc
     foreach ($task in $tasks) { if (-not $task.Enabled) { throw 'Enable the existing Roost tray tasks before updating.' } }
     if ((Get-RoostStartingStatus).State -ne 4) { throw 'Start the existing Roost service before updating.' }
     if ($Interactive) {
-        Add-Type -AssemblyName 'System.Windows.Forms, Version=4.0.0.0, Culture=neutral, PublicKeyToken=b77a5c561934e089'
-        if ([Windows.Forms.MessageBox]::Show("Update Roost from $installed to ${candidate}? The service will restart briefly. Your household data and settings will be kept.", 'Update Roost', 'YesNo', 'Question', 'Button2') -ne 'Yes') { return }
+        if ((Read-RoostSetupAnswer "update:${installed}:$candidate") -cne 'yes') { return }
     }
     Write-RoostSetupStage 'update'
     # The predecessor's cached launcher checks the active command under our
@@ -1093,8 +1099,10 @@ function Update-Roost($Layout, $Registration, [string] $Package, [string] $Sourc
     try {
         Assert-RoostDirectoryAcl $work (Get-RoostDirectorySddl Removal $sid)
         Copy-RoostProgramFiles $staged $Package $sid
+        Write-RoostSetupStage 'stop'
         Suspend-RoostUpdateTasks $tasks
         Stop-RoostForUpdate $Layout
+        Write-RoostSetupStage 'backup'
         $db = Open-RoostSnapshot $Layout.Database
         try { Publish-RoostFile ([IO.Path]::Combine($work, 'database.before')) $db '' -Durable }
         finally { $db.Dispose() }
@@ -1303,48 +1311,11 @@ function Invoke-RoostTrayTask($Layout, $Desktop, [bool] $Open) {
 }
 
 function Show-RoostFinish($Layout, $Desktop, [bool] $Updated) {
-    Add-Type -AssemblyName 'System.Windows.Forms, Version=4.0.0.0, Culture=neutral, PublicKeyToken=b77a5c561934e089'
-    $form = [Windows.Forms.Form]::new()
-    try {
-        $form.Text = 'Roost Service Setup'
-        $form.StartPosition = 'CenterScreen'
-        $form.FormBorderStyle = 'FixedDialog'
-        $form.AutoSize = $true
-        $form.AutoSizeMode = 'GrowAndShrink'
-        $form.MaximizeBox = $false
-        $form.MinimizeBox = $false
-        $form.TopMost = $true
-        $layoutPanel = [Windows.Forms.FlowLayoutPanel]::new()
-        $layoutPanel.AutoSize = $true
-        $layoutPanel.FlowDirection = 'TopDown'
-        $layoutPanel.Padding = [Windows.Forms.Padding]::new(16)
-        $label = [Windows.Forms.Label]::new()
-        $label.AutoSize = $true
-        $label.Text = if ($Updated) { 'Roost is updated. Open the dashboard now, or use the Roost tray icon later.' }
-                      else { 'Roost is installed. Open the dashboard now, or use the Roost tray icon later.' }
-        $buttons = [Windows.Forms.FlowLayoutPanel]::new()
-        $buttons.AutoSize = $true
-        $open = [Windows.Forms.Button]::new()
-        $open.AutoSize = $true
-        $open.Text = 'Open Roost'
-        $open.DialogResult = 'Yes'
-        $close = [Windows.Forms.Button]::new()
-        $close.AutoSize = $true
-        $close.Text = 'Close'
-        $close.DialogResult = 'Cancel'
-        $buttons.Controls.Add($open)
-        $buttons.Controls.Add($close)
-        $layoutPanel.Controls.Add($label)
-        $layoutPanel.Controls.Add($buttons)
-        $form.Controls.Add($layoutPanel)
-        $form.AcceptButton = $close
-        $form.CancelButton = $close
-        $form.ActiveControl = $close
-        if ($form.ShowDialog() -eq 'Yes') {
-            try { Invoke-RoostTrayTask $Layout $Desktop $true }
-            catch { [void][Windows.Forms.MessageBox]::Show('Could not open Roost on this desktop. Use the Roost tray icon after signing in again.', 'Roost Service Setup', 'OK', 'Warning') }
-        }
-    } finally { $form.Dispose() }
+    $kind = if ($Updated) { 'updated' } else { 'installed' }
+    if ((Read-RoostSetupAnswer "finish:$kind") -ceq 'open') {
+        try { Invoke-RoostTrayTask $Layout $Desktop $true }
+        catch { Write-Host 'Roost could not be opened on this desktop.' }
+    }
 }
 
 function Install-Roost($Layout, [string] $Package, [int] $Port, [bool] $PortSpecified, [string] $Snapshot, [string[]] $Origins, [bool] $OriginsSpecified, [string] $SourceExecutable) {
@@ -1413,6 +1384,7 @@ function Install-Roost($Layout, [string] $Package, [int] $Port, [bool] $PortSpec
         Assert-RoostCodeTree $Layout.Code $codeAcl
         # Register only after the code tree is complete. Leave it disabled until
         # the virtual account can own the data directory and setup is finished.
+        Write-RoostSetupStage 'register'
         [RoostInstallerNative]::RegisterDisabledService($Layout.Image)
         $registered = $true
         Assert-RoostServiceRegistration (Get-RoostServiceRegistration) $Layout.Image
@@ -1427,10 +1399,12 @@ function Install-Roost($Layout, [string] $Package, [int] $Port, [bool] $PortSpec
             $settingsCreated = $true
         }
 
+        Write-RoostSetupStage 'start'
         [void](Invoke-RoostSc @('config', 'Roost', 'start=', 'auto'))
         if ((Get-RoostServiceRegistration).Start -ne 2) { throw 'SCM did not persist automatic startup.' }
         [void](Invoke-RoostSc @('start', 'Roost'))
         Wait-RoostServiceRunning
+        Write-RoostSetupStage 'tray'
         foreach ($open in $taskModes) {
             $xml = New-RoostTrayTaskXml $Layout $open
             # TASK_CREATE | TASK_DONT_ADD_PRINCIPAL_ACE, TASK_LOGON_INTERACTIVE_TOKEN.
@@ -1560,10 +1534,12 @@ function Uninstall-Roost($Layout) {
         if (-not $removal) { $removal = Start-RoostRemoval $Layout $sid $false }
         Assert-RoostRemoval $Layout $sid $removal
         if ($Layout.DesktopOwnerSid) { Remove-RoostTrayTasks (Get-RoostTaskFolder) $Layout @($false, $true) }
+        Write-RoostSetupStage 'service'
         Remove-RoostService $Layout.Image
     } elseif ($removal.DesktopOwnerSid) {
         $Layout = Get-RoostLayout $removal.DesktopOwnerSid
     }
+    Write-RoostSetupStage 'files'
     Complete-RoostRemoval $Layout $sid $removal
     Remove-RoostInstalledApps $Layout $sid
     Write-Host 'Roost service and program files were removed. The household database was retained.'
