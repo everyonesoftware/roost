@@ -168,7 +168,7 @@ async function fixture(w: ReturnType<typeof exchange>, allow: boolean, expectedN
 $incoming = [IO.MemoryStream]::new([byte[]]@(${w.incoming.join(',')}))
 $sent = [IO.MemoryStream]::new()
 $r = [RoostSerialInventory]::InspectPetSafe($incoming, $sent, 7, '${kind}', '${expectedNetwork}', '${ieee}', 12, $${allow}, ${windowMs})
-ConvertTo-Json -Compress -InputObject @{ stage = $r.stage; network = $r.network_identity; joinOpened = $r.joinOpened; joinClosed = $r.joinClosed; ieee = $r.ieee; endpoint = $r.endpoint; batteryVolts = $r.batteryVolts; lockState = $r.lockState; sent = ([BitConverter]::ToString($sent.ToArray()) -replace '-','') }
+ConvertTo-Json -Compress -InputObject @{ stage = $r.stage; network = $r.network_identity; joinOpened = $r.joinOpened; joinClosed = $r.joinClosed; ieee = $r.ieee; endpoint = $r.endpoint; batteryVolts = $r.batteryVolts; lockState = $r.lockState; trace = $r.join_trace; sent = ([BitConverter]::ToString($sent.ToArray()) -replace '-','') }
 `, undefined, 25_000);
   const parsed = JSON.parse(report);
   assert.equal(parsed.sent, w.hex(w.outgoing));
@@ -181,7 +181,7 @@ test('PetSafe pairing never opens joining without authorization or with a privat
   for (const [allow,value,stage] of [[false,'ZigBeeAlliance09','authorization_denied'],[true,'some-private-key','network_key_unsupported']] as const) {
     const w = exchange();
     w.resume(); w.close(); w.key(value);
-    const {sent,...result} = await fixture(w,allow);
+    const {sent,trace,...result} = await fixture(w,allow);
     assert.deepEqual(result,{stage,network,joinOpened:null,joinClosed:true,...nothing});
   }
 });
@@ -195,15 +195,31 @@ test('PetSafe pairing opens one window, closes it on the join, then verifies the
   w.unicast(0x104,0x101,12,0x63,[0x10,0x63,0,0,0]);
   w.packet(0x104,0x101,12,[0x18,0x63,1,0,0,0,0x30,1]);
   w.mapping();
-  const {sent,...result} = await fixture(w,true);
+  const {sent,trace,...result} = await fixture(w,true);
+  assert.match(trace,/^channel=15 window=\d+ms fault=none joins=1:0x1 children=0 callbacks=24x1$/);
   assert.deepEqual(result,{stage:'paired',network,joinOpened:true,joinClosed:true,ieee,endpoint:12,batteryVolts:5.6,lockState:'locked'});
 });
 
 test('PetSafe pairing closes the window when nothing joins', {skip:process.platform !== 'win32'}, async () => {
   const w = exchange();
   w.resume(); w.close(); w.key(); w.open(); w.close();
-  const {sent,...result} = await fixture(w,true,network,'pair',0);
+  const {sent,trace,...result} = await fixture(w,true,network,'pair',0);
+  assert.match(trace,/^channel=15 window=\d+ms fault=none joins=none children=0 callbacks=none$/);
   assert.deepEqual(result,{stage:'no_device',network,joinOpened:true,joinClosed:true,...nothing});
+});
+
+test('PetSafe pairing traces a join attempt that it does not accept', {skip:process.platform !== 'win32'}, async () => {
+  const w = exchange();
+  w.resume(); w.close(); w.key(); w.open();
+  // A child join, then a Trust Center rejoin that the policy denies.
+  w.command(0x22,[0],[0], () => {
+    w.frame([201,0x90,0x23,0,1,0x34,0x12,...bytes(ieee),3]);
+    w.frame([202,0x90,0x24,0x34,0x12,...bytes(ieee),3,2,0,0]);
+  });
+  w.command(0x55,[0,3],[0]); w.command(0x56,[0],[0,3]);
+  const {stage,trace} = await fixture(w,true,network,'pair',0);
+  assert.equal(stage,'no_device');
+  assert.match(trace,/ joins=3:2x1 children=1 callbacks=23x1,24x1$/);
 });
 
 test('PetSafe pairing resets the radio when closing the window is not confirmed', {skip:process.platform !== 'win32'}, async () => {
@@ -235,7 +251,7 @@ test('PetSafe reads fresh telemetry only from the exact short ID, endpoint and t
   w.unicast(0x104,0x101,12,0x63,[0x10,0x63,0,0,0]);
   w.packet(0x104,0x101,12,[0x18,0x63,1,0,0,0,0x30,1]);
   w.mapping();
-  const {sent,...result} = await fixture(w,true,network,'read');
+  const {sent,trace,...result} = await fixture(w,true,network,'read');
   assert.deepEqual(result,{stage:'read_verified',network,joinOpened:null,joinClosed:null,ieee,endpoint:12,batteryVolts:5.6,lockState:'locked'});
 });
 
@@ -247,7 +263,7 @@ test('PetSafe unlock uses a single APS-protected cluster command and separate co
   w.unicast(0x104,0x101,12,0x63,[0x10,0x63,0,0,0]);
   w.packet(0x104,0x101,12,[0x18,0x63,1,0,0,0,0x30,2]);
   w.mapping();
-  const {sent,...result} = await fixture(w,true,network,'unlock');
+  const {sent,trace,...result} = await fixture(w,true,network,'unlock');
   assert.deepEqual(result,{stage:'command_verified',network,joinOpened:null,joinClosed:null,ieee,endpoint:12,batteryVolts:null,lockState:'unlocked'});
 });
 

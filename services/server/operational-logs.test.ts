@@ -42,3 +42,17 @@ test('outage transitions are atomic and survive eviction from the operational lo
   reads.confirmed(id);
   assert.equal(list()[0]?.event,'daikin-read-recovered');
 });
+
+test('PetSafe pairing logs keep the join trace and drop anything else', () => {
+  using db = new DatabaseSync(':memory:');
+  db.exec('CREATE TABLE records(kind TEXT NOT NULL,id TEXT NOT NULL,body BLOB NOT NULL,PRIMARY KEY(kind,id)) WITHOUT ROWID');
+  const {record,list} = operationalLogs(db);
+  const detail = 'stage=no_device channel=15 window=60012ms fault=none joins=3:2x1 children=1 ' +
+    'callbacks=23x1,24x1';
+  record('petsafe-pairing',detail);
+  assert.equal(list()[0]?.detail,detail);
+  record('petsafe-pairing','stage=worker_timeout');
+  assert.equal(list()[0]?.detail,'stage=worker_timeout');
+  record('petsafe-pairing','stage=no_device ieee=1112131415161718');
+  assert.equal(list()[0]?.detail,null);
+});

@@ -241,7 +241,7 @@ export async function startServer({dbPath,port,origins=[],kasaAdapter=createKasa
       const stage=result.stage==='read_verified' ? 'read' : result.stage==='command_verified' ? 'controlled' :
         result.stage==='command_unconfirmed' ? 'control_unconfirmed' : result.stage;
       return {...result,stage};
-    }),Date.now,zigbeeHerdsman?.target,async (ieee,authorize)=>herdsman?.verifyExistingDoor(ieee,authorize));
+    }),Date.now,zigbeeHerdsman?.target,async (ieee,authorize)=>herdsman?.verifyExistingDoor(ieee,authorize),logs.record);
     if (zigbeeHerdsman) {
       if (petSafeTransport) throw new Error('Select one Zigbee transport');
       const {databasePath,databaseBackupPath,backupPath} = zigbeeHerdsman.options;

@@ -20,6 +20,20 @@ The radio refuses joins and unsecured rejoins at all other times. If closing the
 
 Not yet verified on hardware: that the door joins a Roost network, and that it answers the APS-encrypted reads Roost requires. If a device joins but cannot be verified, reset the door before retrying.
 
+### Reading a failed attempt
+
+Each attempt adds a **PetSafe pairing attempt** entry to the owner's Logs page, for example
+`stage=no_device channel=15 window=60012ms fault=none joins=none children=0 callbacks=none`.
+It holds counts and status codes only.
+
+- `joins` is `status:decision x count` from the radio's Trust Center join callback. Roost accepts
+  only `1:0` (new unsecured join, given the network key). Status `0` or `3` is a rejoin from a
+  device that still remembers a network; decision `2` is a denial.
+- `children` counts devices that attached directly to the coordinator.
+- `callbacks` lists every radio callback ID seen, in hexadecimal, with its count.
+- `joins=none children=0` means the radio reported no join. It cannot show whether the door was
+  out of range, not searching, or searching without choosing this network.
+
 ## Herdsman replacement candidate (pairing disabled)
 
 The TypeScript server has an opt-in `startServer({zigbeeHerdsman: …})` path pinned to `zigbee-herdsman` 11.4.2 and `ember`. Normal service startup does not select it yet. The candidate does not call permit-join, does not offer pairing, and blocks the old serial routes while its controller owns the port. It requires an explicit dedicated coordinator and private app-data paths. Herdsman startup is not passive: it can form or restore a network. Do not run it against an in-use coordinator as a compatibility probe.

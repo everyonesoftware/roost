@@ -2,13 +2,14 @@ import type { DatabaseSync } from 'node:sqlite';
 import { Problem, json, jsonBody } from './http.js';
 import type { ZigbeeTarget } from './zigbee.js';
 import type { DoorReport } from './zigbee-herdsman.js';
+import type { RecordOperationalLog } from './operational-logs.js';
 
 export const petSafePath = '/api/v1/settings/zigbee/petsafe';
 export const petSafeReportingPath = `${petSafePath}/reporting`;
 export const petSafeExistingPath = `${petSafePath}/existing`;
 export const petSafePaths = [petSafePath, `${petSafePath}/pair`, `${petSafePath}/read`, `${petSafePath}/control`, petSafeReportingPath, petSafeExistingPath];
 type LockState = 'locked' | 'unlocked' | 'not_fully_locked';
-type Probe = {stage:string;network?:string;ieee?:string;endpoint?:number;batteryVolts?:number;lockState?:LockState;joinOpened?:boolean;joinClosed?:boolean};
+type Probe = {stage:string;network?:string;ieee?:string;endpoint?:number;batteryVolts?:number;lockState?:LockState;joinOpened?:boolean;joinClosed?:boolean;joinTrace?:string};
 type Command = {kind:'pair';network:string} | ({network:string;ieee:string;endpoint:number} &
   ({kind:'read'|'lock'|'unlock'} | {kind:'configure_reporting'}));
 export type PetSafeTransport = (target: ZigbeeTarget, command: Command, authorize: () => Promise<void>) => Promise<Probe>;
@@ -26,7 +27,8 @@ const stages = new Set(['paired','read','controlled','no_device','join_unconfirm
   'authorization_denied','changed','unsupported','worker_timeout','worker_failed','blocked']);
 
 export function petSafeSettings(db: DatabaseSync, transport: PetSafeTransport, now = Date.now, herdsmanTarget?: ZigbeeTarget,
-  verifyExisting?: (ieee: string, authorize: () => Promise<void>) => Promise<DoorReport | undefined>) {
+  verifyExisting?: (ieee: string, authorize: () => Promise<void>) => Promise<DoorReport | undefined>,
+  record?: RecordOperationalLog) {
   const read = db.prepare("SELECT body FROM records WHERE kind='zigbee-petsafe' AND id=?");
   const save = db.prepare("INSERT INTO records(kind,id,body) VALUES ('zigbee-petsafe',?,?) ON CONFLICT(kind,id) DO UPDATE SET body=excluded.body");
   const load = (key: string): unknown => {
@@ -136,6 +138,7 @@ export function petSafeSettings(db: DatabaseSync, transport: PetSafeTransport, n
       let result: Probe;
       try { result = await transport(target,command,guard); }
       catch { result = {stage:'worker_failed'}; }
+      if (pair) record?.('petsafe-pairing',`stage=${result.stage}${result.joinTrace ? ` ${result.joinTrace}` : ''}`);
       if (reporting) {
         await guard();
         return json({outcome:result.stage === 'reporting_configured' ? 'configured' : 'unconfirmed'});

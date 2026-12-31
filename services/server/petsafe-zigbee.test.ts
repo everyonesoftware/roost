@@ -199,3 +199,13 @@ test('owner API redacts network data, keeps the door across restart, and does no
     rmSync(dir,{recursive:true,force:true});
   }
 });
+
+test('PetSafe pairing records each attempt with the join trace and no identifiers', async () => {
+  using db = dbAt(':memory:');
+  const logged: unknown[][] = [];
+  const app = petSafeSettings(db,async () => ({stage:'no_device',network,joinTrace:'channel=15'}),Date.now,
+    undefined,undefined,(...entry) => { logged.push(entry); });
+  app.recordNetwork(target,network);
+  await app.route(post({test_id:'scan-id',confirm:true}),paths+'/pair',async () => {},() => target);
+  assert.deepEqual(logged,[['petsafe-pairing','stage=no_device channel=15']]);
+});

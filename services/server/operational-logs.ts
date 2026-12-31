@@ -21,12 +21,16 @@ const catalog = {
   'daikin-poll': {level:'error', source:'Daikin', message:'Could not update heat pump observations'},
   'daikin-read-failed': {level:'warning', source:'Daikin', message:'Device read failed'},
   'daikin-read-recovered': {level:'info', source:'Daikin', message:'Device read recovered'},
+  'petsafe-pairing': {level:'info', source:'Zigbee', message:'PetSafe pairing attempt'},
 } as const;
 
 const limit = 500;
 const pairingDetail = /^stage=(?:pairing|transport-recheck|worker-start|setup-code-check|pair-setup-start|pair-setup-finish|pairing-receipt|local-journal|discovery-recheck|owner-recheck|local-save) outcome=(?:failed|timeout|worker-exit|not-confirmed)$/;
 const tracePrefix = /^attempt=[\da-f]{8} elapsed=\d{1,6}ms step=(?:pairing|transport-recheck|worker-start|setup-code-check|pair-setup-start|pair-setup-finish|pairing-receipt|local-journal|discovery-recheck|owner-recheck|local-save) /;
 const traceEvent = /^event=(?:phase|observer-unavailable|method-standard|method-with-auth|request-start|tcp-connect|tcp-peer-end|tcp-close|request-written|response-bytes|http-parse-error|http-complete|saved|failed|timeout|worker-exit|not-confirmed|tcp-error code=(?:ECONNREFUSED|ECONNRESET|ENETUNREACH|EHOSTUNREACH|ETIMEDOUT|EACCES|EADDRNOTAVAIL|EPIPE|other)|http-headers status=(?:0|[1-9]\d\d) framing=(?:none|content-length|transfer-encoding))$/;
+const petSafeDetail = new RegExp('^stage=[a-z_]{1,40}(?: channel=\\d{1,2} window=\\d{1,6}ms ' +
+  'fault=[a-z_]{1,30} joins=(?:none|[\\d:x,]{1,150}) children=\\d{1,3} ' +
+  'callbacks=(?:none|[\\da-fx,]{1,100}))?$');
 export type RecordOperationalLog = (event: keyof typeof catalog, detail?: string) => void;
 export const logsPath = '/api/v1/settings/logs';
 const readReasons = {
@@ -74,6 +78,7 @@ export function operationalLogs(db: DatabaseSync) {
     if (typeof detail !== 'string' || /[\r\n]/.test(detail)) return null;
     if (event === 'mysa-pairing' && pairingDetail.test(detail)) return detail;
     if (event === 'mysa-pairing-trace' && tracePrefix.test(detail) && traceEvent.test(detail.replace(tracePrefix,''))) return detail;
+    if (event === 'petsafe-pairing' && petSafeDetail.test(detail)) return detail;
     const read = readEvent.exec(event);
     if (read) {
       const entry = readDetail.exec(detail);

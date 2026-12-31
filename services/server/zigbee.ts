@@ -58,6 +58,7 @@ export type PetSafeZigbeeCommand = {kind:'pair';network:string} |
 export type PetSafeZigbeeResult = {
   stage:string;network?:string;ieee?:string;endpoint?:number;batteryVolts?:number;
   lockState?:'locked'|'unlocked'|'not_fully_locked';joinOpened?:boolean;joinClosed?:boolean;
+  joinTrace?:string;
 };
 
 export function zigbeeTestReport(port: string, result: ZigbeeProbe, checkNetwork: boolean) {
@@ -179,7 +180,8 @@ public static class RoostSerialInventory {
     public int? win32_error, bytes_read, first_byte_ms, rejected_frames, ash_version, ash_code, ezsp_version, stack_version, version_bytes_read, network_bytes_read;
     public uint? bytes_written;
     public SecuritySnapshot security;
-    public string link_fault;
+    public string link_fault, join_trace;
+    public int? channel;
 
     public void WindowsFailure() { win32_error = Marshal.GetLastWin32Error(); }
   }
@@ -419,6 +421,38 @@ public static class RoostSerialInventory {
     return id == "0000000000000000" || id == "ffffffffffffffff" ? null : id;
   }
 
+  // What the radio announced while joining was open: counts and status codes only,
+  // never addresses or payloads.
+  private sealed class JoinTrace {
+    public long windowMs;
+    public string fault;
+    private int children;
+    private readonly SortedDictionary<int,int> callbacks = new SortedDictionary<int,int>();
+    private readonly SortedDictionary<int,int> joins = new SortedDictionary<int,int>();
+    private static void Count(SortedDictionary<int,int> counts, int key) {
+      int seen;
+      counts.TryGetValue(key, out seen);
+      if (seen > 0 || counts.Count < 12) counts[key] = Math.Min(seen + 1, 999);
+    }
+    public void Add(byte[] f) {
+      Count(callbacks, f[2]);
+      // trustCenterJoinHandler: device update status and the join decision.
+      if (f[2] == 0x24 && f.Length == 17) Count(joins, (f[13] << 8) | f[14]);
+      // childJoinHandler: a device became a direct child of the coordinator.
+      if (f[2] == 0x23 && f.Length > 4 && f[4] == 1) children = Math.Min(children + 1, 999);
+    }
+    public string Text(int? channel) {
+      var joined = new List<string>();
+      foreach (var j in joins) joined.Add((j.Key >> 8) + ":" + (j.Key & 255) + "x" + j.Value);
+      var seen = new List<string>();
+      foreach (var c in callbacks) seen.Add(c.Key.ToString("x2") + "x" + c.Value);
+      return "channel=" + (channel ?? 0) + " window=" + windowMs + "ms fault=" + (fault ?? "none") +
+        " joins=" + (joined.Count == 0 ? "none" : String.Join(",", joined.ToArray())) +
+        " children=" + children +
+        " callbacks=" + (seen.Count == 0 ? "none" : String.Join(",", seen.ToArray()));
+    }
+  }
+
   // ASH's modulo-8 frmNum orders DATA in one direction. ackNum acknowledges
   // DATA in the other direction, on either a standalone ACK or an NCP DATA
   // frame. It is not an EZSP response field. The EZSP v4 envelope uses its
@@ -563,18 +597,24 @@ public static class RoostSerialInventory {
     public void Clear() { events.Clear(); }
     // trustCenterJoinHandler (0x24): a new, unsecured join that was given the
     // network key under the preconfigured link key. Anything else is ignored.
-    public byte[] WaitForJoin(int ms) {
+    public byte[] WaitForJoin(int ms, JoinTrace trace) {
       var window = Stopwatch.StartNew();
       while (Fault == null) {
         while (events.First != null) {
           var f = events.First.Value.Value;
           events.RemoveFirst();
+          trace.Add(f);
           if (f.Length == 17 && f[2] == 0x24 && f[13] == 1 && f[14] == 0) return f;
         }
         if (window.ElapsedMilliseconds >= ms || lifetime.ElapsedMilliseconds >= limit) break;
         Dispatch(window,ms);
       }
       return null;
+    }
+    // Events that arrived while the window was closing.
+    public void Drain(JoinTrace trace) {
+      foreach (var entry in events) trace.Add(entry.Value);
+      events.Clear();
     }
   }
 
@@ -606,8 +646,10 @@ public static class RoostSerialInventory {
       if (settling.ElapsedMilliseconds >= 2000) return;
       System.Threading.Thread.Sleep(100);
     }
-    string actual = CoordinatorNetwork(link.Command(0x28,Empty,22));
+    byte[] parameters = link.Command(0x28,Empty,22);
+    string actual = CoordinatorNetwork(parameters);
     if (actual == null) return;
+    report.channel = parameters[13];
     if (actual != network) { report.stage = "network_mismatch"; return; }
     report.network_identity = actual;
     if (operation == "pair") {
@@ -771,17 +813,25 @@ public static class RoostSerialInventory {
     report.joinClosed = null;
     link.Clear();
     byte[] joined = null;
+    var trace = new JoinTrace();
     try {
       // The radio also expires the permit itself if this process is stopped.
       if (CommandOk(link.Command(0x55,new byte[] {0,1},1)) && CommandOk(link.Command(0x22,new byte[] {60},1))) {
         report.joinOpened = true;
-        joined = link.WaitForJoin(windowMs);
+        var window = Stopwatch.StartNew();
+        joined = link.WaitForJoin(windowMs, trace);
+        trace.windowMs = window.ElapsedMilliseconds;
+        trace.fault = link.Fault;
       }
     } finally {
       if (CloseJoining(link)) report.joinClosed = true;
       // Resetting the radio stops the network, which is the remaining way to
       // shut the window when the commands above are not confirmed.
       else write(new byte[] {0x1A,0xC0,0x38,0xBC,0x7E});
+      if (report.joinOpened == true) {
+        link.Drain(trace);
+        report.join_trace = trace.Text(report.channel);
+      }
     }
     if (report.joinClosed != true) { report.stage = "join_not_closed"; return; }
     if (report.joinOpened != true) { report.stage = "join_unconfirmed"; return; }
@@ -1068,6 +1118,8 @@ export async function runPetSafeZigbee(target: ZigbeeTarget, command: PetSafeZig
       ROOST_PETSAFE_ENDPOINT:command.kind === 'pair' ? '0' : String(command.endpoint),
     },command.kind === 'pair' ? 110_000 : 34_000,authorize));
     const result: PetSafeZigbeeResult = {stage:petSafeStages.has(report.stage) || Object.hasOwn(probeOutcomes,report.stage) ? report.stage : 'worker_failed'};
+    // The log that receives this accepts only the worker's fixed trace grammar.
+    if (command.kind === 'pair' && typeof report.join_trace === 'string') result.joinTrace = report.join_trace;
     if (report.network_identity !== command.network) return result;
     result.network = command.network;
     if (command.kind === 'pair') {
