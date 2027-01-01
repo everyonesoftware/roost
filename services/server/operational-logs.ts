@@ -28,7 +28,8 @@ const limit = 500;
 const pairingDetail = /^stage=(?:pairing|transport-recheck|worker-start|setup-code-check|pair-setup-start|pair-setup-finish|pairing-receipt|local-journal|discovery-recheck|owner-recheck|local-save) outcome=(?:failed|timeout|worker-exit|not-confirmed)$/;
 const tracePrefix = /^attempt=[\da-f]{8} elapsed=\d{1,6}ms step=(?:pairing|transport-recheck|worker-start|setup-code-check|pair-setup-start|pair-setup-finish|pairing-receipt|local-journal|discovery-recheck|owner-recheck|local-save) /;
 const traceEvent = /^event=(?:phase|observer-unavailable|method-standard|method-with-auth|request-start|tcp-connect|tcp-peer-end|tcp-close|request-written|response-bytes|http-parse-error|http-complete|saved|failed|timeout|worker-exit|not-confirmed|tcp-error code=(?:ECONNREFUSED|ECONNRESET|ENETUNREACH|EHOSTUNREACH|ETIMEDOUT|EACCES|EADDRNOTAVAIL|EPIPE|other)|http-headers status=(?:0|[1-9]\d\d) framing=(?:none|content-length|transfer-encoding))$/;
-const petSafeDetail = new RegExp('^stage=[a-z_]{1,40}(?: channel=\\d{1,2} ' +
+const petSafeDetail = new RegExp('^stage=[a-z_]{1,40}(?: step=[a-z_]{1,20} status=(?:none|\\d{1,3}) fault=[a-z_]{1,30} ' +
+  'child_slots=(?:unknown|\\d{1,5})>(?:unknown|\\d{1,5})| channel=\\d{1,2} ' +
   'child_slots=(?:unknown|\\d{1,5})>(?:unknown|\\d{1,5}) window=\\d{1,6}ms ' +
   'fault=[a-z_]{1,30} joins=(?:none|[\\d:x,]{1,150}) children=\\d{1,3} ' +
   'callbacks=(?:none|[\\da-fx,]{1,100}))?$');

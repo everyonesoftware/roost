@@ -180,7 +180,8 @@ public static class RoostSerialInventory {
     public int? win32_error, bytes_read, first_byte_ms, rejected_frames, ash_version, ash_code, ezsp_version, stack_version, version_bytes_read, network_bytes_read;
     public uint? bytes_written;
     public SecuritySnapshot security;
-    public string link_fault, join_trace, child_slots;
+    public string link_fault, join_trace, child_slots, radio_step;
+    public int? radio_status;
     public int? channel;
 
     public void WindowsFailure() { win32_error = Marshal.GetLastWin32Error(); }
@@ -411,21 +412,30 @@ public static class RoostSerialInventory {
       CommandOk(link.Command(0x53, new byte[] {0x0D,5,0}, 1));
   }
 
-  // The coordinator must have room for a battery-powered child and hold messages
-  // until it wakes. These are the values Home Assistant's radio library (bellows)
-  // uses on this stick. The radio reset drops them, and a value it rejects keeps
-  // the firmware default.
+  // The door is a battery-powered child, so a coordinator with no room for one
+  // cannot admit it. Otherwise leave the firmware's settings alone.
   private static bool ConfigureChildren(DeviceLink link, Report report) {
-    string before = ChildSlots(link);
-    foreach (var setting in new[] {
-        new byte[] {0x11,32,0},       // maximum end device children
-        new byte[] {0x12,0x00,0x1E},  // indirect transmission timeout, 7680 ms
-        new byte[] {0x13,60,0},       // end device poll timeout
-        new byte[] {0x1B,8,0}}) {     // end device poll timeout shift
-      if (link.Command(0x53, setting, 1) == null) return false;
+    string before = ChildSlots(link), after = before;
+    if (before == "0") {
+      if (link.Command(0x53, new byte[] {0x11,4,0}, 1) == null) return false;
+      after = ChildSlots(link);
     }
-    report.child_slots = before + ">" + ChildSlots(link);
+    report.child_slots = before + ">" + after;
     return true;
+  }
+
+  // Remember the latest bring-up step and the radio's status byte for the log.
+  private static byte[] Step(Report report, string step, byte[] reply) {
+    report.radio_step = step;
+    report.radio_status = reply == null ? (int?)null : reply[0];
+    return reply;
+  }
+
+  private static void TraceFailedStep(DeviceLink link, Report report, string operation) {
+    if (operation != "pair") return;
+    report.join_trace = "step=" + report.radio_step +
+      " status=" + (report.radio_status.HasValue ? report.radio_status.ToString() : "none") +
+      " fault=" + (link.Fault ?? "none") + " child_slots=" + (report.child_slots ?? "unknown>unknown");
   }
 
   private static string ChildSlots(DeviceLink link) {
@@ -658,19 +668,22 @@ public static class RoostSerialInventory {
     // HA endpoint 1, client clusters Basic, Power Configuration and Door Lock.
     if (!CommandOk(link.Command(0x02,new byte[] {1,4,1,0,0,0,0,3,0,0,1,0,1,1},1))) return;
     report.stage = "network_unconfirmed";
-    if (!CommandOk(link.Command(0x55,new byte[] {0,3},1))) return;
-    if (!CommandOk(link.Command(0x70,new byte[] {0,0},1))) return;
+    if (!CommandOk(Step(report,"set_policy",link.Command(0x55,new byte[] {0,3},1))) ||
+        !CommandOk(Step(report,"resume",link.Command(0x70,new byte[] {0,0},1)))) {
+      TraceFailedStep(link,report,operation); return;
+    }
     var settling = Stopwatch.StartNew();
     while (true) {
-      var state = link.Command(0x18,Empty,1);
-      if (state == null || state[0] > 2) return;
-      if (state[0] == 2) break;
-      if (settling.ElapsedMilliseconds >= 2000) return;
+      var state = Step(report,"wait_up",link.Command(0x18,Empty,1));
+      if (state != null && state[0] == 2) break;
+      if (state == null || state[0] > 2 || settling.ElapsedMilliseconds >= 2000) {
+        TraceFailedStep(link,report,operation); return;
+      }
       System.Threading.Thread.Sleep(100);
     }
-    byte[] parameters = link.Command(0x28,Empty,22);
+    byte[] parameters = Step(report,"parameters",link.Command(0x28,Empty,22));
     string actual = CoordinatorNetwork(parameters);
-    if (actual == null) return;
+    if (actual == null) { TraceFailedStep(link,report,operation); return; }
     report.channel = parameters[13];
     if (actual != network) { report.stage = "network_mismatch"; return; }
     report.network_identity = actual;
@@ -825,8 +838,8 @@ public static class RoostSerialInventory {
     // getKey(TRUST_CENTER_LINK_KEY). A network formed with any other key cannot
     // admit this door. The key is compared here and never reported.
     report.stage = "network_unconfirmed";
-    byte[] key = link.Command(0x6A,new byte[] {1},37);
-    if (!CommandOk(key)) return;
+    byte[] key = Step(report,"join_key",link.Command(0x6A,new byte[] {1},37));
+    if (!CommandOk(key)) { TraceFailedStep(link,report,"pair"); return; }
     bool standard = true;
     for (int i = 0; i < JoiningKey.Length; ++i) standard &= key[4+i] == JoiningKey[i];
     Array.Clear(key,0,key.Length);

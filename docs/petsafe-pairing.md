@@ -23,13 +23,14 @@ Not yet verified on hardware: that the door joins a Roost network, and that it a
 ### Reading a failed attempt
 
 Each attempt adds a **PetSafe pairing attempt** entry to the owner's Logs page, for example
-`stage=no_device channel=15 child_slots=6>32 window=60012ms fault=none joins=none children=0 callbacks=none`.
+`stage=no_device channel=15 child_slots=6>6 window=60012ms fault=none joins=none children=0 callbacks=none`.
 It holds counts and status codes only.
 
 - `joins` is `status:decision x count` from the radio's Trust Center join callback. Roost accepts
   only `1:0` (new unsecured join, given the network key). Status `0` or `3` is a rejoin from a
   device that still remembers a network; decision `2` is a denial.
-- `child_slots` is the radio's child device limit before and after Roost configures it.
+- `child_slots` is the radio's child device limit before and after. Roost raises it only from 0.
+- `step` and `status` name the network bring-up command that failed before joining opened.
 - `children` counts devices that attached directly to the coordinator.
 - `callbacks` lists every radio callback ID seen, in hexadecimal, with its count.
 - `joins=none children=0` means the radio reported no join. It cannot show whether the door was

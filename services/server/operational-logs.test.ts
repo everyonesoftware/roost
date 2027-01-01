@@ -51,6 +51,9 @@ test('PetSafe pairing logs keep the join trace and drop anything else', () => {
     'callbacks=23x1,24x1';
   record('petsafe-pairing',detail);
   assert.equal(list()[0]?.detail,detail);
+  const failed = 'stage=network_unconfirmed step=resume status=147 fault=none child_slots=6>6';
+  record('petsafe-pairing',failed);
+  assert.equal(list()[0]?.detail,failed);
   record('petsafe-pairing','stage=worker_timeout');
   assert.equal(list()[0]?.detail,'stage=worker_timeout');
   record('petsafe-pairing','stage=no_device ieee=1112131415161718');
